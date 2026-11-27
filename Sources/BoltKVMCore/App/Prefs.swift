@@ -32,6 +32,14 @@ enum Prefs {
         set { d.set(newValue, forKey: "client.port") }
     }
 
+    /// The connection list highlights this host (UUID string) again after a
+    /// relaunch or a reopen. Cleared together with the user's deselection; a
+    /// stale id (host deleted) simply selects nothing.
+    static var lastSelectedHostID: String? {
+        get { d.string(forKey: "client.lastSelectedHostID") }
+        set { d.set(newValue, forKey: "client.lastSelectedHostID") }
+    }
+
     static var forwardInput: Bool {
         get { d.object(forKey: "client.input") as? Bool ?? true }
         set { d.set(newValue, forKey: "client.input") }

@@ -14,6 +14,9 @@ final class HostListController: NSWindowController, NSTableViewDataSource, NSTab
     private let scroll = NSScrollView()
     private let emptyLabel = NSTextField(labelWithString: L.t("client.hosts.empty"))
     private let versionLabel = NSTextField(labelWithString: "BoltKVM \(AppVersion.display)")
+    /// Guard for programmatic selection changes: `reload()`'s restore must not
+    /// be persisted back as if the user had selected (or deselected) a row.
+    private var restoringSelection = false
 
     init() {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 380),
@@ -92,11 +95,26 @@ final class HostListController: NSWindowController, NSTableViewDataSource, NSTab
 
     func reload() {
         store.reload()
+        // Capture the remembered row before reloadData: some AppKit paths drop
+        // the selection while a table reloads and report it as a change, which
+        // must not erase the stored id before the restore below reads it.
+        let preferred = Prefs.lastSelectedHostID.flatMap(UUID.init(uuidString:))
+        restoringSelection = true
+        defer { restoringSelection = false }
         table.reloadData()
         emptyLabel.isHidden = !store.hosts.isEmpty
-        // An empty list is useless without a way in, so preselect nothing and let
-        // the ＋ button (or a double-click after adding) do the work.
-        table.deselectAll(nil)
+        if let preferred, let row = store.hosts.firstIndex(where: { $0.id == preferred }) {
+            // A relaunch or a return from a session puts the highlight back on
+            // the last selected host, so 连接 is one Return away from the
+            // machine just used.
+            table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            table.scrollRowToVisible(row)
+            log("host list: restored selection to row \(row) (\(store.hosts[row].name))")
+        } else {
+            // No remembered row (first launch, or the host was deleted): the old
+            // behaviour of preselecting nothing stands.
+            table.deselectAll(nil)
+        }
     }
 
     // MARK: - Table
@@ -132,10 +150,21 @@ final class HostListController: NSWindowController, NSTableViewDataSource, NSTab
         return store.hosts[row]
     }
 
+    /// User-driven changes (click, keyboard, ⌘-click deselection) update the
+    /// remembered host; the guarded restore inside `reload()` does not.
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        guard !restoringSelection else { return }
+        Prefs.lastSelectedHostID = selectedHost?.id.uuidString
+    }
+
     // MARK: - Actions
 
     @objc private func connectSelected() {
         guard let host = selectedHost ?? store.hosts.first else { return }
+        // The keyboard path (Return with no selection) connects to the first
+        // host without a visible selection; remember it too, so the reopened
+        // list highlights whichever machine the session actually went to.
+        Prefs.lastSelectedHostID = host.id.uuidString
         onConnect?(host)
     }
 
@@ -321,12 +350,16 @@ final class HostListController: NSWindowController, NSTableViewDataSource, NSTab
             existing.audio = playsAudio
             existing.color = color
             store.update(existing)
+            Prefs.lastSelectedHostID = existing.id.uuidString
         } else {
-            store.add(SavedHost(name: name, host: hostField.stringValue, port: port,
-                                pskAccount: keyAccount,
-                                width: size.0, height: size.1,
-                                forwardInput: forwardsInput, audio: playsAudio, color: color))
+            let added = store.add(SavedHost(name: name, host: hostField.stringValue, port: port,
+                                            pskAccount: keyAccount,
+                                            width: size.0, height: size.1,
+                                            forwardInput: forwardsInput, audio: playsAudio, color: color))
+            Prefs.lastSelectedHostID = added.id.uuidString
         }
+        // The row just written becomes the remembered selection, so the reload
+        // below highlights it — and a later relaunch does the same.
         reload()
     }
 }
