@@ -1,4 +1,5 @@
 # Swift / Xcode / SPM
+.vscode/
 .build/
 .swiftpm/
 DerivedData/
