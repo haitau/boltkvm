@@ -102,3 +102,10 @@
 - **orderOut 方案证伪**：探针+截屏（短周期）通过后实施 8dabd04（build 272），部署后用户实测工具栏唤不回（多个 3008×30 僵尸子窗口）且菜单栏永久卡死——该子窗口是全屏 chrome/菜单栏滑动的宿主条，orderOut = 拆地基。已 revert（681c54d）回 245 行为。
 - **夜间根因落定（19:00 窗口）**：坏状态=WindowServer 运行态（跨进程、跨 app 重启、跨 app 生效——用户实测 RDP 同样卡死），**`killall Dock` 一键解除**（实测全屏菜单栏自动隐藏立即恢复）；`_HIHideMenuBar` 在 27.2.1 已失效（0↔1 无影响，已恢复原值）；重启 MenuBarAgent 无效；触发源强关联 orderOut 实验/272 全屏使用时段（15:41 健康 → 19:00 坏）。两层模型：245 时代的间歇卡死是 app 内子窗口滞留（app 重启可清），本次系统级 wedge 是 orderOut 引出的 WindowServer 坏态（killall Dock/注销可清）。
 - **remedy**：任何 app 全屏菜单栏卡死 → `killall Dock` 秒级解除；产品代码无需改动（245/build 274 保持）；可选产品化「修复全屏菜单栏」按钮待用户裁决；建议向 Apple 提交 Feedback。详见[报告](../reports/2026-11-18-fullscreen-toolbar-macos272.md)。
+
+### 4.5 2026-11-29 同族复发：killall Dock 失效，注销解除，UU 远程排除
+
+- **复发**：build 277 (0.14.0) 全屏使用中菜单栏滞留在屏；被动探针客观确认（layer-24 3008×30 持续在屏 y=0、指针远离顶边），本次无 orderOut 实验因素。
+- **升级排查**：`killall Dock` ×2、ControlCenter/SystemUIServer 重启、UU 远程用户态全退（含 LaunchAgent bootout）全部无效；UU 经四条证据排除（无 CGEventTap、无在屏窗口、退出后坏态不变、11-18 wedge 时 UU 未安装）。
+- **解除**：注销重登即恢复，且 **WindowServer 进程未换**（pid 428 跨注销存活）→ 11-18 的"WindowServer 运行态"修正为登录会话级坏态：`killall Dock` 只能清浅层，注销重建会话必然有效。
+- **remedy 更新**：一级 `killall Dock`（不保证够）→ 二级注销重登（仅主控端）；产品代码仍 0 改动；「修复全屏菜单栏」按钮需两级设计（Dock 重启 + 离屏探针复验，无效引导注销），仍待裁决。详见[报告](../reports/2026-11-29-fullscreen-menubar-wedge.md)。

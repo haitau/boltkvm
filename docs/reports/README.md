@@ -40,3 +40,9 @@
 | 2026-10-28 | [code-audit-fixes](2026-10-28-code-audit-fixes.md) | 全量代码审计：认证前分配、明文降级、按键释放、44.1 kHz 转换、录制语义 | 10 项已修复；105 项测试通过（1 skip）；authOk flags/共享 marker/unmute 边界保留 |
 | 2026-10-28 | [音频转换器复用回归](2026-10-28-audio-converter-reuse.md) | 0.13 (243) 每会话只剩首个音频包，Pro 无声；改为 `.noDataNow` 后 record-only 恢复 2.3 Mbps | 105 项测试通过（1 skip）；245 双端部署；用户复测音频无异常，随 v0.13 发布 |
 | 2026-10-28 | [v0.13-release](2026-10-28-v0.13-release.md) | v0.13 发布：24-bit/48 kHz 协商、音频状态机、认证/生命周期修复 | 已发布；105 项测试通过（1 skip）；0.13 (245) 用户复测音频无异常；tag 已推送 |
+| 2026-11-02 | [fullscreen-toolbar-stuck](2026-11-02-fullscreen-toolbar-stuck.md) | 全屏"菜单不自动隐藏"：全屏工具栏子窗口滞留 | 定案回退 245 原样；自绘条与零动态方案被否；27.2.1 下该前提失效见 11-18 |
+| 2026-11-02 | [mini-input-injection-tcc](2026-11-02-mini-input-injection-tcc.md) | 全屏下远程点击/按键全部失效 | 已修：mini 重置辅助功能授权并重启进程 |
+| 2026-11-13 | [clipboard-echo-and-hang](2026-11-13-clipboard-echo-and-hang.md) | 剪贴板对端回声与 stop 阻塞 | 已修：回声标记禁止回发、stop 改非阻塞（0.13.1/0.13.2） |
+| 2026-11-15 | [lock-on-disconnect](2026-11-15-lock-on-disconnect.md) | 结束远程会话时被控端自动锁屏 | 已实现并通过双端 E2E 实测 |
+| 2026-11-18 | [fullscreen-toolbar-macos272](2026-11-18-fullscreen-toolbar-macos272.md) | 27.2.1 全屏菜单栏卡死与 orderOut 方案证伪 | 根因系统级 wedge；`killall Dock` 解除；Feedback FB25636635 已提交 |
+| 2026-11-29 | [fullscreen-menubar-wedge](2026-11-29-fullscreen-menubar-wedge.md) | 同族复发：killall Dock 失效，注销解除，UU 远程排除 | 运维梯子升级为 killall Dock → 注销；UU 四条证据排除；产品代码 0 改动 |
