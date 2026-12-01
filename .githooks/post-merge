@@ -1,0 +1,3 @@
+#!/bin/sh
+# agent-toolkit post-merge 自动升级（档 B）：离线/脏区自动退提示，不打扰
+exec node scripts/agent/toolkit-update.js --post-merge
