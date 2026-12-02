@@ -231,7 +231,9 @@ private func postShortcut(_ shortcut: Shortcut) {
 
     if let keyDown = CGEvent(keyboardEventSource: source, virtualKey: shortcut.key, keyDown: true),
        let keyUp = CGEvent(keyboardEventSource: source, virtualKey: shortcut.key, keyDown: false) {
-        let flags: CGEventFlags = shortcut.withControl ? .maskControl : []
+        // Arrow keys carry SecondaryFn on real hardware (Hammerspoon #1946);
+        // without that bit macOS 26/27 ignore the synthetic shortcut.
+        let flags: CGEventFlags = shortcut.withControl ? [.maskControl, .maskSecondaryFn] : []
         keyDown.flags = flags
         keyUp.flags = flags
         keyDown.post(tap: .cghidEventTap)

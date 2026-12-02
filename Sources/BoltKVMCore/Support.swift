@@ -86,6 +86,7 @@ func usage() -> Never {
                      [--input] [--reconnect] [--key <psk>] [--request-size WxH] [--request-quality 0|1]
                      [--audio] [--audio-record <path>]   # 播放 / 落盘被控端音频
                      [--lock-on-exit]   # 退出时让被控端锁屏（默认不发锁屏命令）
+                     [--remote-action N]   # 握手后发一条 command（验证：4=切左空间 5=切右空间）
 
     utilities:
       boltkvm keygen [--path <file>] [--force]   # 生成 ~/.boltkvm-key 并打印指纹

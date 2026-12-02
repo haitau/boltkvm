@@ -735,6 +735,15 @@ public enum CLI {
         let port = UInt16(argInt(args, "--port", 7474))
         let requested = parseRequestSize(args)
         let seconds = Double(argInt(args, "--seconds", 20))
+        // `--remote-action N` sends one `command` packet carrying rawValue N
+        // right after the handshake. This is the CLI's verification path for
+        // the semantic commands (missionControl=1, showDesktop=2, spaceLeft=4,
+        // spaceRight=5, lockScreen=10); a plain client run never sends one.
+        let remoteAction: UInt8? = {
+            let raw = argInt(args, "--remote-action", -1)
+            guard (0...Int(UInt8.max)).contains(raw) else { return nil }
+            return UInt8(raw)
+        }()
         let audioRecord = argValue(args, "--audio-record", "")
         let playsAudio = args.contains("--audio")
         let lockOnExit = args.contains("--lock-on-exit")
@@ -792,6 +801,14 @@ public enum CLI {
                     // Old servers do not accept config. Never decode a 24-bit
                     // sink when the negotiation packet could not be sent.
                     use24 = false
+                }
+                if let remoteAction {
+                    do {
+                        try conn.send(packet(type: .command, payload: Data([remoteAction])))
+                        log("remote action: sent \(remoteAction)")
+                    } catch {
+                        log("remote action: send failed: \(error)")
+                    }
                 }
                 if wantsAudio {
                     let fmt: AudioWireFormat = use24 ? .int24 : .int16

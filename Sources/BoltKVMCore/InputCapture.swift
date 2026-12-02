@@ -65,6 +65,33 @@ final class InputSender {
             }
         }
     }
+
+    /// Semantic command (RemoteAction) over the same connection. Commands are
+    /// tiny and losing one reads as "the shortcut did nothing", so they always
+    /// bypass the backlog cap.
+    func sendAction(_ action: RemoteAction) {
+        send(packet(type: .command, payload: Data([action.rawValue])), critical: true)
+    }
+}
+
+/// ⌃⌥←/⌃⌥→ switches the *remote* Mac's spaces; plain ⌃←/⌃→ stays the local
+/// Mission Control hotkey (the window monitor never even sees it — that
+/// accidental behaviour is the keyboard escape hatch back to the controller,
+/// which is why the translation requires Option). Pure decision helper so the
+/// windowed and tap capture paths stay in lockstep and tests can pin the
+/// routing without sockets or real events.
+enum SpaceSwitchHotkey {
+    static let leftKey: UInt16 = 123
+    static let rightKey: UInt16 = 124
+
+    static func action(keyCode: UInt16, hasControl: Bool, hasOption: Bool) -> RemoteAction? {
+        guard hasControl, hasOption else { return nil }
+        switch keyCode {
+        case leftKey: return .spaceLeft
+        case rightKey: return .spaceRight
+        default: return nil
+        }
+    }
 }
 
 final class InputCapture {
@@ -198,6 +225,21 @@ final class InputCapture {
                 DispatchQueue.main.async { NSApp.terminate(nil) }
                 return nil
             }
+        }
+
+        // ⌃⌥←/→ → remote space switch, same translation as the windowed
+        // client. The tap sees these keys regardless of pointer position, which
+        // is exactly what full-screen CLI sessions want.
+        if type == .keyDown || type == .keyUp,
+           let action = SpaceSwitchHotkey.action(
+            keyCode: UInt16(event.getIntegerValueField(.keyboardEventKeycode)),
+            hasControl: event.flags.contains(.maskControl),
+            hasOption: event.flags.contains(.maskAlternate)) {
+            if type == .keyDown {
+                sender.sendAction(action)
+                log("input: ⌃⌥arrow → remote \(action == .spaceLeft ? "spaceLeft" : "spaceRight")")
+            }
+            return nil
         }
 
         let loc = event.location
@@ -495,6 +537,23 @@ final class WindowInputCapture {
         // A release that happened while the pointer was elsewhere never reached
         // the remote; correcting before this event keeps state in sync.
         releaseStaleModifiers(flags: flags)
+
+        // ⌃⌥←/→ switches the remote Mac's spaces via the semantic command
+        // channel — never forwarded as raw keys, because the remote Dock
+        // ignores synthetic ⌃←/→ without the SecondaryFn bit (measured on
+        // macOS 27.2.1). Press and release are both swallowed locally; repeats
+        // keep switching, matching the native hotkey.
+        if event.type == .keyDown || event.type == .keyUp,
+           let action = SpaceSwitchHotkey.action(
+            keyCode: event.keyCode,
+            hasControl: event.modifierFlags.contains(.control),
+            hasOption: event.modifierFlags.contains(.option)) {
+            if event.type == .keyDown {
+                sender.sendAction(action)
+                log("input: ⌃⌥arrow → remote \(action == .spaceLeft ? "spaceLeft" : "spaceRight")")
+            }
+            return nil
+        }
 
         func send(_ ev: InputEvent) {
             var e = ev
