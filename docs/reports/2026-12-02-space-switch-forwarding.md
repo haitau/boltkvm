@@ -1,0 +1,53 @@
+# 2026-12-02 ⌃⌥←/→ 切换被控端虚拟桌面（A-7，v0.15.0）
+
+## 背景与需求
+
+用户日常把工作分在多个虚拟桌面（主控 Pro 与被控 mini 各自都有），习惯用 Ctrl+←/→ 切桌面。远控 mini 时按下该键，实际切的是 **Pro** 的桌面（Dock 的调度中心热键在窗口服务器层消费了事件，GUI 的 `NSEvent` 本地监听根本看不到）；期望远控时能用键盘切 **mini** 的桌面。两条硬约束（与用户往返确认后定稿）：
+
+1. **Ctrl+←/→ 切回主控的行为必须原样保留**——「误切 Pro 桌面」客观上是远控时用键盘回到主控的既定出口，用户经常全屏使用，全屏空间里无处可点，该出口只能靠键盘；
+2. 不新增配置项、不新增 TCC 权限、全屏与窗口行为一致。
+
+交互模型经四选一确认，采纳「极简换键」（方案三）：Ctrl+←/→ 永远归 Pro，**⌃⌥←/→ 归 mini**。基于焦点的捕获（CGSSetGlobalHotKeyOperatingMode 让路）被否决——全屏下「失焦自动还原」自相矛盾（全屏空间无处可点，唯一出口键恰是被捕获的键）；显式开关被否决——多一步操作。
+
+## 根因（两段，均已实测）
+
+- **主控端捕获盲区**：窗口模式 `NSEvent.addLocalMonitorForEvents` 只能看到投递给本应用的事件；Ctrl+←/→ 被 Dock 注册的调度中心热键在窗口服务器层消费，不投递前台应用（Apple 事件文档明确监听器看不到 ⌘Tab 类系统消费事件）。不是事件泄漏（转发管道没有任何事件进入），是入口进不来。用户确认：按 Ctrl+←/→ 时 mini 零反应、只切 Pro。
+- **被控端裸键注入无效**：mini 的 Dock 无视合成 ⌃箭头。本次在 mini（macOS 27.2.1/26B131）实测复认：通过协议触发既有 `postShortcut(.spaceRight)`（HID 系统状态源 + `kCGHIDEventTap`，即社区验证的标准姿势，参见 spacekit 对 26.5 的实测），服务端日志确认已 post（`command: posted spaceRight ⌃→`），CGS 探针显示活跃空间 **纹丝不动**（active=1 → 1）。B1 当年对 ⌃↑ 的实测结论在 27.2.1 上对 ⌃←/→ 同样成立。
+
+## 实现（无新增配置项、无新增权限）
+
+| 位置 | 改动 |
+|---|---|
+| `InputCapture.swift` `SpaceSwitchHotkey` | 纯决策助手：keyCode 123/124 且 ⌃⌥ 同时按下 → `.spaceLeft/.spaceRight`；其余（含裸 ⌃←/→、⌃⌥↑↓）一律不翻译 |
+| `InputSender.sendAction` | 语义命令通道（`critical: true`，绕过 64 包丢弃上限——丢一条读作「按了没反应」） |
+| `WindowInputCapture.handle` | 窗口模式拦截 ⌃⌥←/→ 的 keyDown/keyUp：发命令、本地吞掉；修饰键 flagsChanged 维持原转发；连按（含 repeat）连续切换；指针不在画面内时不拦截（与其余按键同一门槛） |
+| `InputCapture.handle`（CLI tap） | 同样的翻译（tap 在 Dock 匹配之前看到事件，全屏 CLI 会话任意指针位置生效） |
+| `RemoteActionPerformer.postShortcut` | 合成箭头事件补 `SecondaryFn` 位（Hammerspoon #1946 同款技巧；macOS 26/27 只接受带 fn 位的合成 ⌃箭头） |
+| `CLI.runClient` + `usage` | `--remote-action N`：握手成功后发一条 command 包再退出（验证旗标，普通运行不带此行为） |
+| 测试 | `SpaceSwitchHotkeyTests` 5 条：⌃⌥箭头映射、裸 ⌃箭头不翻译、单修饰键不翻译、其他按键不翻译、rawValue 4/5 钉死 |
+
+兜底链（若 SecondaryFn 在后续 macOS 失效，按序启用）：① `osascript System Events key code`（crossdesk 2026-12-01 真机验证；但 boltkvm-server 是 background accessory，历史上自动化权限 -1743 拿不到授权提示，需先解决 TCC）；② SkyLight `CGSManagedDisplaySetCurrentSpace`（yabai/AeroSpace 同款，瞬时无动画，需可见序号→spaceID 映射并补 activate）；③ Dock 手势注入（带原生滑动动画，macOS 27 需改走 `CGEventSetHIDEvent` 的 IOHIDEvent 路径，参考 Mac Mouse Fix / dockswipe）。
+
+## 验证（2026-12-02 夜间窗口）
+
+- `swift build -c release` 通过；`scripts/test.sh` **117 项 / 1 skip（历史遗留）/ 0 failures**（基线 112 + 新增 5）。
+- **Spike（mini，0.15.0 部署前）**：CGS 探针（dlopen SkyLight `CGSGetActiveSpace`，只读免 TCC）显示 mini 4 空间 `[1, 4, 6, 5]`。CLI `--remote-action` 驱动：
+  - 旧主路径：`sent 5` 后活跃空间 1 → 1（死，复认）；
+  - 补 SecondaryFn 后：`1 →(right) 4 →(right) 6 →(left) 4 →(left) 1`——双向、连按连续切、到边界不回绕（与原生一致），带原生动画。
+- **最终部署**：`deploy-app.sh` 双端 0.15.0，签名身份未变、TCC 保留；mini 复测 `1 → 4 → 1` 通过，探针确认还原到原空间。
+- 验证工具沉淀：mini 上的 `/tmp/sp_probe`（CGS 活跃空间探针）与 CLI `--remote-action`，后续回归可直接复用。
+
+## 未验证边界（晨检 30 秒）
+
+- **GUI 窗口模式物理按键端到端**：夜间 Pro 处于锁屏（`CGSSessionScreenIsLocked=Yes`，loginwindow 持有 Secure Input），合成按键无法驱动 GUI，故「物理按下 ⌃⌥→ → 本地监听收到 → 命令发出 → mini 切桌面」最后一环未人工验证。该环节属非热键按键的常规投递路径（本地监听能看到一切未被系统消费的按键），风险低；路由决策已单测钉死。
+- 晨检步骤：解锁 Pro → BoltKVM 连 mini → 按 **⌃⌥→**（mini 应切右，客户端日志出现 `input: ⌃⌥arrow → remote spaceRight`）→ 按 **Ctrl+→**（应切 Pro 自己的桌面，mini 不动）。若 GUI 无反应：`boltkvm inputprobe --seconds 20` 期间再按 ⌃⌥→，探针无记录即说明有第三方工具把 ⌃⌥←/→ 注册成了全局热键（Pro 上现跑着 UURemote 等，需逐一排除）。
+- CLI `--input` 全屏模式的物理按键端到端同理未人工验证（tap 在热键之前，机制上不受第三方热键影响）。
+- 长跑类（8 小时输入连续性）未做：本次改动只新增两条命令包路径，不触碰既有转发路径；按仓库节奏并入下次夜间长跑即可。
+
+## 参考
+
+- spacekit（macOS 26.5 实测合成 ⌃箭头需 HID 源 + HID tap；26 上 Dock 仍无视普通源合成事件）：https://github.com/cehbz/spacekit
+- crossdesk PR #396（2026-12-01，macOS 远控真机验证 ⌃箭头兜底链）：https://github.com/kunkundi/crossdesk/pull/396
+- Hammerspoon #1946（箭头键补 SecondaryFn 位）：https://github.com/Hammerspoon/hammerspoon/issues/1946
+- Jump Desktop「Send system shortcuts to the host」（业界对照：焦点即模式 + 保留本地键 + Ctrl+Option+箭头映射远程 Spaces）：https://docs.jumpdesktop.com/viewer/session/system-shortcuts/
+- Apple 事件处理文档（监听器看不到系统消费的事件）：https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/EventOverview/MonitoringEvents/MonitoringEvents.html
