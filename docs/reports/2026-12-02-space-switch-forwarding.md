@@ -68,6 +68,12 @@
 
 **Spotlight 实测两个坑（2026-12-03 上午，均已修）**：① 27 的 Spotlight 面板由 **WindowManager** 进程承载（layer 16 浮层），按 owner 前缀 "Spotlight" 永远找不到；② mini 熄屏（虚拟屏待机）时窗口 `onScreen` 标记全 false，`onScreenOnly` 检测恒空——两者叠加使首版检测必然误报"未出现"。已改为全量窗口表 + `owner == WindowManager && layer >= 16` 判定，部署后 `--remote-action 11` 日志实测 `spotlight panel visible`（检测路径生效）。**`open -a Spotlight` 在 27 上 launchd 报 RBSRequestError 5 拒绝拉起**，但请求仍会唤醒面板（layer-16 窗口实测出现）——兜底保留兼容老系统，错误码无害。未验证（需用户接会话目视）：合成 ⌘Space 对面板的开/关响应（熄屏无头环境无法目视判定）、⌃⌥↓ 的 App Exposé 视觉效果。实测遗留：熄屏前召唤的面板窗口仍挂在 mini（layer 16），用户重连后按一下 Esc 即可关闭（Esc 走常规键转发，可用）。
 
+## 2026-12-03 崩溃修复：快捷键面板 × 鼠鬚管输入法
+
+面板上线后用户实机即崩（查看快捷键列表时按 ⇧⌘Space，或关闭面板时）。三份崩溃报告（100956/101437/101623）同签名：主线程 `objc_release` in `AutoreleasePoolPage::releaseUntil`（pool 排空时过度释放，按压后数秒延迟崩）。根因：面板用 **NSTextView** 展示键位——NSTextView 是文本输入上下文，按键进入输入法会话；用户输入法为**鼠鬚管（Rime）**，第三方输入法与宿主的交互把 BoltKVM 带进过度释放。修复：面板行改用 `NSTextField.label`（非文本输入上下文，输入法不被咨询），窗口强引用保留 + `isReleasedWhenClosed = false` + 复用（消除局部变量 NSWindow 的双重释放风险面）。
+
+复现矩阵（修复后 0.15.0 (289)，鼠鬚管环境，全部存活）：面板内 ⇧⌘Space ×3 + 8s 观察通过（修复前必崩）；关面板、重开 ×2 通过；会话内 ⌃⌥→ / ⇧⌘Space 翻译路径通过且 mini 日志 `spotlight panel visible`（⇧⌘Space 端到端实锤）；+10s 延迟观察通过。
+
 ## 参考
 
 - spacekit（macOS 26.5 实测合成 ⌃箭头需 HID 源 + HID tap；26 上 Dock 仍无视普通源合成事件）：https://github.com/cehbz/spacekit
