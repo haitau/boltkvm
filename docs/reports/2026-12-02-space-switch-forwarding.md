@@ -64,7 +64,9 @@
 - 客户端 `RemoteHotkeyTranslation` 新增 `spotlightKey = 49`（⌘+⇧ 命中，翻译签名扩为四修饰键）；shouldFire 归入覆盖层（首按触发）；
 - **快捷键面板**：工具栏新增「快捷键」按钮 + 菜单「远端 → 快捷键…」，非模态小窗列出全部翻译键位（⌃⌥←/→、⌃⌥↑、⌃⌥↓、⇧⌘Space、⌃⌥⌘Q、Ctrl+箭头本机保留），zh-Hans/en 双语。
 
-测试 120 → 122 项全绿（新增 ⇧⌘Space 映射、裸 ⌘Space 不翻译、rawValue==11 钉死）。部署：双端更新（服务端 spotlight=11 + 客户端翻译），部署后用 CLI `--remote-action 11` 服务端日志验证面板可见性。
+测试 120 → 122 项全绿（新增 ⇧⌘Space 映射、裸 ⌘Space 不翻译、rawValue==11 钉死）。部署：双端更新（服务端 spotlight=11 + 客户端翻译）。
+
+**Spotlight 实测两个坑（2026-12-03 上午，均已修）**：① 27 的 Spotlight 面板由 **WindowManager** 进程承载（layer 16 浮层），按 owner 前缀 "Spotlight" 永远找不到；② mini 熄屏（虚拟屏待机）时窗口 `onScreen` 标记全 false，`onScreenOnly` 检测恒空——两者叠加使首版检测必然误报"未出现"。已改为全量窗口表 + `owner == WindowManager && layer >= 16` 判定，部署后 `--remote-action 11` 日志实测 `spotlight panel visible`（检测路径生效）。**`open -a Spotlight` 在 27 上 launchd 报 RBSRequestError 5 拒绝拉起**，但请求仍会唤醒面板（layer-16 窗口实测出现）——兜底保留兼容老系统，错误码无害。未验证（需用户接会话目视）：合成 ⌘Space 对面板的开/关响应（熄屏无头环境无法目视判定）、⌃⌥↓ 的 App Exposé 视觉效果。实测遗留：熄屏前召唤的面板窗口仍挂在 mini（layer 16），用户重连后按一下 Esc 即可关闭（Esc 走常规键转发，可用）。
 
 ## 参考
 
