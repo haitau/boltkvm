@@ -43,6 +43,9 @@ final class ClientController: NSWindowController, NSWindowDelegate {
     private static let tbDesktop = NSToolbarItem.Identifier("boltkvm.desktop")
     private static let tbHotkeys = NSToolbarItem.Identifier("boltkvm.hotkeys")
     private static let tbStatus = NSToolbarItem.Identifier("boltkvm.status")
+    /// 快捷键说明面板的强引用（关窗后 isReleasedWhenClosed=false 仅隐藏，
+    /// 重开复用同一窗口——不能用局部变量创建 NSWindow，见 showHotkeyHelp）。
+    private var hotkeysWindow: NSWindow?
     /// Live `fps · bitrate` label hosted in the toolbar's trailing edge.
     private let toolbarStatusLabel = NSTextField(labelWithString: "")
     /// "桌面" becomes "还原窗口" after the remote moved its windows aside, so the
@@ -592,19 +595,20 @@ final class ClientController: NSWindowController, NSWindowDelegate {
 
     /// 快捷键说明面板：远控会话里哪些键被翻译成远端动作、哪些保持本机。
     /// 非模态小窗，工具栏按钮与「远端」菜单共用。
+    ///
+    /// 实现注意（2026-12-03 崩溃复盘）：这里必须用 `NSTextField.label` 而
+    /// 不能用 `NSTextView`——NSTextView 是文本输入上下文，按键会经过输入法
+    /// 会话（用户是鼠鬚管/Rime），第三方输入法与宿主的交互曾把 BoltKVM 带
+    /// 进 pool 排空时的过度释放（EXC_BAD_ACCESS，详见
+    /// docs/reports/2026-12-02-space-switch-forwarding.md）。label 不是输入
+    /// 上下文，输入法不会被咨询。窗口强引用保留 + isReleasedWhenClosed =
+    /// false，避免关窗后的双重释放。
     @objc func showHotkeyHelp() {
-        let windowTitle = L.t("client.hotkeys.title")
-        if let existing = NSApp.windows.first(where: { $0.identifier?.rawValue == "boltkvm.hotkeys" }) {
-            existing.makeKeyAndOrderFront(nil)
+        if let hotkeysWindow {
+            hotkeysWindow.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
-        let text = NSTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 210))
-        text.isEditable = false
-        text.textContainerInset = NSSize(width: 14, height: 12)
-        let body = NSMutableAttributedString()
-        let para = NSMutableParagraphStyle()
-        para.paragraphSpacing = 6
         let rows: [(String, String)] = [
             ("⌃⌥← / ⌃⌥→", L.t("client.hotkeys.spaces")),
             ("⌃⌥↑", L.t("client.hotkeys.missionControl")),
@@ -613,29 +617,38 @@ final class ClientController: NSWindowController, NSWindowDelegate {
             ("⌃⌥⌘Q", L.t("client.hotkeys.quit")),
             ("Ctrl+←/→/↑/↓", L.t("client.hotkeys.local")),
         ]
-        for (keys, what) in rows {
-            let key = NSAttributedString(string: keys.padding(toLength: 14, withPad: " ", startingAt: 0) + "  ",
-                                         attributes: [.font: NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)])
-            let desc = NSAttributedString(string: what + "\n",
-                                          attributes: [.font: NSFont.systemFont(ofSize: 13), .paragraphStyle: para])
-            body.append(key)
-            body.append(desc)
-        }
-        text.textStorage?.setAttributedString(body)
-        let size = NSSize(width: 430, height: 250)
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+        let stack = NSStackView(views: rows.map { keys, what -> NSView in
+            let keyLabel = NSTextField(labelWithString: keys)
+            keyLabel.font = .monospacedSystemFont(ofSize: 13, weight: .semibold)
+            keyLabel.alignment = .left
+            keyLabel.setContentHuggingPriority(.required, for: .horizontal)
+            keyLabel.widthAnchor.constraint(equalToConstant: 140).isActive = true
+            let descLabel = NSTextField(labelWithString: what)
+            descLabel.font = .systemFont(ofSize: 13)
+            descLabel.alignment = .left
+            descLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let row = NSStackView(views: [keyLabel, descLabel])
+            row.orientation = .horizontal
+            row.spacing = 14
+            row.alignment = NSLayoutConstraint.Attribute.centerY
+            return row
+        })
+        stack.orientation = .vertical
+        stack.alignment = NSLayoutConstraint.Attribute.leading
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 16, left: 18, bottom: 16, right: 18)
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: NSSize(width: 540, height: 240)),
                               styleMask: [.titled, .closable],
                               backing: .buffered, defer: false)
         window.identifier = NSUserInterfaceItemIdentifier("boltkvm.hotkeys")
-        window.title = windowTitle
-        let scroll = NSScrollView(frame: NSRect(origin: .zero, size: size))
-        scroll.documentView = text
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        window.contentView = scroll
+        window.title = L.t("client.hotkeys.title")
+        window.isReleasedWhenClosed = false
+        window.contentView = stack
+        window.setContentSize(NSSize(width: 540, height: stack.fittingSize.height + 30))
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        hotkeysWindow = window
     }
 
     private func updateDesktopButton() {
