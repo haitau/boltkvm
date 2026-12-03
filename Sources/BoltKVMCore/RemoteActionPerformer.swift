@@ -190,35 +190,46 @@ func performRemoteAction(_ action: RemoteAction) {
         if !ok { ok = mediaRemotePause(3, nil) }
         log(ok ? "media: paused the current Now Playing app" : "media: pause command was rejected")
     case .spotlight:
-        // 聚焦搜索走 ⌘Space 合成热键。该家族在 27.2.1 上 ⌃箭头已证可用，
-        // ⌘Space 未单独实测，所以发完后异步确认 Spotlight 面板真的出现，
-        // 没有就退回 `open -a Spotlight`（LSOpen 无需额外授权）。异步执行，
-        // 绝不阻塞注入主线程。
+        // 聚焦搜索走 ⌘Space 合成热键；面板在 27 上由 WindowManager 进程承载
+        // （layer 16 浮层——旧版归 Spotlight 进程，不能按 owner 找）。屏幕
+        // 休眠时窗口的 onScreen 标记全为 false，所以扫全量窗口表而非
+        // on-screen（2026-12-03 实测：休眠虚拟屏上 onScreenOnly 恒空，误判
+        // "未出现"）。未检测到面板时退回 `open -a Spotlight`——27 的 launchd
+        // 会报 RBSRequestError 5 拒绝拉起，但请求仍会唤醒面板（实测），留着
+        // 兼容老系统。检测与兜底都异步执行，绝不阻塞注入主线程。
         postShortcut(.spotlight)
         DispatchQueue.global(qos: .userInitiated).async {
-            if waitVisible(ownerPrefix: "Spotlight", seconds: 1.2) {
+            if waitSpotlightPanel(seconds: 1.2) {
                 log("command: spotlight panel visible")
-                return
+            } else {
+                log("command: spotlight panel not detected; trying open -a Spotlight")
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                p.arguments = ["-a", "Spotlight"]
+                try? p.run()
+                _ = waitSpotlightPanel(seconds: 1.5)
             }
-            log("command: spotlight panel not detected; falling back to open -a Spotlight")
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            p.arguments = ["-a", "Spotlight"]
-            try? p.run()
-            _ = waitVisible(ownerPrefix: "Spotlight", seconds: 1.5)
         }
     }
 }
 
-/// On-screen window whose owner name starts with `prefix`（聚焦搜索面板归
-/// Spotlight 进程）。只读窗口元数据，不需要屏幕录制授权。
-private func waitVisible(ownerPrefix: String, seconds: TimeInterval) -> Bool {
+/// 27 的 Spotlight 面板是 WindowManager 名下 layer ≥ 16 的浮层；屏幕休眠时
+/// `onScreen` 标记不可靠，因此扫全量窗口表。通知横幅同属浮层层段，误报的
+/// 代价只是跳过 `open -a` 兜底，可接受。
+private func spotlightPanelDetected() -> Bool {
+    guard let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
+        return false
+    }
+    return list.contains {
+        ($0[kCGWindowOwnerName as String] as? String) == "WindowManager"
+            && ($0[kCGWindowLayer as String] as? Int).map { $0 >= 16 } == true
+    }
+}
+
+private func waitSpotlightPanel(seconds: TimeInterval) -> Bool {
     let deadline = Date().addingTimeInterval(seconds)
     while Date() < deadline {
-        if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]],
-           list.contains(where: { ($0[kCGWindowOwnerName as String] as? String)?.hasPrefix(ownerPrefix) == true }) {
-            return true
-        }
+        if spotlightPanelDetected() { return true }
         usleep(120_000)
     }
     return false
