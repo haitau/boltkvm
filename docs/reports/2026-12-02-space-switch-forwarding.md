@@ -55,6 +55,17 @@
 
 测试 117 → 120 项全绿。部署边界：⌃⌥↑ 仅需客户端更新；⌃⌥↓ 需 mini 服务端同步更新（`.appWindows` 路径变更），与 GUI 物理按键端到端晨检项一起由用户择机断会话部署（当日上午 Pro 未锁屏、存在活跃会话，未自动化驱动 GUI / 未中断会话部署）。
 
+## 2026-12-03 增补（续）：⇧⌘Space 被控端聚焦搜索 + 快捷键面板
+
+用户追加：⌘Space 是主控聚焦搜索热键（盲区家族），远端入口定为 **⇧⌘Space**（macOS 默认无绑定，窗口/tap 两条捕获路径都可见）。实现：
+
+- 协议新增 `RemoteAction.spotlight = 11`（A-6 追加模式，旧服务端忽略未知字节）；
+- 服务端 `Shortcut` 泛化出修饰键规格（⌃+fn 箭头族 / ⌘ Spotlight / 无修饰 F11），`performRemoteAction(.spotlight)` 发合成 ⌘Space（HID 源 + HID tap）后**异步**用 CGWindowList（owner 前缀 `Spotlight`）确认面板出现，1.2 s 未出现自动退回 `open -a Spotlight`（LSOpen 免授权）再确认 1.5 s；异步执行避免阻塞注入主线程；
+- 客户端 `RemoteHotkeyTranslation` 新增 `spotlightKey = 49`（⌘+⇧ 命中，翻译签名扩为四修饰键）；shouldFire 归入覆盖层（首按触发）；
+- **快捷键面板**：工具栏新增「快捷键」按钮 + 菜单「远端 → 快捷键…」，非模态小窗列出全部翻译键位（⌃⌥←/→、⌃⌥↑、⌃⌥↓、⇧⌘Space、⌃⌥⌘Q、Ctrl+箭头本机保留），zh-Hans/en 双语。
+
+测试 120 → 122 项全绿（新增 ⇧⌘Space 映射、裸 ⌘Space 不翻译、rawValue==11 钉死）。部署：双端更新（服务端 spotlight=11 + 客户端翻译），部署后用 CLI `--remote-action 11` 服务端日志验证面板可见性。
+
 ## 参考
 
 - spacekit（macOS 26.5 实测合成 ⌃箭头需 HID 源 + HID tap；26 上 Dock 仍无视普通源合成事件）：https://github.com/cehbz/spacekit

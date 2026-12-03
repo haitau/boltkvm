@@ -74,29 +74,39 @@ final class InputSender {
     }
 }
 
-/// ⌃⌥←/⌃⌥→ 切换远端空间、⌃⌥↑ 远端调度中心、⌃⌥↓ 远端 App Exposé；裸
-/// ⌃←/→/↑↓ 保持主控本机调度中心热键不变（窗口监听根本看不到它们——那个
-/// "盲区"是键盘切回主控的既定出口，所以翻译必须要求 Option）。纯决策助手，
+/// ⌃⌥←/⌃⌥→ 切换远端空间、⌃⌥↑ 远端调度中心、⌃⌥↓ 远端 App Exposé、
+/// ⇧⌘Space 远端聚焦搜索；裸 ⌃箭头 与 ⌘Space 保持主控本机行为（窗口监听
+/// 根本看不到系统热键——那个"盲区"是键盘切回主控的既定出口）。纯决策助手，
 /// 窗口与 tap 两条捕获路径共用，测试无需真实事件即可钉住路由。
 enum RemoteHotkeyTranslation {
     static let leftKey: UInt16 = 123
     static let rightKey: UInt16 = 124
     static let missionControlKey: UInt16 = 126
     static let appWindowsKey: UInt16 = 125
+    static let spotlightKey: UInt16 = 49   // Space
 
-    static func action(keyCode: UInt16, hasControl: Bool, hasOption: Bool) -> RemoteAction? {
-        guard hasControl, hasOption else { return nil }
+    static func action(keyCode: UInt16, control: Bool, option: Bool,
+                       command: Bool, shift: Bool) -> RemoteAction? {
         switch keyCode {
-        case leftKey: return .spaceLeft
-        case rightKey: return .spaceRight
-        case missionControlKey: return .missionControl
-        case appWindowsKey: return .appWindows
-        default: return nil
+        case leftKey, rightKey, missionControlKey, appWindowsKey:
+            guard control, option else { return nil }
+            switch keyCode {
+            case leftKey: return .spaceLeft
+            case rightKey: return .spaceRight
+            case missionControlKey: return .missionControl
+            default: return .appWindows
+            }
+        case spotlightKey:
+            // ⌘Space 是主控聚焦搜索的热键（盲区），远端入口用 ⇧⌘Space。
+            guard command, shift else { return nil }
+            return .spotlight
+        default:
+            return nil
         }
     }
 
-    /// 调度中心 / App Exposé 是开合式覆盖层，按住不放重复触发只会闪屏；
-    /// 空间切换则与原生热键一致，按住连续切。
+    /// 调度中心 / App Exposé / 聚焦搜索是开合式覆盖层，按住不放重复触发
+    /// 只会闪屏；空间切换则与原生热键一致，按住连续切。
     static func shouldFire(_ action: RemoteAction, isRepeat: Bool) -> Bool {
         if isRepeat { return action == .spaceLeft || action == .spaceRight }
         return true
@@ -242,8 +252,10 @@ final class InputCapture {
         if type == .keyDown || type == .keyUp,
            let action = RemoteHotkeyTranslation.action(
             keyCode: UInt16(event.getIntegerValueField(.keyboardEventKeycode)),
-            hasControl: event.flags.contains(.maskControl),
-            hasOption: event.flags.contains(.maskAlternate)) {
+            control: event.flags.contains(.maskControl),
+            option: event.flags.contains(.maskAlternate),
+            command: event.flags.contains(.maskCommand),
+            shift: event.flags.contains(.maskShift)) {
             let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
             if type == .keyDown, RemoteHotkeyTranslation.shouldFire(action, isRepeat: isRepeat) {
                 sender.sendAction(action)
@@ -548,14 +560,17 @@ final class WindowInputCapture {
         // the remote; correcting before this event keeps state in sync.
         releaseStaleModifiers(flags: flags)
 
-        // ⌃⌥←/→ 切远端空间、⌃⌥↑ 开远端调度中心——语义命令，不转发裸键
-        // （远端 Dock 无视缺 SecondaryFn 位的合成 ⌃箭头，2026-12-02 于
-        // macOS 27.2.1 实测）。按下与抬起都本地吞掉；调度中心只在首按触发。
+        // ⌃⌥←/→ 切远端空间、⌃⌥↑/↓ 调度中心/App Exposé、⇧⌘Space 聚焦搜索
+        // ——语义命令，不转发裸键（远端 Dock 无视缺 SecondaryFn 位的合成
+        // ⌃箭头，2026-12-02 于 macOS 27.2.1 实测）。按下与抬起都本地吞掉；
+        // 覆盖层类只在首按触发。
         if event.type == .keyDown || event.type == .keyUp,
            let action = RemoteHotkeyTranslation.action(
             keyCode: event.keyCode,
-            hasControl: event.modifierFlags.contains(.control),
-            hasOption: event.modifierFlags.contains(.option)) {
+            control: event.modifierFlags.contains(.control),
+            option: event.modifierFlags.contains(.option),
+            command: event.modifierFlags.contains(.command),
+            shift: event.modifierFlags.contains(.shift)) {
             if event.type == .keyDown, RemoteHotkeyTranslation.shouldFire(action, isRepeat: event.isARepeat) {
                 sender.sendAction(action)
                 log("input: ⌃⌥hotkey → remote \(action)")

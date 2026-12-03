@@ -41,6 +41,7 @@ final class ClientController: NSWindowController, NSWindowDelegate {
 
     private static let tbMission = NSToolbarItem.Identifier("boltkvm.missionControl")
     private static let tbDesktop = NSToolbarItem.Identifier("boltkvm.desktop")
+    private static let tbHotkeys = NSToolbarItem.Identifier("boltkvm.hotkeys")
     private static let tbStatus = NSToolbarItem.Identifier("boltkvm.status")
     /// Live `fps · bitrate` label hosted in the toolbar's trailing edge.
     private let toolbarStatusLabel = NSTextField(labelWithString: "")
@@ -589,6 +590,54 @@ final class ClientController: NSWindowController, NSWindowDelegate {
         session?.sendCommand(desktopHidden ? .showDesktop : .hideDesktop)
     }
 
+    /// 快捷键说明面板：远控会话里哪些键被翻译成远端动作、哪些保持本机。
+    /// 非模态小窗，工具栏按钮与「远端」菜单共用。
+    @objc func showHotkeyHelp() {
+        let windowTitle = L.t("client.hotkeys.title")
+        if let existing = NSApp.windows.first(where: { $0.identifier?.rawValue == "boltkvm.hotkeys" }) {
+            existing.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let text = NSTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 210))
+        text.isEditable = false
+        text.textContainerInset = NSSize(width: 14, height: 12)
+        let body = NSMutableAttributedString()
+        let para = NSMutableParagraphStyle()
+        para.paragraphSpacing = 6
+        let rows: [(String, String)] = [
+            ("⌃⌥← / ⌃⌥→", L.t("client.hotkeys.spaces")),
+            ("⌃⌥↑", L.t("client.hotkeys.missionControl")),
+            ("⌃⌥↓", L.t("client.hotkeys.appWindows")),
+            ("⇧⌘Space", L.t("client.hotkeys.spotlight")),
+            ("⌃⌥⌘Q", L.t("client.hotkeys.quit")),
+            ("Ctrl+←/→/↑/↓", L.t("client.hotkeys.local")),
+        ]
+        for (keys, what) in rows {
+            let key = NSAttributedString(string: keys.padding(toLength: 14, withPad: " ", startingAt: 0) + "  ",
+                                         attributes: [.font: NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)])
+            let desc = NSAttributedString(string: what + "\n",
+                                          attributes: [.font: NSFont.systemFont(ofSize: 13), .paragraphStyle: para])
+            body.append(key)
+            body.append(desc)
+        }
+        text.textStorage?.setAttributedString(body)
+        let size = NSSize(width: 430, height: 250)
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                              styleMask: [.titled, .closable],
+                              backing: .buffered, defer: false)
+        window.identifier = NSUserInterfaceItemIdentifier("boltkvm.hotkeys")
+        window.title = windowTitle
+        let scroll = NSScrollView(frame: NSRect(origin: .zero, size: size))
+        scroll.documentView = text
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        window.contentView = scroll
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     private func updateDesktopButton() {
         guard let item = desktopToolbarItem else { return }
         item.label = desktopHidden ? L.t("client.toolbar.desktop.restore")
@@ -654,7 +703,7 @@ final class ClientController: NSWindowController, NSWindowDelegate {
 
 extension ClientController: NSToolbarDelegate {
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.flexibleSpace, Self.tbMission, Self.tbDesktop, .flexibleSpace, Self.tbStatus]
+        [.flexibleSpace, Self.tbMission, Self.tbDesktop, Self.tbHotkeys, .flexibleSpace, Self.tbStatus]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -679,6 +728,12 @@ extension ClientController: NSToolbarDelegate {
                                             action: #selector(showDesktop))
             desktopToolbarItem = desktop
             return desktop
+        case Self.tbHotkeys:
+            return actionToolbarItem(Self.tbHotkeys,
+                                     title: L.t("client.toolbar.hotkeys"),
+                                     symbol: "keyboard",
+                                     tip: L.t("client.toolbar.hotkeys.tip"),
+                                     action: #selector(showHotkeyHelp))
         case Self.tbStatus:
             toolbarStatusLabel.setFrameSize(NSSize(width: 150, height: 18))
             toolbarStatusLabel.alignment = .right

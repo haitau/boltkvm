@@ -144,3 +144,14 @@
 "server.panel.rotate.failed" = "重新生成失败：%@";
 "client.state.badKey" = "被控端拒绝了连接，多半是连接密码不对（%@）";
 "server.panel.openAccessibility" = "辅助功能权限…";
+
+"menu.remote.hotkeys" = "快捷键…";
+"client.toolbar.hotkeys" = "快捷键";
+"client.toolbar.hotkeys.tip" = "远控会话的键盘快捷键列表";
+"client.hotkeys.title" = "远控快捷键";
+"client.hotkeys.spaces" = "被控端切换左/右桌面（按住连续切）";
+"client.hotkeys.missionControl" = "被控端调度中心";
+"client.hotkeys.appWindows" = "被控端 App Exposé（当前应用窗口）";
+"client.hotkeys.spotlight" = "被控端聚焦搜索（Spotlight）";
+"client.hotkeys.quit" = "退出远控（仅 CLI 全屏模式）";
+"client.hotkeys.local" = "主控本机切桌面 / 调度中心 / 应用窗口（原样保留，不转发）";

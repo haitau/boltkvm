@@ -189,11 +189,43 @@ func performRemoteAction(_ action: RemoteAction) {
         var ok = mediaRemotePause(1, nil)
         if !ok { ok = mediaRemotePause(3, nil) }
         log(ok ? "media: paused the current Now Playing app" : "media: pause command was rejected")
+    case .spotlight:
+        // 聚焦搜索走 ⌘Space 合成热键。该家族在 27.2.1 上 ⌃箭头已证可用，
+        // ⌘Space 未单独实测，所以发完后异步确认 Spotlight 面板真的出现，
+        // 没有就退回 `open -a Spotlight`（LSOpen 无需额外授权）。异步执行，
+        // 绝不阻塞注入主线程。
+        postShortcut(.spotlight)
+        DispatchQueue.global(qos: .userInitiated).async {
+            if waitVisible(ownerPrefix: "Spotlight", seconds: 1.2) {
+                log("command: spotlight panel visible")
+                return
+            }
+            log("command: spotlight panel not detected; falling back to open -a Spotlight")
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            p.arguments = ["-a", "Spotlight"]
+            try? p.run()
+            _ = waitVisible(ownerPrefix: "Spotlight", seconds: 1.5)
+        }
     }
 }
 
+/// On-screen window whose owner name starts with `prefix`（聚焦搜索面板归
+/// Spotlight 进程）。只读窗口元数据，不需要屏幕录制授权。
+private func waitVisible(ownerPrefix: String, seconds: TimeInterval) -> Bool {
+    let deadline = Date().addingTimeInterval(seconds)
+    while Date() < deadline {
+        if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]],
+           list.contains(where: { ($0[kCGWindowOwnerName as String] as? String)?.hasPrefix(ownerPrefix) == true }) {
+            return true
+        }
+        usleep(120_000)
+    }
+    return false
+}
+
 private enum Shortcut {
-    case missionControl, showDesktop, appWindows, spaceLeft, spaceRight
+    case missionControl, showDesktop, appWindows, spaceLeft, spaceRight, spotlight
 
     var key: CGKeyCode {
         switch self {
@@ -202,6 +234,31 @@ private enum Shortcut {
         case .showDesktop: return 103      // F11
         case .spaceLeft: return 123        // ←
         case .spaceRight: return 124       // →
+        case .spotlight: return 49         // Space
+        }
+    }
+
+    /// Flags for the final keystroke. Arrows carry SecondaryFn (fn) — without
+    /// that bit macOS 26/27 ignore the synthetic shortcut (Hammerspoon #1946,
+    /// measured 2026-12-02 on 27.2.1). Spotlight is ⌘Space: command, no fn.
+    var flags: CGEventFlags {
+        switch self {
+        case .missionControl, .appWindows, .spaceLeft, .spaceRight:
+            return [.maskControl, .maskSecondaryFn]
+        case .showDesktop:
+            return []
+        case .spotlight:
+            return [.maskCommand]
+        }
+    }
+
+    /// The physical modifier key held before `key` (⌃ for the arrow family,
+    /// ⌘ for Spotlight); nil when the shortcut has no modifier.
+    var modifierKey: CGKeyCode? {
+        switch self {
+        case .missionControl, .appWindows, .spaceLeft, .spaceRight: return 59 // ⌃
+        case .spotlight: return 55                                            // ⌘
+        case .showDesktop: return nil
         }
     }
 
@@ -212,35 +269,31 @@ private enum Shortcut {
         case .showDesktop: return "showDesktop F11"
         case .spaceLeft: return "spaceLeft ⌃←"
         case .spaceRight: return "spaceRight ⌃→"
+        case .spotlight: return "spotlight ⌘Space"
         }
     }
-
-    var withControl: Bool { self != .showDesktop }
 }
-
-private let controlKey: CGKeyCode = 59
 
 private func postShortcut(_ shortcut: Shortcut) {
     let source = CGEventSource(stateID: .hidSystemState)
 
-    if shortcut.withControl, let down = CGEvent(keyboardEventSource: source, virtualKey: controlKey, keyDown: true) {
-        down.flags = .maskControl
+    if let modKey = shortcut.modifierKey,
+       let down = CGEvent(keyboardEventSource: source, virtualKey: modKey, keyDown: true) {
+        down.flags = shortcut.flags
         down.post(tap: .cghidEventTap)
     }
 
     if let keyDown = CGEvent(keyboardEventSource: source, virtualKey: shortcut.key, keyDown: true),
        let keyUp = CGEvent(keyboardEventSource: source, virtualKey: shortcut.key, keyDown: false) {
-        // Arrow keys carry SecondaryFn on real hardware (Hammerspoon #1946);
-        // without that bit macOS 26/27 ignore the synthetic shortcut.
-        let flags: CGEventFlags = shortcut.withControl ? [.maskControl, .maskSecondaryFn] : []
-        keyDown.flags = flags
-        keyUp.flags = flags
+        keyDown.flags = shortcut.flags
+        keyUp.flags = shortcut.flags
         keyDown.post(tap: .cghidEventTap)
         usleep(40_000)
         keyUp.post(tap: .cghidEventTap)
     }
 
-    if shortcut.withControl, let up = CGEvent(keyboardEventSource: source, virtualKey: controlKey, keyDown: false) {
+    if let modKey = shortcut.modifierKey,
+       let up = CGEvent(keyboardEventSource: source, virtualKey: modKey, keyDown: false) {
         up.flags = []
         up.post(tap: .cghidEventTap)
     }

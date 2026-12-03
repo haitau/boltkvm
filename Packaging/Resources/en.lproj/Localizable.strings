@@ -143,3 +143,14 @@
 "server.panel.rotate.failed" = "Rotation failed: %@";
 "client.state.badKey" = "The host refused the connection — most likely a wrong password (%@)";
 "server.panel.openAccessibility" = "Accessibility…";
+
+"menu.remote.hotkeys" = "Keyboard Shortcuts…";
+"client.toolbar.hotkeys" = "Shortcuts";
+"client.toolbar.hotkeys.tip" = "List of remote-session keyboard shortcuts";
+"client.hotkeys.title" = "Remote Keyboard Shortcuts";
+"client.hotkeys.spaces" = "Switch remote left/right desktop (hold to repeat)";
+"client.hotkeys.missionControl" = "Remote Mission Control";
+"client.hotkeys.appWindows" = "Remote App Exposé";
+"client.hotkeys.spotlight" = "Remote Spotlight";
+"client.hotkeys.quit" = "Quit remote session (CLI fullscreen only)";
+"client.hotkeys.local" = "Local desktop / Mission Control / App Exposé (kept local, never forwarded)";

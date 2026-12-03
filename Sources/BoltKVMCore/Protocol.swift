@@ -188,6 +188,12 @@ enum RemoteAction: UInt8 {
     /// Appended, never renumbered — an old server ignores the unknown byte, an
     /// old client never sends it, so both ends stay compatible across versions.
     case lockScreen = 10
+    /// The controller pressed ⇧⌘Space: summon Spotlight (聚焦搜索) on the
+    /// controlled Mac. Plain ⌘Space is Spotlight's own hotkey and never reaches
+    /// the windowed client (same blind spot as the Mission Control keys), so
+    /// the remote entry needs a modifier shift of its own. Appended, never
+    /// renumbered — see `lockScreen`.
+    case spotlight = 11
 }
 
 /// Whether ending the remote session now must ask the controlled Mac to lock
