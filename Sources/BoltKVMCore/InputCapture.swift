@@ -74,23 +74,29 @@ final class InputSender {
     }
 }
 
-/// ⌃⌥←/⌃⌥→ switches the *remote* Mac's spaces; plain ⌃←/⌃→ stays the local
-/// Mission Control hotkey (the window monitor never even sees it — that
-/// accidental behaviour is the keyboard escape hatch back to the controller,
-/// which is why the translation requires Option). Pure decision helper so the
-/// windowed and tap capture paths stay in lockstep and tests can pin the
-/// routing without sockets or real events.
-enum SpaceSwitchHotkey {
+/// ⌃⌥←/⌃⌥→ 切换远端空间、⌃⌥↑ 打开远端调度中心；裸 ⌃←/→/↑ 保持主控本机
+/// 调度中心热键不变（窗口监听根本看不到它们——那个"盲区"是键盘切回主控的
+/// 既定出口，所以翻译必须要求 Option）。纯决策助手，窗口与 tap 两条捕获
+/// 路径共用，测试无需真实事件即可钉住路由。
+enum RemoteHotkeyTranslation {
     static let leftKey: UInt16 = 123
     static let rightKey: UInt16 = 124
+    static let missionControlKey: UInt16 = 126
 
     static func action(keyCode: UInt16, hasControl: Bool, hasOption: Bool) -> RemoteAction? {
         guard hasControl, hasOption else { return nil }
         switch keyCode {
         case leftKey: return .spaceLeft
         case rightKey: return .spaceRight
+        case missionControlKey: return .missionControl
         default: return nil
         }
+    }
+
+    /// 调度中心是开合式覆盖层，按住不放重复触发只会闪屏；空间切换则与原生
+    /// 热键一致，按住连续切。
+    static func shouldFire(_ action: RemoteAction, isRepeat: Bool) -> Bool {
+        !(isRepeat && action == .missionControl)
     }
 }
 
@@ -227,17 +233,18 @@ final class InputCapture {
             }
         }
 
-        // ⌃⌥←/→ → remote space switch, same translation as the windowed
-        // client. The tap sees these keys regardless of pointer position, which
-        // is exactly what full-screen CLI sessions want.
+        // ⌃⌥←/→ 切远端空间、⌃⌥↑ 开远端调度中心——语义命令，不转发裸键
+        // （远端 Dock 无视缺 SecondaryFn 位的合成 ⌃箭头，2026-12-02 于
+        // macOS 27.2.1 实测）。按下与抬起都本地吞掉；调度中心只在首按触发。
         if type == .keyDown || type == .keyUp,
-           let action = SpaceSwitchHotkey.action(
+           let action = RemoteHotkeyTranslation.action(
             keyCode: UInt16(event.getIntegerValueField(.keyboardEventKeycode)),
             hasControl: event.flags.contains(.maskControl),
             hasOption: event.flags.contains(.maskAlternate)) {
-            if type == .keyDown {
+            let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+            if type == .keyDown, RemoteHotkeyTranslation.shouldFire(action, isRepeat: isRepeat) {
                 sender.sendAction(action)
-                log("input: ⌃⌥arrow → remote \(action == .spaceLeft ? "spaceLeft" : "spaceRight")")
+                log("input: ⌃⌥hotkey → remote \(action)")
             }
             return nil
         }
@@ -538,19 +545,17 @@ final class WindowInputCapture {
         // the remote; correcting before this event keeps state in sync.
         releaseStaleModifiers(flags: flags)
 
-        // ⌃⌥←/→ switches the remote Mac's spaces via the semantic command
-        // channel — never forwarded as raw keys, because the remote Dock
-        // ignores synthetic ⌃←/→ without the SecondaryFn bit (measured on
-        // macOS 27.2.1). Press and release are both swallowed locally; repeats
-        // keep switching, matching the native hotkey.
+        // ⌃⌥←/→ 切远端空间、⌃⌥↑ 开远端调度中心——语义命令，不转发裸键
+        // （远端 Dock 无视缺 SecondaryFn 位的合成 ⌃箭头，2026-12-02 于
+        // macOS 27.2.1 实测）。按下与抬起都本地吞掉；调度中心只在首按触发。
         if event.type == .keyDown || event.type == .keyUp,
-           let action = SpaceSwitchHotkey.action(
+           let action = RemoteHotkeyTranslation.action(
             keyCode: event.keyCode,
             hasControl: event.modifierFlags.contains(.control),
             hasOption: event.modifierFlags.contains(.option)) {
-            if event.type == .keyDown {
+            if event.type == .keyDown, RemoteHotkeyTranslation.shouldFire(action, isRepeat: event.isARepeat) {
                 sender.sendAction(action)
-                log("input: ⌃⌥arrow → remote \(action == .spaceLeft ? "spaceLeft" : "spaceRight")")
+                log("input: ⌃⌥hotkey → remote \(action)")
             }
             return nil
         }
