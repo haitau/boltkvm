@@ -151,10 +151,9 @@ func performRemoteAction(_ action: RemoteAction) {
         }
         postShortcut(.missionControl)
     case .appWindows:
-        if sendDockNotification("com.apple.expose.front.awake") {
-            log("command: appWindows via dock notification")
-            return
-        }
+        // B1 实测 expose.front 的 Dock 通知被接受但无视觉效果（App Exposé
+        // 工具栏按钮因此移除）。合成 ⌃↓ 在补 SecondaryFn 位后与 ⌃←/→ 同族
+        // 可用（2026-12-02 实测），直接走热键路径。
         postShortcut(.appWindows)
     case .showDesktop:
         if setDesktopShown(true) { return }

@@ -74,14 +74,15 @@ final class InputSender {
     }
 }
 
-/// ⌃⌥←/⌃⌥→ 切换远端空间、⌃⌥↑ 打开远端调度中心；裸 ⌃←/→/↑ 保持主控本机
-/// 调度中心热键不变（窗口监听根本看不到它们——那个"盲区"是键盘切回主控的
-/// 既定出口，所以翻译必须要求 Option）。纯决策助手，窗口与 tap 两条捕获
-/// 路径共用，测试无需真实事件即可钉住路由。
+/// ⌃⌥←/⌃⌥→ 切换远端空间、⌃⌥↑ 远端调度中心、⌃⌥↓ 远端 App Exposé；裸
+/// ⌃←/→/↑↓ 保持主控本机调度中心热键不变（窗口监听根本看不到它们——那个
+/// "盲区"是键盘切回主控的既定出口，所以翻译必须要求 Option）。纯决策助手，
+/// 窗口与 tap 两条捕获路径共用，测试无需真实事件即可钉住路由。
 enum RemoteHotkeyTranslation {
     static let leftKey: UInt16 = 123
     static let rightKey: UInt16 = 124
     static let missionControlKey: UInt16 = 126
+    static let appWindowsKey: UInt16 = 125
 
     static func action(keyCode: UInt16, hasControl: Bool, hasOption: Bool) -> RemoteAction? {
         guard hasControl, hasOption else { return nil }
@@ -89,14 +90,16 @@ enum RemoteHotkeyTranslation {
         case leftKey: return .spaceLeft
         case rightKey: return .spaceRight
         case missionControlKey: return .missionControl
+        case appWindowsKey: return .appWindows
         default: return nil
         }
     }
 
-    /// 调度中心是开合式覆盖层，按住不放重复触发只会闪屏；空间切换则与原生
-    /// 热键一致，按住连续切。
+    /// 调度中心 / App Exposé 是开合式覆盖层，按住不放重复触发只会闪屏；
+    /// 空间切换则与原生热键一致，按住连续切。
     static func shouldFire(_ action: RemoteAction, isRepeat: Bool) -> Bool {
-        !(isRepeat && action == .missionControl)
+        if isRepeat { return action == .spaceLeft || action == .spaceRight }
+        return true
     }
 }
 

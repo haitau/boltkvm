@@ -44,9 +44,16 @@
 - CLI `--input` 全屏模式的物理按键端到端同理未人工验证（tap 在热键之前，机制上不受第三方热键影响）。
 - 长跑类（8 小时输入连续性）未做：本次改动只新增两条命令包路径，不触碰既有转发路径；按仓库节奏并入下次夜间长跑即可。
 
-## 2026-12-03 增补：⌃⌥↑ 打开被控端调度中心
+## 2026-12-03 增补：⌃⌥↑ 调度中心、⌃⌥↓ App Exposé
 
-用户追加需求：远控全屏时用 ⌃⌥↑ 触发 mini 的调度中心（与 ⌃↑ 主控本机行为对称）。实现零服务端改动——`RemoteHotkeyTranslation`（原 `SpaceSwitchHotkey` 改名）新增 keyCode 126 → `RemoteAction.missionControl`（=1），复用工具栏「调度中心」按钮已验证的 Dock 私有通知通道（`com.apple.expose.awake`，B1）；触发策略区别：空间切换按住重复触发（连续切），调度中心是开合式覆盖层只在首按触发（`shouldFire(_:isRepeat:)`）。⌃⌥↓（App Exposé）刻意不翻——远端 App Exposé 无免授权路径（B1 已移除）。测试 117 → 119 项全绿；客户端改动，mini 服务端无需重部署。GUI 物理按键端到端与 ⌃⌥→ 晨检项合并由用户验收（当日上午 Pro 未锁屏、存在活跃会话，未再自动化驱动 GUI 以免干扰使用中会话）。
+用户追加需求：远控全屏时用 ⌃⌥↑ 触发 mini 的调度中心（与 ⌃↑ 主控本机行为对称），随后追加 ⌃⌥↓ 触发 App Exposé。实现：
+
+- `RemoteHotkeyTranslation`（原 `SpaceSwitchHotkey` 改名）新增 keyCode 126 → `.missionControl`（=1）、125 → `.appWindows`（=3）；
+- 调度中心复用工具栏「调度中心」按钮已验证的 Dock 私有通知通道（`com.apple.expose.awake`，B1）；
+- **App Exposé 改走合成 ⌃↓ 热键路径**：B1 实测其 Dock 通知（`com.apple.expose.front.awake`）被接受但无视觉效果（工具栏按钮因此移除），而补 `SecondaryFn` 位后的合成 ⌃箭头（←/→ 同族）2026-12-02 已实测可用，服务端 `performRemoteAction(.appWindows)` 因此去掉死路通知、直接 `postShortcut`；
+- 触发策略区别：空间切换按住重复触发（连续切），调度中心 / App Exposé 是开合式覆盖层只在首按触发（`shouldFire(_:isRepeat:)`）。
+
+测试 117 → 120 项全绿。部署边界：⌃⌥↑ 仅需客户端更新；⌃⌥↓ 需 mini 服务端同步更新（`.appWindows` 路径变更），与 GUI 物理按键端到端晨检项一起由用户择机断会话部署（当日上午 Pro 未锁屏、存在活跃会话，未自动化驱动 GUI / 未中断会话部署）。
 
 ## 参考
 
