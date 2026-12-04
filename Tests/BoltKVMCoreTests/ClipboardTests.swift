@@ -88,6 +88,96 @@ final class ClipboardTests: XCTestCase {
         XCTAssertTrue(ClipboardSync.containsSymlink(dir))
     }
 
+    /// The receiver must refuse a peer-supplied archive that contains symlink
+    /// entries *before* running `ditto -x`: the post-extraction scan runs after
+    /// the writes have already happened. ditto archives symlinks (that is how
+    /// they reach the zip), so the production zip path doubles as the fixture.
+    func testZipSymlinkEntriesAreDetectedBeforeExtraction() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("boltkvm-ziptest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let cleanDir = base.appendingPathComponent("clean", isDirectory: true)
+        try FileManager.default.createDirectory(at: cleanDir, withIntermediateDirectories: true)
+        try Data("plain".utf8).write(to: cleanDir.appendingPathComponent("a.txt"))
+        let cleanZip = base.appendingPathComponent("clean.zip")
+        XCTAssertTrue(ClipboardSync.zipDirectory(cleanDir, to: cleanZip))
+        XCTAssertFalse(ClipboardSync.zipContainsSymlinkEntry(cleanZip))
+
+        let linkDir = base.appendingPathComponent("links", isDirectory: true)
+        try FileManager.default.createDirectory(at: linkDir, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: linkDir.appendingPathComponent("a.txt"))
+        try FileManager.default.createSymbolicLink(at: linkDir.appendingPathComponent("l"),
+                                                   withDestinationURL: URL(fileURLWithPath: "/etc"))
+        let linkZip = base.appendingPathComponent("links.zip")
+        XCTAssertTrue(ClipboardSync.zipDirectory(linkDir, to: linkZip))
+        XCTAssertTrue(ClipboardSync.zipContainsSymlinkEntry(linkZip))
+
+        // Undecodable input must fail closed: refuse, do not extract.
+        let garbage = base.appendingPathComponent("garbage.zip")
+        try Data("definitely not a zip".utf8).write(to: garbage)
+        XCTAssertTrue(ClipboardSync.zipContainsSymlinkEntry(garbage))
+    }
+
+    /// A chunk that would push an item past its manifest-declared size must be
+    /// rejected immediately (the transfer aborts) instead of being written to
+    /// disk and only caught by the end-of-transfer size comparison.
+    func testIncomingFileQuotaStopsAtDeclaredSize() throws {
+        let savedDir = ProcessInfo.processInfo.environment["BOLTKVM_CLIPBOARD_DIR"]
+        let inbox = FileManager.default.temporaryDirectory
+            .appendingPathComponent("boltkvm-inbox-\(UUID().uuidString)", isDirectory: true)
+        setenv("BOLTKVM_CLIPBOARD_DIR", inbox.path, 1)
+        defer {
+            if let savedDir { setenv("BOLTKVM_CLIPBOARD_DIR", savedDir, 1) }
+            else { unsetenv("BOLTKVM_CLIPBOARD_DIR") }
+            try? FileManager.default.removeItem(at: inbox)
+        }
+
+        let manifest = FileManifest(items: [
+            .init(name: "small.bin", isDirectory: false, size: 8, sha256: String(repeating: "a", count: 64)),
+        ])
+        let incoming = IncomingFiles(id: 7, manifest: manifest)
+        defer { incoming.abort() }
+        incoming.begin()
+        XCTAssertFalse(incoming.didFail)
+
+        incoming.append(index: 0, data: Data(repeating: 1, count: 6))
+        XCTAssertFalse(incoming.didFail, "chunks within the declared size must be accepted")
+
+        incoming.append(index: 0, data: Data(repeating: 2, count: 4)) // 10 > 8
+        XCTAssertTrue(incoming.didFail, "an overflowing chunk must fail the transfer")
+        XCTAssertNil(incoming.finish())
+    }
+
+    func testIncomingFileQuotaAcceptsExactSize() throws {
+        let savedDir = ProcessInfo.processInfo.environment["BOLTKVM_CLIPBOARD_DIR"]
+        let inbox = FileManager.default.temporaryDirectory
+            .appendingPathComponent("boltkvm-inbox-\(UUID().uuidString)", isDirectory: true)
+        setenv("BOLTKVM_CLIPBOARD_DIR", inbox.path, 1)
+        defer {
+            if let savedDir { setenv("BOLTKVM_CLIPBOARD_DIR", savedDir, 1) }
+            else { unsetenv("BOLTKVM_CLIPBOARD_DIR") }
+            try? FileManager.default.removeItem(at: inbox)
+        }
+
+        let payload = Data("exactly8".utf8)
+        let manifest = FileManifest(items: [
+            .init(name: "exact.bin", isDirectory: false, size: Int64(payload.count),
+                  sha256: ClipboardSync.hash(payload)),
+        ])
+        let incoming = IncomingFiles(id: 9, manifest: manifest)
+        defer { incoming.abort() }
+        incoming.begin()
+        incoming.append(index: 0, data: payload.prefix(3))
+        incoming.append(index: 0, data: payload.suffix(5))
+        XCTAssertFalse(incoming.didFail)
+        // finish() moves the staged file into the inbox and returns its URL.
+        let urls = incoming.finish()
+        XCTAssertEqual(urls?.count, 1)
+        if let path = urls?.first?.path { try? FileManager.default.removeItem(atPath: path) }
+    }
+
     func testConcealedTypesAreListed() {
         XCTAssertTrue(ClipboardSync.concealedTypes.contains("org.nspasteboard.ConcealedType"))
         XCTAssertTrue(ClipboardSync.concealedTypes.contains("org.nspasteboard.TransientType"))

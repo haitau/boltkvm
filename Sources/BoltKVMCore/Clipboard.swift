@@ -401,15 +401,20 @@ final class ClipboardSync: @unchecked Sendable {
                     payload.appendUInt32BE(id)
                     payload.appendUInt16BE(UInt16(index))
                     payload.append(chunk)
+                    let chunkStarted = DispatchTime.now().uptimeNanoseconds
                     try conn.send(packet(type: .fileTransfer, payload: payload))
                     sentBytes += Int64(chunk.count)
                     if sentBytes >= nextProgress {
                         log("clipboard: file progress \(sentBytes >> 20) / \(total >> 20) MB")
                         nextProgress += 64 << 20
                     }
-                    // Leave room for the video frames behind us: a file chunk
-                    // is 1 MB, so one short yield per chunk is enough.
-                    usleep(500)
+                    // Yield in proportion to what the chunk just cost on the
+                    // link, so a video frame queued behind us goes out before
+                    // the next chunk instead of behind a long file burst. The
+                    // old flat 500 µs was an assumption, not a measurement: on
+                    // a 1 GbE hop a 1 MB chunk takes ~8 ms, on the bridge <1 ms.
+                    let sendNanos = DispatchTime.now().uptimeNanoseconds - chunkStarted
+                    usleep(useconds_t(max(500, sendNanos / 8_000)))
                 }
                 log("clipboard: sent \(item.isDirectory ? "folder" : "file") \(item.name) (\(item.size) B)")
             }
@@ -458,6 +463,16 @@ final class ClipboardSync: @unchecked Sendable {
             let index = Int(payload.readUInt16BE(payload.startIndex + 5))
             let data = payload.subdata(in: (payload.startIndex + 7)..<payload.endIndex)
             incoming.append(index: index, data: data)
+            if incoming.didFail {
+                // The peer kept streaming past the manifest's declared size.
+                // Tell it to stop; its own transfer aborts on socket close
+                // anyway, and our staging is already gone.
+                var abort = Data()
+                abort.append(FilePhase.abort.rawValue)
+                abort.appendUInt32BE(id)
+                try? conn.send(packet(type: .fileTransfer, payload: abort))
+                incomingFiles = nil
+            }
         case FilePhase.end.rawValue:
             guard let incoming = incomingFiles, incoming.id == id else { return }
             incomingFiles = nil
@@ -535,6 +550,43 @@ final class ClipboardSync: @unchecked Sendable {
         p.arguments = ["-x", "-k", zip.path, directory.path]
         do { try p.run(); p.waitUntilExit(); return p.terminationStatus == 0 }
         catch { return false }
+    }
+
+    /// Rejects archives that contain symlink entries *before* extraction. ditto
+    /// restores genuine symlinks from ditto-created archives (measured on
+    /// macOS 27.2.1), and a link that comes to life before later entries are
+    /// written could in principle redirect those writes outside the staging
+    /// folder (zip-slip). The post-extraction scan in `finish` stays as
+    /// defence in depth, but it runs after the writes have already happened.
+    /// `unzip -Zv` reports each entry's Unix attributes, so a symlink entry
+    /// (`lrwxr-xr-x`, mode 12xxxx octal) is visible without touching disk.
+    /// Cannot verify the archive (unzip missing, nonzero status, undecodable
+    /// output) counts as "contains a symlink": refuse rather than extract.
+    static func zipContainsSymlinkEntry(_ zip: URL) -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        p.arguments = ["-Zv", zip.path]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        do { try p.run() } catch { return true }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0,
+              let text = String(data: data, encoding: .utf8) else { return true }
+        // "  Unix file attributes (120755 octal):            lrwxr-xr-x"
+        guard let regex = try? NSRegularExpression(
+            pattern: "Unix file attributes \\(([0-7]+) octal\\):\\s+([a-z-]{9,10})") else {
+            return true
+        }
+        let range = NSRange(text.startIndex..., in: text)
+        for match in regex.matches(in: text, range: range) {
+            guard let modeRange = Range(match.range(at: 1), in: text),
+                  let mode = UInt32(text[modeRange], radix: 8) else { continue }
+            if mode & 0o170000 == 0o120000 { return true }
+            if let permRange = Range(match.range(at: 2), in: text),
+               text[permRange].first == "l" { return true }
+        }
+        return false
     }
 
     /// Reject absolute paths and `..` before extracting a peer-supplied zip.
@@ -667,14 +719,18 @@ struct FileManifest: Codable {
 
 // MARK: - Incoming files
 
-private final class IncomingFiles {
+/// One in-flight file/folder transfer on the receiving side. Internal (not
+/// private) so the quota and abort behaviour is testable with `@testable`.
+final class IncomingFiles {
     let id: UInt32
     let manifest: FileManifest
     let destination: URL
     private let staging: URL
     private var handles: [FileHandle?]
     private var written: [Int64]
-    private var failed = false
+    private(set) var failed = false
+    /// Readable name for callers deciding whether to abort the transfer.
+    var didFail: Bool { failed }
 
     init(id: UInt32, manifest: FileManifest) {
         self.id = id
@@ -709,6 +765,18 @@ private final class IncomingFiles {
             failed = true
             return
         }
+        // Enforce the manifest's declared size on every chunk, not only in
+        // `finish`'s final comparison: a peer that declares 1-byte items and
+        // streams gigabytes would otherwise fill the disk first and only be
+        // caught after the transfer "ends". The sender's `isSafe` runs against
+        // its own declared numbers, so it cannot vouch for the bytes it sends.
+        let incoming = written[index] + Int64(data.count)
+        guard incoming <= manifest.items[index].size else {
+            log("clipboard: item \(index) exceeds declared size (\(incoming) > \(manifest.items[index].size) B); aborting transfer")
+            failed = true
+            abort()
+            return
+        }
         if written[index] == 0 { log("clipboard: first chunk item \(index) \(data.count) B") }
         do {
             try handle.write(contentsOf: data)
@@ -735,6 +803,12 @@ private final class IncomingFiles {
                 return nil
             }
             if item.isDirectory {
+                // Pre-extraction checks first: entries that could redirect a
+                // write outside staging must never reach `ditto -x`.
+                guard !ClipboardSync.zipContainsSymlinkEntry(part) else {
+                    log("clipboard: refused \(item.name); archive contains a symlink entry")
+                    return nil
+                }
                 guard ClipboardSync.zipEntriesAreSafe(part) else {
                     log("clipboard: unsafe zip entries in \(item.name)")
                     return nil
