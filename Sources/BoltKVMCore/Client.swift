@@ -132,12 +132,35 @@ final class VideoDecoder {
         let spec: [CFString: Any] = [
             kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: true,
         ]
-        var s: VTDecompressionSession?
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        var refcon = Unmanaged.passUnretained(self).toOpaque()
         var record = VTDecompressionOutputCallbackRecord(
             decompressionOutputCallback: decoderOutputCallback,
             decompressionOutputRefCon: refcon
         )
+        // ProRes hardware *decode* engines are also Pro-tier-only (M1 Pro and
+        // later Pro-class chips). Probe with a hardware-required session before
+        // the real one so a base-tier Mac learns immediately — in its own log,
+        // not as unexplained slowness — that it will be software-decoding.
+        if f.codec == .prores422 {
+            var probeSession: VTDecompressionSession?
+            var probeSpec: [CFString: Any] = spec
+            probeSpec[kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder] = true
+            let pst = VTDecompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                formatDescription: fmt!,
+                decoderSpecification: probeSpec as CFDictionary,
+                imageBufferAttributes: attrs as CFDictionary,
+                outputCallback: &record,
+                decompressionSessionOut: &probeSession
+            )
+            if pst == noErr, let probe = probeSession {
+                VTDecompressionSessionInvalidate(probe)
+                log("decoder: hardware ProRes decoder confirmed")
+            } else {
+                log("warning: no hardware ProRes decoder on this Mac; software decode may not sustain 60 fps at high resolution — ask the server to use --codec hevc")
+            }
+        }
+        var s: VTDecompressionSession?
         let ds = VTDecompressionSessionCreate(
             allocator: kCFAllocatorDefault,
             formatDescription: fmt!,

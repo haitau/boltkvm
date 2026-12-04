@@ -167,30 +167,61 @@ final class Server: NSObject, SCStreamOutput {
         // M1 measurement: hardware HEVC without low-latency rate control gave
         // 57fps vs 51fps with it, at the same ~18ms encode latency. The bridge
         // has ample bandwidth, so we prefer the higher frame rate.
-        let spec: [CFString: Any] = [
-            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true,
-        ]
         let refcon = Unmanaged.passUnretained(self).toOpaque()
         let vtCodec: CMVideoCodecType = codec == .prores422 ? kCMVideoCodecType_AppleProRes422 : kCMVideoCodecType_HEVC
-        let st = VTCompressionSessionCreate(
-            allocator: kCFAllocatorDefault,
-            width: Int32(captureWidth),
-            height: Int32(captureHeight),
-            codecType: vtCodec,
-            encoderSpecification: spec as CFDictionary,
-            imageBufferAttributes: nil,
-            compressedDataAllocator: nil,
-            outputCallback: { refcon, _, status, flags, sampleBuffer in
-                let server = Unmanaged<Server>.fromOpaque(refcon!).takeUnretainedValue()
-                server.onEncoded(status: status, flags: flags, sampleBuffer: sampleBuffer)
-            },
-            refcon: refcon,
-            compressionSessionOut: &s
-        )
-        guard st == noErr, let s else {
-            throw NSError(domain: "boltkvm", code: Int(st), userInfo: [NSLocalizedDescriptionKey: "VTCompressionSessionCreate \(st)"])
+        // ProRes hardware engines exist only on the Pro/Max/Ultra tier (M1 Pro
+        // and later Pro-class chips); HEVC hardware exists on every Apple
+        // Silicon Mac. Passing only the Enable hint used to let a base M1/M2/M3
+        // fall back to the *software* ProRes encoder silently — it cannot hold
+        // 6K60 and the symptom was "mystery lag". Probe with hardware required
+        // first: success is a confirmed hardware encoder, failure gets an
+        // explicit log line and a client notice before retrying with the hint.
+        let codecName = codec == .prores422 ? "ProRes 422" : "HEVC"
+        func createSession(requireHardware: Bool) -> (status: OSStatus, session: VTCompressionSession?) {
+            var spec: [CFString: Any] = [
+                kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true,
+            ]
+            if requireHardware {
+                spec[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = true
+            }
+            var created: VTCompressionSession?
+            let st = VTCompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                width: Int32(captureWidth),
+                height: Int32(captureHeight),
+                codecType: vtCodec,
+                encoderSpecification: spec as CFDictionary,
+                imageBufferAttributes: nil,
+                compressedDataAllocator: nil,
+                outputCallback: { refcon, _, status, flags, sampleBuffer in
+                    let server = Unmanaged<Server>.fromOpaque(refcon!).takeUnretainedValue()
+                    server.onEncoded(status: status, flags: flags, sampleBuffer: sampleBuffer)
+                },
+                refcon: refcon,
+                compressionSessionOut: &created
+            )
+            return (st, created)
         }
-        session = s
+        let probe = createSession(requireHardware: true)
+        if probe.status == noErr, let created = probe.session {
+            s = created
+            log("encoder: hardware \(codecName) encoder confirmed")
+        } else {
+            s = nil
+            log("warning: no hardware \(codecName) encoder on this Mac; falling back to software — expect dropped frames at high resolution (base-tier Apple Silicon: use --codec hevc)")
+            sendNotice("本机没有 \(codecName) 硬件编码引擎，已回退软件编码：高分辨率下可能明显丢帧。基础款 M1/M2/M3 建议主控端改用 HEVC（--codec hevc）。(software encoder fallback)")
+            let fallback = createSession(requireHardware: false)
+            guard fallback.status == noErr, let created = fallback.session else {
+                throw NSError(domain: "boltkvm", code: Int(fallback.status),
+                              userInfo: [NSLocalizedDescriptionKey: "VTCompressionSessionCreate \(fallback.status)"])
+            }
+            s = created
+        }
+        guard let liveSession = s else {
+            throw NSError(domain: "boltkvm", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey: "encoder session missing after probe"])
+        }
+        session = liveSession
 
         var props: [CFString: Any] = [
             kVTCompressionPropertyKey_RealTime: true,
@@ -211,7 +242,7 @@ final class Server: NSObject, SCStreamOutput {
             props[kVTCompressionPropertyKey_AverageBitRate] = 120_000_000
         }
         for (k, v) in props {
-            let rst = VTSessionSetProperty(s, key: k, value: v as CFTypeRef)
+            let rst = VTSessionSetProperty(liveSession, key: k, value: v as CFTypeRef)
             if rst != noErr { log("encoder property \(k) -> \(rst)") }
         }
 

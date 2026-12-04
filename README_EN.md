@@ -53,7 +53,7 @@ CGEvent injection         ◄── input & audio ────── CGEvent/NSE
 ```
 
 - **Transport & Security**: Raw TCP with a 20-byte big-endian frame header (`TCP_NODELAY` enabled). After HMAC-SHA256 challenge–response authentication, both peers exchange ephemeral X25519 public keys and derive directional session keys with HKDF-SHA256 over the pre-shared key. Every frame is sealed with ChaCha20-Poly1305 (frame header bound as AAD), providing forward secrecy. Keys are negotiated per connection; there is no periodic packet-count rekey.
-- **Video Codec**: Defaults to ProRes 422 ([ADR-0003](docs/adr/0003-prores-422-primary.md)); switchable to HEVC via `--codec hevc`.
+- **Video Codec**: Defaults to ProRes 422 ([ADR-0003](docs/adr/0003-prores-422-primary.md)); switchable to HEVC via `--codec hevc`. At startup the server probes the encoder with a hardware-*required* specification and only proceeds on a confirmed hardware encoder. ProRes encode engines exist only on M1 Pro/Max/Ultra and later Pro-class chips; a base M1/M2/M3 now gets an explicit log line and a client notice (software fallback, dropped frames at high resolution) instead of silently software-encoding. The client probes the hardware ProRes decoder the same way.
 
 ## App Mode (Recommended)
 
@@ -292,7 +292,8 @@ Background and target metrics are documented in the [Project Charter](docs/desig
 ## Requirements
 
 - macOS 15+ on Apple Silicon;
-- Direct Thunderbolt Bridge connection, or any routable LAN IP connection;
+- **ProRes (default) needs a ProRes hardware engine**: M1 Pro / Max / Ultra and later Pro-class chips. Base M1/M2/M3 machines (MacBook Air, base Mac mini, …) do not have the engine and should use `--codec hevc`. The server probes automatically and announces the software fallback in its log and the client status; ProRes on those chips is software encoding and cannot hold 60 fps at 6K;
+- Direct Thunderbolt Bridge connection; a routable LAN IP technically works but is **not a measured or supported target** (see Known Limitations);
 - Swift 6 / Xcode Command Line Tools to build from source;
 - CI runs on `macos-15` with the runner's Swift 6.1.2, which can differ from a newer local toolchain—trust CI for release behaviour (toolchain pitfalls are recorded in [docs/releasing.md](docs/releasing.md)).
 

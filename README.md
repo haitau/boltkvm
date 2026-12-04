@@ -53,7 +53,7 @@ CGEvent 注入              ◄── 输入与音频 ──────── C
 ```
 
 - **传输与安全**：裸 TCP + 20 字节大端帧头（启用 `TCP_NODELAY`）。挑战-应答认证通过后，双方通过 X25519 交换临时公钥，结合预共享密钥经 HKDF-SHA256 派生会话密钥，全链路使用 ChaCha20-Poly1305 密封（帧头作为 AAD），具备前向保密能力。
-- **视频编码**：默认使用 ProRes 422（[ADR-0003](docs/adr/0003-prores-422-primary.md)），可通过 `--codec hevc` 切换为 HEVC。
+- **视频编码**：默认使用 ProRes 422（[ADR-0003](docs/adr/0003-prores-422-primary.md)），可通过 `--codec hevc` 切换为 HEVC。服务端启动时会先用「必须硬件」参数探测编码器：确认拿到硬编才继续；ProRes 硬编引擎只在 M1 Pro/Max/Ultra 及之后的 Pro 级芯片上存在，基础款 M1/M2/M3 会得到明确的日志与客户端提示（回退软编，高分辨率丢帧），不再静默降级。客户端同样探测 ProRes 硬解并记录。
 
 ## 应用模式（推荐）
 
@@ -315,7 +315,8 @@ git tag v0.14.0 && git push origin v0.14.0   # 换成实际版本
 ## 环境要求
 
 - macOS 15+（Apple Silicon）；
-- 雷雳网桥（Thunderbolt Bridge）直连，或任意可达的局域网 IP 连接；
+- **ProRes 默认路径需要带 ProRes 硬件引擎的芯片**（M1 Pro / Max / Ultra 及之后的 Pro 级芯片）；基础款 M1/M2/M3（MacBook Air、基础版 mini 等）没有该引擎，请使用 `--codec hevc`。服务端会自动探测并在日志与客户端状态栏提示回退；基础款芯片跑 ProRes 属于软编，6K 分辨率下无法维持 60 fps；
+- 雷雳网桥（Thunderbolt Bridge）直连；局域网 IP 连接技术上可用，但**不在实测与支持范围内**（原因见下文「已知限制」）；
 - 从源码构建需安装 Swift 6 / Xcode Command Line Tools；
 - CI 在 `macos-15` 上使用 runner 自带的 Swift 6.1.2，与本地更新版本可能行为不同；升级工具链后请以 CI 为准（踩坑记录见 [发布流程](docs/releasing.md)）。
 
