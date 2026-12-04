@@ -65,12 +65,12 @@ final class KeygenTests: XCTestCase {
         XCTAssertFalse(PSK.isGeneratedPassword(""))
     }
 
-    func testStretchIsDeterministicAndSensitive() {
-        let a = PSK.stretch("k7m3p9qx")
-        let b = PSK.stretch("K7M3-P9QX")
+    func testStretchIsDeterministicAndSensitive() throws {
+        let a = try XCTUnwrap(PSK.stretch("k7m3p9qx"))
+        let b = try XCTUnwrap(PSK.stretch("K7M3-P9QX"))
         XCTAssertEqual(a, b, "the same password typed differently must derive the same key")
         XCTAssertEqual(a.count, 32)
-        XCTAssertNotEqual(a, PSK.stretch("k7m3p9qy"))
+        XCTAssertNotEqual(a, try PSK.stretch("k7m3p9qy"))
     }
 
     func testFingerprintIsReadable() {
@@ -99,13 +99,13 @@ final class KeygenTests: XCTestCase {
                        "environment must win over the file")
     }
 
-    func testHexAndPasswordFormsDiffer() {
+    func testHexAndPasswordFormsDiffer() throws {
         // A 64-hex key is raw bytes; an 8-char password is stretched. They must not
         // accidentally collide, or a wrong key could authenticate.
         let hex = resolveAuthKey(["--key", String(repeating: "ab", count: 32)])
         let pw = resolveAuthKey(["--key", "k7m3p9qx"])
         XCTAssertEqual(hex, Data(repeating: 0xAB, count: 32))
-        XCTAssertEqual(pw, PSK.stretch("k7m3p9qx"))
+        XCTAssertEqual(pw, try PSK.stretch("k7m3p9qx"))
         XCTAssertNotEqual(hex, pw)
     }
 
@@ -133,9 +133,9 @@ final class KeygenTests: XCTestCase {
         XCTAssertNotEqual(a, b)
     }
 
-    func testStaticKeyIsUsedRawNotStretched() {
+    func testStaticKeyIsUsedRawNotStretched() throws {
         let hex = String(repeating: "0123456789abcdef", count: 4)
-        let key = try? XCTUnwrap(resolveAuthKey(["--key", hex]))
+        let key = try XCTUnwrap(resolveAuthKey(["--key", hex]))
         var expected = Data()
         var i = hex.startIndex
         while i < hex.endIndex {
@@ -145,7 +145,7 @@ final class KeygenTests: XCTestCase {
         }
         XCTAssertEqual(key, expected)
         // The 8-character path stretches; a 64-character key must not collide with it.
-        XCTAssertNotEqual(key, PSK.stretch(hex))
+        XCTAssertNotEqual(key, try PSK.stretch(hex))
     }
 
     func testShortKeyKeepsEndsAndHidesMiddle() {

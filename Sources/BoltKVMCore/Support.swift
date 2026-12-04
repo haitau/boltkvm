@@ -117,7 +117,7 @@ func argInt(_ args: [String], _ name: String, _ def: Int) -> Int {
 @discardableResult
 func authenticateServer(conn: TCPConnection, key: Data,
                         timeoutSeconds: Int = 5) throws -> SessionConfig? {
-    let nonce = randomNonce()
+    let nonce = try secureRandomNonce()
     try conn.send(packet(type: .authChallenge, ptsMicros: 0, payload: nonce))
     conn.setRecvTimeout(timeoutSeconds)
     defer { conn.setRecvTimeout(TCPConnection.sessionRecvTimeout) }

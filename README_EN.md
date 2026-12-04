@@ -146,7 +146,7 @@ Then stop and restart the server from the menu bar icon.
 
 Launch the app, select **As the controller**, click **Add Remote Mac**, and enter the display name, Thunderbolt Bridge IP address, port (default `7474`), and the 8-character connection password from the controlled Mac.
 
-- **8-Character Connection Password**: Lowercase letters and digits with lookalikes (`0/o/1/l/i`) removed; case, spaces, and hyphens are ignored on input. Stretched to a 32-byte key via PBKDF2-HMAC-SHA256 (120,000 iterations).
+- **8-Character Connection Password**: Lowercase letters and digits with lookalikes (`0/o/1/l/i`) removed; case, spaces, and hyphens are ignored on input. Stretched to a 32-byte key via PBKDF2-HMAC-SHA256 (600,000 iterations, per OWASP password-storage guidance). Both ends must run the same version: changing the iteration count changes the derived key, so mixed-version pairs fail authentication (the fingerprints shown in the panels will not match).
 - **256-Bit Static Key**: For higher entropy, click **256-bit key…** on the controlled Mac panel to generate a 64-character hex key and paste it into the controller's password field.
 - **Fingerprint Verification**: Both ends display a 16-character hex fingerprint (first 8 bytes of SHA-256) so you can confirm the keys match.
 - **Credential Storage**: Controller passwords are stored per host under `~/Library/Application Support/BoltKVM/keys/` (`0600`) rather than the macOS Keychain, avoiding repeated Keychain prompts across local rebuilds.

@@ -111,9 +111,18 @@ enum PSK {
 
     /// The 8-character alphabet is only ~40 bits, which is fine online (one guess
     /// per second) but weak offline if someone captures a handshake. Stretching it
-    /// with PBKDF2 makes each offline guess ~100 ms instead of ~1 µs, so an
-    /// 8-character password behaves like a much longer one in practice.
-    static func stretch(_ password: String) -> Data {
+    /// with PBKDF2 makes each offline guess expensive instead of ~1 µs. The
+    /// iteration count follows the OWASP password-storage guidance for
+    /// PBKDF2-SHA256 (600 000), which puts a single guess in the hundreds of
+    /// milliseconds — slow enough that the 31^8 space is not worth tabulating
+    /// offline either, so the fixed salt is acceptable here.
+    ///
+    /// Changing the iteration count changes the derived key: both ends must run
+    /// a version with the same number, otherwise authentication fails with a
+    /// "wrong password" error (the fingerprint panels show will not match).
+    /// Fail closed on error: silently degrading to a single SHA-256 round would
+    /// make every offline guess ~600 000 times cheaper while looking identical.
+    static func stretch(_ password: String) -> Data? {
         let salt = Array("boltkvm-psk-v1".utf8)
         var out = [UInt8](repeating: 0, count: 32)
         let input = Array(normalize(password).utf8)
@@ -121,11 +130,9 @@ enum PSK {
                                           input, input.count,
                                           salt, salt.count,
                                           CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
-                                          120_000,
+                                          600_000,
                                           &out, out.count)
-        if status != kCCSuccess {
-            return Data(SHA256.hash(data: Data(input)))
-        }
+        guard status == kCCSuccess else { return nil }
         return Data(out)
     }
 
@@ -178,7 +185,10 @@ extension CLI {
         // The handshake uses the stretched key, so the fingerprint shown here has
         // to be the stretched one too: otherwise "both ends must show the same
         // fingerprint" can never hold.
-        let key = PSK.stretch(password)
+        guard let key = PSK.stretch(password) else {
+            log("keygen: PBKDF2 failed; refusing to write a key that would stretch wrongly")
+            exit(1)
+        }
         print("wrote \(path) (0600)")
         print("connection password \(password)")
         print("fingerprint \(PSK.fingerprint(key))")

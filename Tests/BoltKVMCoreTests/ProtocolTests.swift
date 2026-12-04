@@ -37,6 +37,18 @@ final class ProtocolTests: XCTestCase {
         XCTAssertNil(PacketHeader.decode(wrongVersion))
     }
 
+    func testSecureRandomNonceProducesFreshBytes() throws {
+        // The challenge nonce doubles as the HKDF salt for the session keys, so a
+        // degenerate (all-zero, repeated) nonce would freeze those keys across
+        // connections. Pin freshness here so the fail-closed contract is visible.
+        let a = try secureRandomNonce()
+        let b = try secureRandomNonce()
+        XCTAssertEqual(a.count, 32)
+        XCTAssertEqual(b.count, 32)
+        XCTAssertNotEqual(a, b)
+        XCTAssertFalse(a.allSatisfy { $0 == 0 })
+    }
+
     func testStreamFormatRoundTrip() {
         let sets = [Data([0x40, 0x01, 0x0c]), Data([0x42, 0x01, 0x01]), Data([0x44, 0x01])]
         let f = StreamFormat(width: 6016, height: 3384, codec: .hevc, parameterSets: sets)

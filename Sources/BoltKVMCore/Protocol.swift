@@ -470,10 +470,19 @@ func authMACMatches(_ a: Data, _ b: Data) -> Bool {
     return diff == 0
 }
 
-func randomNonce(_ count: Int = 32) -> Data {
+/// Auth challenge nonce and HKDF salt. Fail closed: a zero nonce would freeze
+/// the session-key HKDF salt (and with it every session key for that PSK)
+/// across connections, so a SecRandomCopyBytes failure aborts the handshake
+/// instead of silently degrading to predictable keys.
+func secureRandomNonce(_ count: Int = 32) throws -> Data {
     var d = Data(count: count)
-    d.withUnsafeMutableBytes { ptr in
-        if let base = ptr.baseAddress { _ = SecRandomCopyBytes(kSecRandomDefault, count, base) }
+    let status = d.withUnsafeMutableBytes { raw -> Int32 in
+        guard let base = raw.baseAddress else { return errSecParam }
+        return SecRandomCopyBytes(kSecRandomDefault, count, base)
+    }
+    guard status == errSecSuccess else {
+        throw NSError(domain: "boltkvm", code: 2100,
+                      userInfo: [NSLocalizedDescriptionKey: "SecRandomCopyBytes failed (\(status))"])
     }
     return d
 }
