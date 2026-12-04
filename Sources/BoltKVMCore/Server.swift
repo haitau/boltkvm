@@ -454,6 +454,7 @@ final class Server: NSObject, SCStreamOutput {
             // re-anchor the stream with a forced keyframe on the next captured
             // frame. Harmless for ProRes (every frame is an I-frame) and never
             // sent by ProRes clients.
+            log("encoder: keyframe requested by client")
             lock.lock()
             forceKeyframe = true
             lock.unlock()

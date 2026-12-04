@@ -43,6 +43,13 @@ final class SessionPump {
     /// Lifetime totals, for the caller's final report.
     private(set) var packets = 0
     private(set) var frames = 0
+    /// R-2 measurement: when the client asked for a keyframe (HEVC drop path)
+    /// and the next keyframe arrives, log the request→keyframe latency. That
+    /// bounds the visible corruption window after a client-side drop. Written
+    /// from the decoder callback thread, read from the packet loop, hence the
+    /// lock.
+    private let keyframeRequestLock = NSLock()
+    private var keyframeRequestSentAt: UInt64 = 0
 
     init(conn: TCPConnection, decoder: VideoDecoder) {
         self.conn = conn
@@ -54,9 +61,29 @@ final class SessionPump {
         // ignore the unknown command byte, so this stays version-safe.
         decoder.onRequestKeyframe = { [weak self] in
             guard let self, self.conn.hasSessionCipher else { return }
-            try? self.conn.send(packet(type: .command,
-                                       payload: Data([RemoteAction.requestKeyframe.rawValue])))
+            do {
+                try self.conn.send(packet(type: .command,
+                                          payload: Data([RemoteAction.requestKeyframe.rawValue])))
+                self.keyframeRequestLock.lock()
+                self.keyframeRequestSentAt = DispatchTime.now().uptimeNanoseconds
+                self.keyframeRequestLock.unlock()
+                log("hevc: client dropped frame; requested keyframe from server")
+            } catch {
+                log("hevc: keyframe request send failed: \(error)")
+            }
         }
+    }
+
+    /// Keyframe-after-request measurement (see `keyframeRequestSentAt`).
+    private func noteKeyframeArrival(_ header: PacketHeader) {
+        guard header.flags & 1 != 0 else { return }
+        keyframeRequestLock.lock()
+        let sentAt = keyframeRequestSentAt
+        keyframeRequestSentAt = 0
+        keyframeRequestLock.unlock()
+        guard sentAt != 0 else { return }
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - sentAt) / 1e6
+        log("hevc: keyframe arrived \(String(format: "%.0f", ms)) ms after client request")
     }
 
     /// Runs until the connection fails or `deadline` passes. Throws the socket
@@ -105,6 +132,7 @@ final class SessionPump {
                 try requireSession()
                 frames += 1
                 winFrames += 1
+                noteKeyframeArrival(header)
                 decoder.decode(payload, ptsMicros: header.ptsMicros)
             case .audio:
                 try requireSession()
