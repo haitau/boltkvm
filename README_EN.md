@@ -14,7 +14,7 @@ Low-latency screen control between two Macs. A single app bundle serves both rol
 
 ## Download & Install
 
-Grab the latest `BoltKVM-<version>.zip` and its `.sha256` from [Releases](https://github.com/haitau/boltkvm/releases). The latest published release is **v0.15.0**; **0.16.0** is deployed locally on both ends (review fixes: fail-closed auth, clipboard quota + zip pre-scan, encoder hardware probe, HEVC client-side IDR request); the tag will be pushed after confirmation. See the [2026-12-04 review-fix report](docs/reports/2026-12-04-review-fixes.md).
+Grab the latest `BoltKVM-<version>.zip` and its `.sha256` from [Releases](https://github.com/haitau/boltkvm/releases). The latest published release is **v0.15.0**; **0.17.0** is deployed locally on both ends (review fixes: fail-closed auth with a per-deployment PBKDF2 salt, clipboard quota + zip pre-scan, encoder hardware probe, HEVC client-side IDR request); the tag will be pushed after confirmation. See the [2026-12-04 review-fix report](docs/reports/2026-12-04-review-fixes.md).
 
 ```bash
 V=0.15.0
