@@ -8,7 +8,7 @@ Low-latency screen control between two Macs. A single app bundle serves both rol
 
 - **Pixel Equivalence**: Streams and renders at the controlled Mac's native 2× HiDPI backing resolution so text stays crisp without secondary scaling blur.
 - **Low-Latency Interaction**: Capture-to-decode P95 < 33 ms; GUI capture-to-present P95 < 50 ms.
-- **Audio Isolation by Default**: The controlled Mac captures and sends no audio, and does not pause, mute, or change its volume, unless the controller explicitly selects audio (or requests record-only capture) for that host. When selected, the controlled Mac mutes its local output but keeps the source playing, so the controller hears the full stream. Closing the controller sends a pause request first; the controlled Mac waits until its player reports stopped before restoring the output, so no audio leaks out during teardown.
+- **Audio Isolation by Default**: The controlled Mac captures and sends no audio, and does not pause, mute, or change its volume, unless the controller explicitly selects audio (or requests record-only capture) for that host. When selected, the controlled Mac mutes its local output but keeps the source playing, so the controller hears the full stream. Closing the controller sends a pause request first; the controlled Mac makes a best effort to confirm the player stopped before restoring output — if the player ignores MediaRemote, it waits at most 1.5 s plus a 0.5 s muted grace period and then restores anyway (a short leak is possible then; see Known Limitations).
 - **Unidirectional Control**: The controller only captures input and renders video, while the controlled Mac only captures the screen and injects input—eliminating feedback loops by topology.
 - **Automatic Reconnect**: If the controlled Mac restarts its capture helper (resolution change, update) or the link drops briefly, the controller reconnects and shows the attempt count instead of freezing on the last frame. A wrong key still fails immediately.
 
@@ -27,10 +27,14 @@ Release builds are ad-hoc signed: allow the app in **System Settings → Privacy
 
 ## Measured Performance (2026-10-23)
 
+> Evidence boundary: three runs in a single 45–60 s window on a low-motion
+> desktop; raw logs were not archived. Directionally trustworthy, but not a
+> reproducible SLO proof — the B5 report says the same about itself.
+
 | Metric | Target | Measured | Status |
 |---|---|---|---|
 | Visual fidelity | SSIM > 0.98 | SSIM **0.984** | Pass |
-| Decode throughput | 60 fps | **54.1–58.0 fps** (three runs) | Pass |
+| Decode throughput | 60 fps | **54.1–58.0 fps** (three runs) | **Not fully met** (90–97% of target); either revise the target to ≥54 fps or keep optimizing the decode path |
 | Capture-to-decode latency | P95 < 33 ms | P95 **25.4–27.0 ms** | Pass (all three decode runs stayed under 33 ms) |
 | GUI capture-to-present latency | P95 < 50 ms | P50 **31.0 ms**, P95 **33.2 ms**, 60.0 fps | Pass ([B5 Latency Report](docs/reports/2026-10-23-b5-latency.md)) |
 | Stability | 8-hour soak | 8h00m01s: 0 disconnects, 0 decode errors, 0 watchdog rebuilds | Pass |
@@ -77,7 +81,7 @@ A single app bundle supports both roles:
 - After connecting, the window maps one stream pixel to one physical pixel (**1:1**) when it fits; otherwise it scales down proportionally to the visible area and the toolbar shows the scale percentage (only when below 100%). Full screen (⌃⌘F) on a matching display is 100%, giving the crispest text;
 - The centered toolbar provides **Mission Control** and **Desktop** shortcuts for the remote Mac; **Desktop** becomes **Restore Windows** when pressed again. Live `fps · Mbps` metrics sit on the right;
 - In full screen the toolbar is an overlay: it auto-hides and reveals after a short dwell at the top edge, and the remote picture moves down by exactly one toolbar height without being resized or re-scaled (the bottom goes off-screen). This matches macOS Screen Sharing instead of squeezing the drawable;
-- Closing the video window disconnects the session and returns to the host list. If audio is being forwarded for this host, the client sends `pauseMedia` first and the server restores the controlled Mac's output only after Now Playing is confirmed stopped;
+- Closing the video window disconnects the session and returns to the host list. If audio is being forwarded for this host, the client sends `pauseMedia` first and the server restores the controlled Mac's output after a best-effort pause confirmation (an unresponsive player costs a 0.5 s muted grace period, then output restores anyway; see Known Limitations);
 - Keyboard and mouse events are forwarded only while the pointer is inside the video view. Pressing keys or mouse buttons and then moving the pointer out, unfocusing the window, or disconnecting automatically synthesizes release events; modifier flags are also reconciled before each key event to prevent stuck modifiers. When audio is selected and playing for this host, the hardware volume up/down/mute keys stay local; with audio unselected they are forwarded.
 
 ## Color Modes
@@ -86,8 +90,10 @@ The controller's **Edit → Color** offers two choices; the setting is sent to t
 
 | Mode | Capture | Encode | Bitrate (6016×3384 desktop) | When to use |
 |---|---|---|---|---|
-| Standard (default) | 8-bit 4:2:0 BT.709 | ProRes 422 | ~1.9 Gbps | Everyday use |
-| Wide gamut | 10-bit 4:2:2 Display P3 | ProRes 422 (P3 tagged) | ~1.85 Gbps | Smoother gradients; real wide-gamut gain only when capturing a physical P3 display |
+| Standard (default) | 8-bit 4:2:0 BT.709 | ProRes 422 | ~1.1–1.9 Gbps measured on a static desktop; full-motion content estimated at up to ~2.9 Gbps from Apple's target-bitrate formula | Everyday use (Thunderbolt bridge) |
+| Wide gamut | 10-bit 4:2:2 Display P3 | ProRes 422 (P3 tagged) | ~1.85 Gbps (static desktop) | Smoother gradients; real wide-gamut gain only when capturing a physical P3 display |
+
+ProRes 422 is VBR: a static desktop (editor, terminal) sits in the low-bitrate band, while fullscreen video, scrolling photo walls, and 3D apps approach the estimated ceiling. That scenario has not been measured end to end (the 8h soak used `inputprobe` mouse micro-moves) — it is a documented measurement boundary, not a verified capability.
 
 To be precise: when the server uses a **virtual display**, that display's framebuffer is sRGB (measured: pure red in that space maps to P3 as `0.918 / 0.200 / 0.139`, i.e. sRGB red), so wide gamut does **not** widen the gamut at this layer—it only removes one intermediate quantization step. The real benefit appears when `--display-id` captures a physical P3 display. The controller shows a `P3` badge at the right end of the toolbar for a wide-gamut stream.
 
@@ -253,14 +259,15 @@ Reboot ──► SSH ready ──► Auto-login into Aqua desktop session
 ## Known Limitations
 
 - **Pre-Shared Password Authority**: Any party holding the password can connect and control the remote Mac (past recorded sessions remain protected by X25519 forward secrecy). Rotate the password immediately via **New password…** if exposed; see [ADR-0004](docs/adr/0004-psk-over-pairing-code.md).
+- **LAN / Wi-Fi Is Not a Supported Target**: The supported path is a direct Thunderbolt bridge. A routable LAN IP will connect, but the default ProRes stream reaches an estimated ~2.9 Gbps under full-motion content (see the Color Mode table), beyond 1 GbE and every Wi-Fi link; audio, video, and clipboard share a single TCP connection, so a large video frame directly delays audio packets and a large clipboard file squeezes video bandwidth. On 1 GbE/Wi-Fi use `--codec hevc` at a reduced resolution — that combination is not end-to-end measured. The default 8-character password's margin is also designed for the physical-access threat model of a bridge ([ADR-0004](docs/adr/0004-psk-over-pairing-code.md)); on a LAN prefer the 256-bit static key from the panel.
 - **Single Virtual Display**: Having two high-resolution virtual displays active simultaneously causes ScreenCaptureKit frame rates to drop to 3–8 fps. Use `boltkvm displays` to inspect active displays and terminate external virtual display tools if needed.
 - **No Thunderbolt Bridge**: The controlled Mac still creates and keeps its virtual display (so its resolution can be changed from the menu while accessed through a remote desktop or screen sharing), but does not listen for BoltKVM clients until a bridge appears. The menu bar shows "Display ready, waiting for network"; plugging in the cable starts listening without rebuilding the display. This prevents the helper from restarting in a loop and the desktop from flipping between two resolutions.
 - **Stale Server Processes**: Ensure no orphaned `boltkvm server` process is running before starting the CLI server manually, or `SCStream` initialization may hang.
 - **Secure Input & Lock Screen**: macOS blocks session-level event capture and injection while the lock screen or a Secure Input password field is active; use built-in macOS Screen Sharing (VNC) to unlock a locked screen.
 - **Single-Monitor Streaming**: The server creates and captures a single virtual display per session.
 - **No Audio Output Device**: If `--audio` is enabled on a machine without a usable output device (e.g. a CI runner), the audio path degrades to silence and logs `audio: playback unavailable (...)`; video and input keep working, the server no longer crashes, and the client retries when a device appears.
-- **Output Route Changes / Bluetooth Reconnect**: When Bluetooth headphones disconnect and reconnect, or a display with speakers is plugged in, the default output changes. The controller immediately stops forwarded playback and mutes its whole default output, asks the controlled Mac to pause Now Playing, rebuilds the audio graph once after the route settles (log: `audio: playing to <default device> (...; graph #n)`), and restores the controller output after 2.5 s. If audio is still silent, look for `audio: retrying output` / `audio: playback unavailable`. Selecting audio alone does not pause the controlled Mac; it mutes its output. Closing the controller does pause it, after which the server confirms the player stopped before restoring output. With audio unselected, the controller sends no mute/pause command and the server captures no audio.
-- **Controlled Mac Output Mute**: After the controller selects audio, the server logs `audio: client selected audio; local output is muted`; Now Playing keeps playing. On a deliberate close, the controller sends `pauseMedia`, the server confirms the player stopped (`audio: Now Playing confirmed paused; restoring output`) and then restores the saved mute/volume (`audio: restored local output ... aggregate members`). If a player ignores MediaRemote pause, the server logs `pause not confirmed` and holds the output mute a little longer.
+- **Output Route Changes / Bluetooth Reconnect**: When Bluetooth headphones disconnect and reconnect, or a display with speakers is plugged in, the default output changes. The controller immediately stops forwarded playback and mutes its whole default output, asks the controlled Mac to pause Now Playing, rebuilds the audio graph once after the route settles (log: `audio: playing to <default device> (...; graph #n)`), and restores the controller output after 2.5 s. If audio is still silent, look for `audio: retrying output` / `audio: playback unavailable`. Selecting audio alone does not pause the controlled Mac; it mutes its output. Closing the controller does pause it; the server then makes a best-effort confirmation before restoring output (an unresponsive player costs a 0.5 s muted grace period, then output restores anyway). With audio unselected, the controller sends no mute/pause command and the server captures no audio.
+- **Controlled Mac Output Mute**: After the controller selects audio, the server logs `audio: client selected audio; local output is muted`; Now Playing keeps playing. On a deliberate close, the controller sends `pauseMedia`, the server makes a best-effort confirmation (`audio: Now Playing confirmed paused; restoring output`) and then restores the saved mute/volume (`audio: restored local output ... aggregate members`). If a player ignores MediaRemote pause, the server logs `pause not confirmed` and holds the output mute a little longer (0.5 s) before restoring anyway.
 - **Virtual Display Failure**: If the virtual display still cannot be created after retries, the server exits with status 3 and lets the supervisor restart it; it never falls back to streaming the operator's local desktop.
 
 ## Milestones

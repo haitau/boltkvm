@@ -110,3 +110,29 @@
 - **升级排查**：`killall Dock` ×2、ControlCenter/SystemUIServer 重启、UU 远程用户态全退（含 LaunchAgent bootout）全部无效；UU 经四条证据排除（无 CGEventTap、无在屏窗口、退出后坏态不变、11-18 wedge 时 UU 未安装）。
 - **解除**：注销重登即恢复，且 **WindowServer 进程未换**（pid 428 跨注销存活）→ 11-18 的"WindowServer 运行态"修正为登录会话级坏态：`killall Dock` 只能清浅层，注销重建会话必然有效。
 - **remedy 更新**：一级 `killall Dock`（不保证够）→ 二级注销重登（仅主控端）；产品代码仍 0 改动；「修复全屏菜单栏」按钮需两级设计（Dock 重启 + 离屏探针复验，无效引导注销），仍待裁决。详见[报告](../reports/2026-11-29-fullscreen-menubar-wedge.md)。
+
+## 5. 外部评审采纳与登记（2026-12-04）
+
+外部评审以 9 条可证伪命题审查本项目，结论「3 推翻 / 3 窄条件成立 / 3 成立」。逐条核对代码后采纳落地一批、登记一批。范围裁决：**局域网/Wi-Fi 不在正式支持范围**（正式路径=雷雳桥直连），README/ADR 已同步收窄。逐条核对与实验记录见 [评审修复报告](../reports/2026-12-04-review-fixes.md)。
+
+已落地（同日四个提交）：
+
+| 事项 | 修复 | 提交 |
+|---|---|---|
+| 随机数与 PBKDF2 fail-open | `secureRandomNonce` throwing、stretch 失败拒绝而非降级 SHA-256、迭代 12 万→60 万（两端需同版） | a3466cb |
+| 文件接收无逐 chunk 配额 | 超声明大小立即中止并回发 abort | f0d6af6 |
+| zip symlink 解压后才检查 | `unzip -Zv` 解压前拒收 + 解压后保留纵深防御；实测 ditto 会还原 ditto 产 zip 里的真实 symlink | f0d6af6 |
+| ProRes 硬编无探测无回退 | Require 硬编探针 + 明确日志/notice + hint 回退；客户端同法探测 ProRes 硬解 | ce5944c |
+| HEVC 客户端丢帧致 ~1 s 花屏 | `requestKeyframe`(=12) 客户端丢帧即请求 IDR，300 ms 限流 | 9df70a3 |
+| README 指标/承诺超实测 | 解码吞吐改「未完全达标」、音频确认改「尽力确认」、LAN 收窄、码率标注测量边界、B5 证据边界 | 本批 |
+
+登记未做（按评审 ROI 排序，均为需双端/协议改动的独立工作项）：
+
+| 事项 | 内容 | 触发条件 |
+|---|---|---|
+| R-1 满动态字节率实测 | 全屏视频/滚动场景双端实测 ProRes 码率，验证 ~2.9 Gbps 估算与 8 MB 队列丢帧行为 | 需双端窗口 |
+| R-2 HEVC 低延迟管线重做 | `EnableLowLatencyRateControl` + 1 帧在途 + 客户端 IDR 请求（已具备），ADR-0003 否掉 HEVC 用的是默认管线，实验值得重做；成功则 ProRes 退为像素模式、LAN/Wi-Fi 才可能转正 | 需双端窗口 |
+| R-3 音频/剪贴板通道分离 | 音频+输入独立连接（或 UDP），剪贴板限速；弱链路上消除音频抖动 | 仅当 LAN 转正（随 R-2） |
+| R-4 握手传盐 | PBKDF2 固定全局盐 → 每部署随机盐随 authChallenge 下发（协议 v2，跨版本兼容需灰度） | 下次协议版本升级时一并做 |
+| R-5 基础款芯片实测 | M1/M2/M3 基础款验证 ProRes 探针失败路径与软编回退提示 | 需对应硬件 |
+| R-6 1GbE 音频抖动实测 | 评审断言 3 MB 帧@1GbE ≈ 24 ms 阻塞音频包；需 1GbE 链路复测 | 需 1GbE 环境 |
