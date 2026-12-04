@@ -37,6 +37,24 @@ final class ServerCommandDispatchTests: XCTestCase {
         XCTAssertEqual(lockCalls, 0)
     }
 
+    /// HEVC clients ask for a keyframe after a client-side drop; the request
+    /// must arm the encoder's force-keyframe flag exactly once per request and
+    /// must not touch the lock closure.
+    func testRequestKeyframeArmsForceKeyframeOnce() throws {
+        let server = try makeServer()
+        XCTAssertFalse(server.takeKeyframeRequest(), "no request yet")
+        server.handleCommand(Data([RemoteAction.requestKeyframe.rawValue]))
+        XCTAssertTrue(server.takeKeyframeRequest(), "one request arms one keyframe")
+        XCTAssertFalse(server.takeKeyframeRequest(), "the flag is consumed")
+        XCTAssertEqual(lockCalls, 0, "requestKeyframe must not lock the screen")
+    }
+
+    func testRequestKeyframeRawValueIsAppendOnly() {
+        // Old servers ignore unknown command bytes, so the value must never be
+        // renumbered; pin it the way lockScreen's value is pinned.
+        XCTAssertEqual(RemoteAction.requestKeyframe.rawValue, 12)
+    }
+
     func testDefaultLockHandlerResolvesWithoutCrashing() {
         // The production default resolves SACLockScreenImmediate lazily and
         // only inside the closure. Exercise the decision helpers instead of

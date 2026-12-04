@@ -182,6 +182,10 @@ func performRemoteAction(_ action: RemoteAction) {
         // Handled by Server's injected lock closure; this generic dispatcher
         // posts synthetic events, and screen lock is not one of those.
         return
+    case .requestKeyframe:
+        // Handled by Server's encoder state (force a keyframe on the next
+        // captured frame); nothing to synthesise here.
+        return
     case .pauseMedia:
         guard let mediaRemotePause else { return }
         // Pause is command 1; some players expose Stop (3) but not Pause.

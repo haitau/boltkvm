@@ -449,9 +449,28 @@ final class Server: NSObject, SCStreamOutput {
             setClientAudioActive(false)
         case .lockScreen:
             lockScreen()
+        case .requestKeyframe:
+            // Client-side HEVC drop (decode queue full / decode failure):
+            // re-anchor the stream with a forced keyframe on the next captured
+            // frame. Harmless for ProRes (every frame is an I-frame) and never
+            // sent by ProRes clients.
+            lock.lock()
+            forceKeyframe = true
+            lock.unlock()
         default:
             performRemote(action)
         }
+    }
+
+    /// Consumes a pending keyframe request (client IDR request or the encode
+    /// path's congestion recovery). True exactly once per request, so tests can
+    /// drive `.requestKeyframe` without touching the VT callback.
+    func takeKeyframeRequest() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let wasSet = forceKeyframe
+        forceKeyframe = false
+        return wasSet
     }
 
     /// Re-checks the input-injection permission every 60 s for the lifetime of
@@ -798,10 +817,8 @@ final class Server: NSObject, SCStreamOutput {
             lock.lock(); feedTimes.removeValue(forKey: Int64(pts.value)); lock.unlock()
             return
         }
-        lock.lock()
-        let force = forceKeyframe
-        forceKeyframe = false
-        lock.unlock()
+        // NSLock is not reentrant: takeKeyframeRequest does its own locking.
+        let force = takeKeyframeRequest()
         let props: CFDictionary? = force
             ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
             : nil

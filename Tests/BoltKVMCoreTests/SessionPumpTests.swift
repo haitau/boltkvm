@@ -23,6 +23,32 @@ final class SessionPumpTests: XCTestCase {
         return (TCPConnection(fd: fds[0]), fds[1])
     }
 
+    /// HEVC client drops ask the server for an IDR; ProRes drops must not.
+    /// The decision is rate-limited so a congested stream cannot flood the link.
+    func testKeyframeRequestPolicyGatesAndLimits() {
+        var policy = KeyframeRequestPolicy()
+        XCTAssertFalse(policy.shouldRequest(now: 1_000, needsKeyframes: false),
+                       "ProRes frames are independent; a drop never requests a keyframe")
+        XCTAssertTrue(policy.shouldRequest(now: 1_000, needsKeyframes: true))
+        XCTAssertFalse(policy.shouldRequest(now: 1_000 + 299_999_999, needsKeyframes: true),
+                       "within the interval the request is suppressed")
+        XCTAssertTrue(policy.shouldRequest(now: 1_000 + 300_000_000, needsKeyframes: true),
+                      "after the interval a fresh request goes out")
+    }
+
+    /// The hook must not transmit before the handshake: a plaintext command
+    /// would be rejected by the peer and tear down the session.
+    func testKeyframeRequestHookStaysSilentWithoutSessionCipher() throws {
+        let (conn, peer) = makePair()
+        let decoder = VideoDecoder()
+        _ = SessionPump(conn: conn, decoder: decoder)
+        decoder.onRequestKeyframe?()
+        var byte: UInt8 = 0
+        XCTAssertEqual(recv(peer, &byte, 1, MSG_DONTWAIT), -1,
+                       "nothing may be sent before the session ciphers exist")
+        close(peer)
+    }
+
     func testCountsFramesAndCallsAudioUntilPeerCloses() throws {
         let (conn, peer) = makePair()
         let pump = SessionPump(conn: conn, decoder: VideoDecoder())

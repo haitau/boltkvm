@@ -47,6 +47,16 @@ final class SessionPump {
     init(conn: TCPConnection, decoder: VideoDecoder) {
         self.conn = conn
         self.decoder = decoder
+        // A client-side HEVC drop (decode queue full / decode failure) leaves
+        // the reference chain broken until the next IDR (~1 s of artefacts).
+        // VideoDecoder rate-limits the decision; here we only forward it as a
+        // `requestKeyframe` command once the session is encrypted. Old servers
+        // ignore the unknown command byte, so this stays version-safe.
+        decoder.onRequestKeyframe = { [weak self] in
+            guard let self, self.conn.hasSessionCipher else { return }
+            try? self.conn.send(packet(type: .command,
+                                       payload: Data([RemoteAction.requestKeyframe.rawValue])))
+        }
     }
 
     /// Runs until the connection fails or `deadline` passes. Throws the socket

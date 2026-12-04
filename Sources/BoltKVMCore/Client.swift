@@ -17,6 +17,27 @@ private func decoderOutputCallback(
     d.handleDecoded(status: status, flags: infoFlags, imageBuffer: imageBuffer, pts: presentationTimeStamp)
 }
 
+/// Rate-limited client→server IDR request decision, extracted for tests: on a
+/// congested stream the drop path can fire dozens of times per second, and one
+/// request per interval is enough to re-anchor the stream.
+struct KeyframeRequestPolicy {
+    private var lastRequestAt: UInt64 = 0
+    private let minIntervalNanos: UInt64
+
+    init(minIntervalNanos: UInt64 = 300_000_000) {
+        self.minIntervalNanos = minIntervalNanos
+    }
+
+    /// True when a frame lost at `now` should trigger a request. `needsKeyframes`
+    /// is false for ProRes (frame-independent drops need no re-anchor).
+    mutating func shouldRequest(now: UInt64, needsKeyframes: Bool) -> Bool {
+        guard needsKeyframes else { return false }
+        if lastRequestAt != 0, now - lastRequestAt < minIntervalNanos { return false }
+        lastRequestAt = now
+        return true
+    }
+}
+
 final class VideoDecoder {
     private var session: VTDecompressionSession?
     private var format: CMFormatDescription?
@@ -38,6 +59,13 @@ final class VideoDecoder {
     var firstPacketAt: UInt64 = 0
     var lastDecodedAt: UInt64 = 0
     private var loggedPixelFormat = false
+    /// HEVC only: ProRes frames are independent, so a dropped frame costs
+    /// nothing, while a lost HEVC P frame breaks the reference chain until the
+    /// next IDR (~1 s at a 60-frame keyframe interval).
+    private var needsKeyframes = false
+    private var keyframeRequests = KeyframeRequestPolicy()
+    /// Wired by SessionPump to send the `requestKeyframe` command to the server.
+    var onRequestKeyframe: (() -> Void)?
 
     func setClockOffset(_ offset: Int64, rttMs: Double) {
         lock.lock()
@@ -61,6 +89,10 @@ final class VideoDecoder {
             throw NSError(domain: "boltkvm", code: -1,
                           userInfo: [NSLocalizedDescriptionKey: "bad stream size \(f.width)x\(f.height)"])
         }
+        lock.lock()
+        needsKeyframes = f.codec == .hevc
+        keyframeRequests = KeyframeRequestPolicy()
+        lock.unlock()
         var fmt: CMFormatDescription?
         if f.codec == .hevc {
             // Copy the parameter sets into buffers we own: the pointers from
@@ -177,6 +209,16 @@ final class VideoDecoder {
         log("decoder ready \(f.width)x\(f.height) codec=\(f.codec) params=\(f.parameterSets.count)")
     }
 
+    /// Drop-path hook: decode queue full or decode failure. For HEVC the
+    /// server must force a keyframe or the picture stays corrupted until the
+    /// next IDR; rate-limited so a congested stream cannot flood the link.
+    private func noteFrameLost() {
+        let allowed = keyframeRequests.shouldRequest(
+            now: DispatchTime.now().uptimeNanoseconds, needsKeyframes: needsKeyframes)
+        guard allowed else { return }
+        onRequestKeyframe?()
+    }
+
     func decode(_ data: Data, ptsMicros: Int64) {
         guard let session, let format else { return }
         lock.lock()
@@ -184,6 +226,7 @@ final class VideoDecoder {
         lock.unlock()
         if queued >= 2 {
             lock.lock(); dropped += 1; lock.unlock()
+            noteFrameLost()
             return
         }
         let offset = serverToLocalOffsetMicros
@@ -225,6 +268,7 @@ final class VideoDecoder {
         let dst = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sbuf, flags: flags, frameRefcon: nil, infoFlagsOut: nil)
         if dst != noErr {
             lock.lock(); inFlight = max(0, inFlight - 1); dropped += 1; lock.unlock()
+            noteFrameLost()
         }
     }
 
@@ -234,6 +278,7 @@ final class VideoDecoder {
         let offset = serverToLocalOffsetMicros
         lock.lock()
         let syncRTT = clockSyncRTTms
+        var lost = false
         if status == noErr, let imageBuffer {
             if !loggedPixelFormat {
                 loggedPixelFormat = true
@@ -255,8 +300,10 @@ final class VideoDecoder {
                              decodedLocalMicros: decodedLocal)
         } else {
             dropped += 1
+            lost = true
         }
         lock.unlock()
+        if lost { noteFrameLost() }
     }
 
     var elapsed: Double {

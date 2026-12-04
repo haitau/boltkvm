@@ -194,6 +194,13 @@ enum RemoteAction: UInt8 {
     /// the remote entry needs a modifier shift of its own. Appended, never
     /// renumbered — see `lockScreen`.
     case spotlight = 11
+    /// The client lost a HEVC frame on its side (decode queue full or decode
+    /// failure): ask the encoder for a fresh IDR so the visible corruption
+    /// window is one frame instead of the rest of the GOP (~1 s at a 60-frame
+    /// keyframe interval). ProRes never sends this — its frames are
+    /// independent — and an old server ignores the unknown byte.
+    /// Appended, never renumbered — see `lockScreen`.
+    case requestKeyframe = 12
 }
 
 /// Whether ending the remote session now must ask the controlled Mac to lock
