@@ -111,18 +111,44 @@ func argInt(_ args: [String], _ name: String, _ def: Int) -> Int {
     Int(argValue(args, name, String(def))) ?? def
 }
 
-/// Server side of the handshake: send a nonce, then wait for the matching MAC.
-/// Packets that are not the response are skipped, because the client may have
-/// queued a time-sync request before it saw the challenge.
+/// Server side of the handshake: send a nonce (+ per-deployment salt for
+/// generated passwords, R-4), then wait for the matching MAC. Packets that are
+/// not the response are skipped, because the client may have queued a time-sync
+/// request before it saw the challenge.
+///
+/// Dual acceptance keeps rolling upgrades possible: a 0.17+ client derives its
+/// key from the challenge salt (MAC over the 32-byte nonce), while an older
+/// client treats the whole payload as the nonce with the legacy fixed-salt key
+/// — the same value that is also its HKDF salt, so the session ciphers still
+/// agree. Each accepted candidate carries that transport salt and it is what
+/// the session keys are derived from.
 @discardableResult
-func authenticateServer(conn: TCPConnection, key: Data,
+func authenticateServer(conn: TCPConnection, secret: String,
                         timeoutSeconds: Int = 5) throws -> SessionConfig? {
     let nonce = try secureRandomNonce()
-    try conn.send(packet(type: .authChallenge, ptsMicros: 0, payload: nonce))
+    var payload: Data
+    var candidates: [(key: Data, label: String, transportSalt: Data)] = []
+    if PSK.isGeneratedPassword(secret), let salt = PSK.ensureSalt() {
+        payload = authChallengePayload(nonce: nonce, salt: salt)
+        if let salted = PSK.authKey(forSecret: secret, salt: salt) {
+            candidates.append((salted, "per-deployment salt", nonce))
+        }
+        if let legacy = PSK.authKey(forSecret: secret, salt: nil) {
+            candidates.append((legacy, "legacy fixed salt", nonce))
+            candidates.append((legacy, "legacy fixed salt (pre-0.17 client)", payload))
+        }
+    } else {
+        // Static keys and raw passphrases never stretch: no salt, legacy shape.
+        payload = nonce
+        if let key = PSK.authKey(forSecret: secret, salt: nil) {
+            candidates.append((key, "raw key", nonce))
+        }
+    }
+    let expected = candidates.map { ($0.key, $0.label, $0.transportSalt, authMAC(key: $0.key, nonce: $0.transportSalt)) }
+    try conn.send(packet(type: .authChallenge, ptsMicros: 0, payload: payload))
     conn.setRecvTimeout(timeoutSeconds)
     defer { conn.setRecvTimeout(TCPConnection.sessionRecvTimeout) }
     let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeoutSeconds) * 1_000_000_000
-    let expected = authMAC(key: key, nonce: nonce)
     while DispatchTime.now().uptimeNanoseconds < deadline {
         let hd = try conn.recvExact(HEADER_SIZE)
         guard let h = PacketHeader.decode(hd) else { throw POSIXError(.EBADMSG) }
@@ -133,7 +159,15 @@ func authenticateServer(conn: TCPConnection, key: Data,
         }
         let payload = try conn.recvExact(Int(h.payloadLength))
         if h.type == .authResponse {
-            guard authMACMatches(expected, payload) else { throw POSIXError(.EACCES) }
+            var matched: (key: Data, label: String, transportSalt: Data)?
+            for candidate in expected where authMACMatches(candidate.3, payload) {
+                matched = (candidate.0, candidate.1, candidate.2)
+                break
+            }
+            guard let accepted = matched else { throw POSIXError(.EACCES) }
+            if PSK.isGeneratedPassword(secret) {
+                log("auth: key accepted via \(accepted.label)")
+            }
             // Capability byte: 1 = this server understands the `config` packet.
             // Old clients ignore the payload; old servers send an empty one, so a
             // new client talking to them simply does not ask for a size.
@@ -143,15 +177,16 @@ func authenticateServer(conn: TCPConnection, key: Data,
             // client gets a clean offset instead of measuring a full socket.
             // [1][clock 8][flags 1]: version-1 clients read the clock at offset 1
             // and ignore the trailing flag byte, so the layout stays compatible.
-            var payload = Data([1])
-            payload.appendInt64BE(Int64(Date().timeIntervalSince1970 * 1_000_000))
-            payload.append(FLAG_SUPPORTS_KEY_EXCHANGE | FLAG_SUPPORTS_AUDIO_24)
-            try conn.send(packet(type: .authOk, ptsMicros: 0, payload: payload))
+            var ok = Data([1])
+            ok.appendInt64BE(Int64(Date().timeIntervalSince1970 * 1_000_000))
+            ok.append(FLAG_SUPPORTS_KEY_EXCHANGE | FLAG_SUPPORTS_AUDIO_24)
+            try conn.send(packet(type: .authOk, ptsMicros: 0, payload: ok))
             // Auth ok is the last plaintext packet: everything after it is sealed.
-            let keys = deriveSessionKeys(psk: key, nonce: nonce)
+            let keys = deriveSessionKeys(psk: accepted.key, nonce: accepted.transportSalt)
             conn.setSessionCiphers(send: SessionCipher(key: keys.s2c),
                                    recv: SessionCipher(key: keys.c2s))
-            return try awaitClientUpgrade(conn: conn, key: key, nonce: nonce)
+            return try awaitClientUpgrade(conn: conn, key: accepted.key,
+                                          nonce: accepted.transportSalt)
         }
     }
     throw POSIXError(.ETIMEDOUT)
@@ -225,15 +260,7 @@ private func installSessionKeys(conn: TCPConnection, psk: Data, nonce: Data, ext
 
 /// Installs the session ciphers once the server confirms auth. Both sides set
 /// them at the same point (right after authOk), which keeps the nonce counters
-/// aligned in each direction.
-func enableClientEncryption(conn: TCPConnection, nonce: Data?, forwardSecrecy: Bool = false) throws {
-    guard let nonce, let key = resolveAuthKey(CommandLine.arguments) else { return }
-    try enableClientEncryption(conn: conn, nonce: nonce, key: key, forwardSecrecy: forwardSecrecy)
-}
-
-/// `forwardSecrecy` comes from the authOk flags: only a server that advertises it
-/// gets an `authExchange` packet, so a new client talking to an old server never
-/// desynchronises that server's cipher counters.
+/// aligned in each direction. `nonce` is the same transport salt the MAC used.
 func enableClientEncryption(conn: TCPConnection, nonce: Data, key: Data,
                             forwardSecrecy: Bool = false) throws {
     let keys = deriveSessionKeys(psk: key, nonce: nonce)
@@ -259,21 +286,36 @@ func enableClientEncryption(conn: TCPConnection, nonce: Data, key: Data,
     log("auth: forward secrecy on (X25519)")
 }
 
-/// Client side of the handshake: answer the challenge with the MAC.
-func respondToAuthChallenge(conn: TCPConnection, nonce: Data) throws {
-    guard let key = resolveAuthKey(CommandLine.arguments) else {
-        // Fatal on purpose: retrying cannot help and --reconnect would spin.
-        log("server requires a pre-shared key: pass --key, set $BOLTKVM_KEY, or create ~/.boltkvm-key")
-        exit(2)
+/// Client side of the handshake: parse the challenge (nonce plus an optional
+/// per-deployment salt, R-4), derive the key, answer with the MAC, and return
+/// what the session ciphers must be derived from — the key and the transport
+/// salt. For a 0.17+ peer the transport salt is the 32-byte nonce; against a
+/// legacy server (32-byte challenge) or when this client must mimic an old
+/// peer, the whole payload is what pre-0.17 code used, so both sides still
+/// agree. `secret == nil` resolves from the usual CLI sources.
+func respondToAuthChallenge(conn: TCPConnection, payload: Data,
+                            secret: String?) throws -> (key: Data, transportSalt: Data) {
+    guard let parsed = parseAuthChallenge(payload) else {
+        throw POSIXError(.EPROTO)
     }
-    try respondToAuthChallenge(conn: conn, nonce: nonce, key: key)
-}
-
-/// Key-injecting variant for the app, which must not read CommandLine or exit.
-func respondToAuthChallenge(conn: TCPConnection, nonce: Data, key: Data) throws {
+    let resolved: String
+    if let secret {
+        resolved = secret
+    } else {
+        guard let fromArgs = resolveAuthSecret(CommandLine.arguments) else {
+            // Fatal on purpose: retrying cannot help and --reconnect would spin.
+            log("server requires a pre-shared key: pass --key, set $BOLTKVM_KEY, or create ~/.boltkvm-key")
+            exit(2)
+        }
+        resolved = fromArgs
+    }
+    guard let key = PSK.authKey(forSecret: resolved, salt: parsed.salt) else {
+        throw POSIXError(.EACCES)
+    }
     log("auth: key fingerprint \(PSK.fingerprint(key))")
-    let mac = authMAC(key: key, nonce: nonce)
+    let mac = authMAC(key: key, nonce: parsed.nonce)
     try conn.send(packet(type: .authResponse, ptsMicros: 0, payload: mac))
+    return (key, parsed.nonce)
 }
 
 /// Capability flags from an `authOk` payload. Empty/9-byte payloads come from

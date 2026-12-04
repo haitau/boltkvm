@@ -114,6 +114,68 @@ final class KeygenTests: XCTestCase {
         XCTAssertEqual(resolveAuthKey([]), Data(repeating: 0xD4, count: 32))
     }
 
+    // MARK: - Per-deployment salt (R-4)
+
+    func testAuthKeyHonoursChallengeSalt() throws {
+        let salt = Data((0..<16).map { UInt8($0 * 3 + 1) })
+        let salted = try XCTUnwrap(PSK.authKey(forSecret: "k7m3p9qx", salt: salt))
+        let legacy = try XCTUnwrap(PSK.authKey(forSecret: "k7m3p9qx", salt: nil))
+        XCTAssertEqual(salted, try PSK.stretch("k7m3p9qx", salt: salt))
+        XCTAssertEqual(legacy, try PSK.stretch("k7m3p9qx"))
+        XCTAssertNotEqual(salted, legacy, "a different salt must derive a different key")
+    }
+
+    func testStaticKeyAndPassphraseIgnoreSalt() throws {
+        let salt = Data(repeating: 9, count: 16)
+        let hex = String(repeating: "0123456789abcdef", count: 4)
+        let saltedHex = try XCTUnwrap(PSK.authKey(forSecret: hex, salt: salt))
+        var expected = Data()
+        var i = hex.startIndex
+        while i < hex.endIndex {
+            let j = hex.index(i, offsetBy: 2)
+            expected.append(UInt8(hex[i..<j], radix: 16)!)
+            i = j
+        }
+        XCTAssertEqual(saltedHex, expected, "static keys are raw bytes; salt must not apply")
+        let saltedPass = try XCTUnwrap(PSK.authKey(forSecret: "my own words", salt: salt))
+        XCTAssertEqual(saltedPass, Data("my own words".utf8), "passphrases are UTF-8 bytes; salt must not apply")
+    }
+
+    func testWriteNewPasswordPersistsSaltLine() throws {
+        // The default path matters: resolveAuthKey (the server's display and
+        // legacy call path) derives from $HOME/.boltkvm-key, so the salt line
+        // there is what makes its fingerprint match a 0.17+ client.
+        let path = PSK.defaultPath
+        let password = try PSK.writeNewPassword(to: path)
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        XCTAssertTrue(PSK.isGeneratedPassword(password))
+        let salt = try XCTUnwrap(PSK.storedSalt(at: path), "a freshly written password file must carry a salt")
+        XCTAssertEqual(salt.count, 16)
+        let attrs = try FileManager.default.attributesOfItem(atPath: path)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        // resolveAuthKey must derive exactly what a 0.17+ client derives from
+        // the challenge-delivered salt.
+        XCTAssertEqual(resolveAuthKey([]), try PSK.stretch(password, salt: salt))
+        XCTAssertNotEqual(resolveAuthKey([]), try PSK.stretch(password), "file salt must not equal the legacy salt path")
+    }
+
+    func testEnsureSaltIsIdempotentAndSkipsStaticKeys() throws {
+        let path = PSK.defaultPath
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        try ("k7m3p9qx\n").write(toFile: path, atomically: true, encoding: .utf8)
+        let first = try XCTUnwrap(PSK.ensureSalt())
+        let second = try XCTUnwrap(PSK.ensureSalt())
+        XCTAssertEqual(first, second, "the deployment salt is generated once")
+        XCTAssertEqual(PSK.storedSalt(), first)
+        let lines = try String(contentsOfFile: path, encoding: .utf8).split(separator: "\n")
+        XCTAssertEqual(lines.count, 2, "exactly one salt line, no duplicates")
+
+        try (String(repeating: "ab", count: 32) + "\n").write(toFile: path, atomically: true, encoding: .utf8)
+        XCTAssertNil(PSK.ensureSalt(), "static key files need no salt")
+        let staticLines = try String(contentsOfFile: path, encoding: .utf8).split(separator: "\n")
+        XCTAssertEqual(staticLines.count, 1, "static key file must stay untouched")
+    }
+
     // MARK: - 256-bit static key
 
     func testIsStaticKeyOnlyAccepts64Hex() {

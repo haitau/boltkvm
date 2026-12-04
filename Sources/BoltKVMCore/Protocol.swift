@@ -436,7 +436,11 @@ extension Data {
 // line). A 64-char hex string is decoded as raw bytes, anything else is hashed
 // as UTF-8 so a passphrase works too.
 
-func resolveAuthKey(_ args: [String]) -> Data? {
+/// The raw stored secret (first line of the key file / `--key` / `$BOLTKVM_KEY`)
+/// before any stretching. R-4: the auth key is derived **at challenge time**
+/// from this secret plus the salt the challenge carries, so the client needs
+/// the raw bytes, not a pre-stretched key.
+func resolveAuthSecret(_ args: [String]) -> String? {
     var candidates: [String] = []
     let flag = argValue(args, "--key", "")
     if !flag.isEmpty { candidates.append(flag) }
@@ -446,24 +450,48 @@ func resolveAuthKey(_ args: [String]) -> Data? {
         let line = (text.split(separator: "\n").first.map(String.init) ?? "").trimmingCharacters(in: .whitespaces)
         if !line.isEmpty { candidates.append(line) }
     }
-    guard let raw = candidates.first else { return nil }
-    // A generated connection password (8 chars, no separators) is stretched: see
-    // PSK.stretch for why. The normalisation also makes `K7M3-P9QX` == `k7m3p9qx`.
-    if PSK.isGeneratedPassword(raw) {
-        return PSK.stretch(raw)
+    return candidates.first
+}
+
+/// Final auth key for display and legacy call paths. Salt-aware when the key
+/// file carries a per-deployment salt (line 2, written since 0.17): generated
+/// passwords are stretched with it, so the server panel and logs show the
+/// fingerprint a 0.17+ client will actually derive.
+func resolveAuthKey(_ args: [String]) -> Data? {
+    // A salt only belongs to the key file (the deployment that generated it);
+    // --key and $BOLTKVM_KEY have no salt context and use the legacy salt.
+    let path = (ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()) + "/.boltkvm-key"
+    let usesFile = argValue(args, "--key", "").isEmpty
+        && (ProcessInfo.processInfo.environment["BOLTKVM_KEY"] ?? "").isEmpty
+    let fileSalt: Data? = usesFile ? PSK.storedSalt() : nil
+    guard let secret = resolveAuthSecret(args) else { return nil }
+    return PSK.authKey(forSecret: secret, salt: fileSalt)
+}
+
+// MARK: - Auth challenge format (R-4)
+//
+// Legacy challenge payload: the 32-byte nonce, nothing else — every version
+// ever shipped reads it that way. New-format payload (0.17+): nonce(32) +
+// per-deployment PBKDF2 salt(16) = 48 bytes. Length disambiguates, so an old
+// client seeing 48 bytes just HMACs the whole thing (wrong per the new server,
+// which accepts it through the legacy path), and a new client seeing 32 bytes
+// knows the peer has no salt and falls back to the legacy derivation.
+
+func authChallengePayload(nonce: Data, salt: Data?) -> Data {
+    var d = nonce
+    if let salt { d.append(salt) }
+    return d
+}
+
+func parseAuthChallenge(_ payload: Data) -> (nonce: Data, salt: Data?)? {
+    switch payload.count {
+    case 32:
+        return (payload, nil)
+    case 48:
+        return (payload.prefix(32), payload.suffix(16))
+    default:
+        return nil
     }
-    if raw.count == 64, raw.allSatisfy({ $0.isHexDigit }) {
-        var out = Data(capacity: 32)
-        var i = raw.startIndex
-        while i < raw.endIndex {
-            let j = raw.index(i, offsetBy: 2)
-            guard let b = UInt8(raw[i..<j], radix: 16) else { return Data(raw.utf8) }
-            out.append(b)
-            i = j
-        }
-        return out
-    }
-    return Data(raw.utf8)
 }
 
 func authMAC(key: Data, nonce: Data) -> Data {

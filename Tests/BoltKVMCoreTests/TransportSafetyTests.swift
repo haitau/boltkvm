@@ -25,6 +25,78 @@ final class TransportSafetyTests: XCTestCase {
         }
     }
 
+    /// R-4 dual acceptance: one server instance must accept a 0.17+ client
+    /// (MAC over the 32-byte nonce with the challenge-salt key), a pre-0.17
+    /// client (MAC over the whole 48-byte payload with the legacy key), and
+    /// still reject a wrong password. Each case runs a full
+    /// `authenticateServer` handshake over a socketpair. The key file is
+    /// isolated to a temp HOME: `ensureSalt` reads the deployment's key file.
+    func testAuthenticateServerAcceptsSaltedLegacyAndRejectsWrong() throws {
+        let savedHome = ProcessInfo.processInfo.environment["HOME"]
+        let tempHome = NSTemporaryDirectory() + "boltkvm-auth-\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: tempHome, withIntermediateDirectories: true)
+        setenv("HOME", tempHome, 1)
+        unsetenv("BOLTKVM_KEY")
+        defer {
+            if let savedHome { setenv("HOME", savedHome, 1) }
+            try? FileManager.default.removeItem(atPath: tempHome)
+        }
+        let password = "k7m3p9qx"
+        let deploymentSalt = Data(1...16)
+        try (password + "\n" + PSK.hex(deploymentSalt) + "\n")
+            .write(toFile: PSK.defaultPath, atomically: true, encoding: .utf8)
+        let legacySalt = Data("boltkvm-psk-v1".utf8)
+        let saltedKey = try XCTUnwrap(PSK.stretch(password, salt: Data(1...16)))
+        let legacyKey = try XCTUnwrap(PSK.stretch(password))
+
+        func runHandshake(macFor: (Data, Data?) -> Data) throws -> Bool {
+            let (serverConn, peer) = makePair()
+            var thrown: Error?
+            var ok = false
+            let sem = DispatchSemaphore(value: 0)
+            // authenticateServer blocks until it sees the MAC, so it must run
+            // on its own thread while the test thread plays the client.
+            DispatchQueue.global().async {
+                do {
+                    _ = try authenticateServer(conn: serverConn, secret: password, timeoutSeconds: 3)
+                    ok = true
+                } catch { thrown = error }
+                sem.signal()
+            }
+            // Read the challenge frame from the server side.
+            let (_, challengePayload) = try peer.recvFrame()
+            let parsed = try XCTUnwrap(parseAuthChallenge(challengePayload))
+            // A 0.17+ client MACs the 32-byte nonce with the salted key; a
+            // pre-0.17 client MACs the entire payload with the legacy key.
+            let macInput = parsed.salt != nil ? parsed.nonce : challengePayload
+            let mac = macFor(macInput, parsed.salt)
+            try peer.send(packet(type: .authResponse, ptsMicros: 0, payload: mac))
+            _ = sem.wait(timeout: .now() + 10)
+            peer.close()
+            serverConn.close()
+            if let thrown {
+                if let e = thrown as? POSIXError, e.code == .EACCES { return false }
+                throw thrown
+            }
+            return ok
+        }
+
+        // 0.17+ client: key derived from the challenge salt, MAC over the nonce.
+        XCTAssertTrue(try runHandshake { macInput, salt in
+            authMAC(key: salt != nil ? saltedKey : legacyKey, nonce: macInput)
+        })
+        // Pre-0.17 client: legacy key, MAC over the entire payload.
+        XCTAssertTrue(try runHandshake { macInput, salt in
+            authMAC(key: salt != nil ? legacyKey : legacyKey, nonce: macInput)
+        })
+        // Wrong password: neither candidate matches.
+        let wrongSalted = try XCTUnwrap(PSK.stretch("k7m3p9qy", salt: Data(1...16)))
+        let wrongLegacy = try XCTUnwrap(PSK.stretch("k7m3p9qy"))
+        XCTAssertFalse(try runHandshake { macInput, salt in
+            authMAC(key: salt != nil ? wrongSalted : wrongLegacy, nonce: macInput)
+        })
+    }
+
     /// Frames are sealed and written under one lock, so the peer must be able to
     /// decrypt every frame in the order it was numbered — no matter how many
     /// threads call `send`.

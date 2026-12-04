@@ -87,13 +87,15 @@ final class ClientSession: @unchecked Sendable {
     /// Delivered on the main thread.
     var onNotice: ((String) -> Void)?
 
-    func connect(host: String, port: UInt16, key: Data?, forwardInput: Bool, playAudio: Bool,
+    func connect(host: String, port: UInt16, secret: String?, forwardInput: Bool, playAudio: Bool,
                  shareClipboard: Bool = true) {
         disconnect()
         let gen = bumpGeneration()
         // --key on the CLI, $BOLTKVM_KEY, then ~/.boltkvm-key; the app never exits
-        // when the key is missing, it just reports it in the status line.
-        guard let sessionKey = key ?? resolveAuthKey([]) else {
+        // when the key is missing, it just reports it in the status line. R-4: the
+        // auth key is derived at challenge time from the raw secret plus the salt
+        // the challenge carries, so this holds the secret text, not a stretched key.
+        guard let storedSecret = secret ?? resolveAuthSecret([]) else {
             setState(.failed(L.t("client.key.missing")))
             return
         }
@@ -149,6 +151,7 @@ final class ClientSession: @unchecked Sendable {
                     decoder.renderer = self.renderer
                     self.decoder = decoder
                     var challengeNonce: Data?
+                    var challengeKey: Data?
                     var wantInput = forwardInput
                     var authResponseSentAt: Int64 = 0
                     let pump = SessionPump(conn: c, decoder: decoder)
@@ -162,9 +165,10 @@ final class ClientSession: @unchecked Sendable {
                         }
                     }
                     pump.onChallenge = { payload in
-                        challengeNonce = payload
                         authResponseSentAt = Int64(Date().timeIntervalSince1970 * 1_000_000)
-                        try respondToAuthChallenge(conn: c, nonce: payload, key: sessionKey)
+                        let derived = try respondToAuthChallenge(conn: c, payload: payload, secret: storedSecret)
+                        challengeNonce = derived.transportSalt
+                        challengeKey = derived.key
                         sentAuthResponse = true
                     }
                     pump.onAuthOk = { header, payload in
@@ -184,9 +188,9 @@ final class ClientSession: @unchecked Sendable {
                         guard self.isCurrent(gen), !Task.isCancelled else {
                             throw POSIXError(.ECANCELED)
                         }
-                        if let challengeNonce {
+                        if let challengeNonce, let challengeKey {
                             try enableClientEncryption(
-                                conn: c, nonce: challengeNonce, key: sessionKey,
+                                conn: c, nonce: challengeNonce, key: challengeKey,
                                 forwardSecrecy: authOkFlags(payload) & FLAG_SUPPORTS_KEY_EXCHANGE != 0)
                         }
                         // A rogue server can send authOk without a challenge.

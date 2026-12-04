@@ -136,8 +136,10 @@ public enum CLI {
         let codec: VideoCodec = codecName == "prores" ? .prores422 : .hevc
         let bindSpec = argValue(args, "--bind", "auto")
         let insecure = args.contains("--insecure")
-        var authKey = resolveAuthKey(args)
-        if authKey == nil && !insecure {
+        // The raw stored secret: the auth key is derived at challenge time with
+        // the per-deployment salt this server offers (R-4).
+        var authSecret = resolveAuthSecret(args)
+        if authSecret == nil && !insecure {
             // Fresh install: nobody has a key yet, and copying one around is not
             // an option on machines without SSH. Generate it here and let the
             // operator read the password off the 被控端 panel.
@@ -147,15 +149,15 @@ public enum CLI {
                 // ~/Library/Logs/BoltKVM.log). The panel shows it on demand.
                 log("auth: generated a new connection password (saved to ~/.boltkvm-key; the 被控端 panel shows it)")
                 // Re-resolve through the normal path so the generated password gets
-                // the same stretching a client will apply to what the user types.
-                authKey = resolveAuthKey(args)
+                // the same treatment a client will apply to what the user types.
+                authSecret = resolveAuthSecret(args)
             } else {
                 log("refusing to start: no pre-shared key and cannot create ~/.boltkvm-key; pass --key, set $BOLTKVM_KEY, or use --insecure")
                 exit(2)
             }
         }
         if insecure { log("WARNING: --insecure — anyone who can reach this port controls the machine") }
-        if let authKey { log("auth: key fingerprint \(PSK.fingerprint(authKey))") }
+        if let authKey = resolveAuthKey(args) { log("auth: key fingerprint \(PSK.fingerprint(authKey))") }
         if let virtualDisplay {
             // Losing the display means capture is meaningless; exit and let the
             // supervisor recreate the process (and with it, the display).
@@ -196,15 +198,15 @@ public enum CLI {
             let deadline: UInt64? = seconds > 0
                 ? DispatchTime.now().uptimeNanoseconds + UInt64(seconds * 1_000_000_000)
                 : nil
-            log("listening on \(listener.label):\(port) (\(seconds > 0 ? "\(Int(seconds))s total" : "forever")), auth=\(authKey == nil ? "OFF" : "psk"); waiting for client")
+            log("listening on \(listener.label):\(port) (\(seconds > 0 ? "\(Int(seconds))s total" : "forever")), auth=\(authSecret == nil ? "OFF" : "psk"); waiting for client")
             while true {
                 if let d = deadline, DispatchTime.now().uptimeNanoseconds >= d { break }
                 let conn = try await acceptAsync(listener)
                 log("client connected")
                 var requested: SessionConfig?
-                if let key = authKey {
+                if let secret = authSecret {
                     do {
-                        requested = try authenticateServer(conn: conn, key: key)
+                        requested = try authenticateServer(conn: conn, secret: secret)
                         log("auth ok")
                     } catch {
                         log("auth failed: \(error); closing")
@@ -574,6 +576,7 @@ public enum CLI {
                 var sawChallenge = false
                 var sawAuthOk = false
                 var challengeNonce: Data?
+                var challengeKey: Data?
                 var authSentAt: Int64 = 0
                 do {
                     let c = try tcpConnect(host: host, port: port)
@@ -593,14 +596,16 @@ public enum CLI {
                     pump.onNotice = { log("server notice: \($0)") }
                     pump.onChallenge = { payload in
                         sawChallenge = true
-                        challengeNonce = payload
                         authSentAt = Int64(Date().timeIntervalSince1970 * 1_000_000)
-                        try respondToAuthChallenge(conn: c, nonce: payload)
+                        let derived = try respondToAuthChallenge(conn: c, payload: payload, secret: nil)
+                        challengeNonce = derived.transportSalt
+                        challengeKey = derived.key
                     }
                     pump.onAuthOk = { header, payload in
                         sawAuthOk = true
+                        guard let challengeKey, let challengeNonce else { throw POSIXError(.EPROTO) }
                         try enableClientEncryption(
-                            conn: c, nonce: challengeNonce,
+                            conn: c, nonce: challengeNonce, key: challengeKey,
                             forwardSecrecy: authOkFlags(payload) & FLAG_SUPPORTS_KEY_EXCHANGE != 0)
                         guard c.hasSessionCipher else { throw POSIXError(.EPROTO) }
                         log("auth ok")
@@ -767,16 +772,19 @@ public enum CLI {
             pump.onFileTransfer = { clipboardSync?.handleFile($0) }
             pump.onNotice = { log("server notice: \($0)") }
             var challengeNonce: Data?
+            var challengeKey: Data?
             var authSentAt: Int64 = 0
             pump.onChallenge = { payload in
-                challengeNonce = payload
                 authSentAt = Int64(Date().timeIntervalSince1970 * 1_000_000)
-                try respondToAuthChallenge(conn: conn, nonce: payload)
+                let derived = try respondToAuthChallenge(conn: conn, payload: payload, secret: nil)
+                challengeNonce = derived.transportSalt
+                challengeKey = derived.key
             }
             pump.onAuthOk = { header, payload in
                 sawAuthOk = true
+                guard let challengeKey, let challengeNonce else { throw POSIXError(.EPROTO) }
                 try enableClientEncryption(
-                    conn: conn, nonce: challengeNonce,
+                    conn: conn, nonce: challengeNonce, key: challengeKey,
                     forwardSecrecy: authOkFlags(payload) & FLAG_SUPPORTS_KEY_EXCHANGE != 0)
                 guard conn.hasSessionCipher else { throw POSIXError(.EPROTO) }
                 log("auth ok")

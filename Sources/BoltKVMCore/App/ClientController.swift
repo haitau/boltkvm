@@ -473,9 +473,8 @@ final class ClientController: NSWindowController, NSWindowDelegate {
         let playAudio = host.audio ?? Prefs.audio
         Prefs.forwardInput = forwardInput
         Prefs.audio = playAudio
-        let explicitKey: Data? = host.pskAccount
+        let explicitSecret = host.pskAccount
             .flatMap { HostSecrets.get(account: $0) }
-            .flatMap { resolveAuthKey(["--key", $0]) }
         session.inputView = renderer?.view
         let color = (host.color ?? 0) == ColorMode.wide.rawValue ? ColorMode.wide : .standard
         if let width = host.width, let height = host.height, width > 0, height > 0 {
@@ -483,7 +482,7 @@ final class ClientController: NSWindowController, NSWindowDelegate {
         } else {
             session.requestedConfig = nil
         }
-        session.connect(host: host.host, port: host.port, key: explicitKey,
+        session.connect(host: host.host, port: host.port, secret: explicitSecret,
                         forwardInput: forwardInput, playAudio: playAudio,
                         shareClipboard: Prefs.clipboard)
     }

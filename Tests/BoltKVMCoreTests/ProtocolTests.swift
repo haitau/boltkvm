@@ -49,6 +49,31 @@ final class ProtocolTests: XCTestCase {
         XCTAssertFalse(a.allSatisfy { $0 == 0 })
     }
 
+    /// R-4 wire format: legacy challenges are exactly 32 bytes (nonce), new
+    /// challenges are 48 bytes (nonce + per-deployment salt). Length is the
+    /// version discriminator — no other size is valid.
+    func testAuthChallengeFormats() throws {
+        let nonce = try secureRandomNonce()
+        let salt = Data((0..<16).map { UInt8($0 &+ 7) })
+
+        let legacy = authChallengePayload(nonce: nonce, salt: nil)
+        XCTAssertEqual(legacy, nonce, "legacy payload must be the bare nonce")
+        let parsedLegacy = try XCTUnwrap(parseAuthChallenge(legacy))
+        XCTAssertEqual(parsedLegacy.nonce, nonce)
+        XCTAssertNil(parsedLegacy.salt, "32-byte challenges carry no salt")
+
+        let salted = authChallengePayload(nonce: nonce, salt: salt)
+        XCTAssertEqual(salted.count, 48)
+        let parsed = try XCTUnwrap(parseAuthChallenge(salted))
+        XCTAssertEqual(parsed.nonce, nonce)
+        XCTAssertEqual(parsed.salt, salt)
+
+        XCTAssertNil(parseAuthChallenge(Data(count: 31)))
+        XCTAssertNil(parseAuthChallenge(Data(count: 33)))
+        XCTAssertNil(parseAuthChallenge(Data(count: 0)))
+        XCTAssertNil(parseAuthChallenge(Data(count: 64)))
+    }
+
     func testStreamFormatRoundTrip() {
         let sets = [Data([0x40, 0x01, 0x0c]), Data([0x42, 0x01, 0x01]), Data([0x44, 0x01])]
         let f = StreamFormat(width: 6016, height: 3384, codec: .hevc, parameterSets: sets)

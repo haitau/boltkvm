@@ -115,20 +115,28 @@ enum PSK {
     /// iteration count follows the OWASP password-storage guidance for
     /// PBKDF2-SHA256 (600 000), which puts a single guess in the hundreds of
     /// milliseconds — slow enough that the 31^8 space is not worth tabulating
-    /// offline either, so the fixed salt is acceptable here.
+    /// offline either.
     ///
-    /// Changing the iteration count changes the derived key: both ends must run
-    /// a version with the same number, otherwise authentication fails with a
-    /// "wrong password" error (the fingerprint panels show will not match).
+    /// Salt: an empty salt means the historical fixed salt (`boltkvm-psk-v1`).
+    /// Since 0.17 the server hands the client a **per-deployment salt** in the
+    /// auth challenge (R-4), so a precomputed table built against one
+    /// deployment's handshake cannot be replayed against another. Both ends
+    /// must derive the same key, so the salt has to travel before the response:
+    /// new-format challenges carry it, old-format (32-byte) challenges mean the
+    /// peer predates the change and the fixed salt is used.
+    ///
+    /// Changing salt or iteration count changes the derived key: both ends must
+    /// run compatible versions, otherwise authentication fails with a "wrong
+    /// password" error (the fingerprint panels show will not match).
     /// Fail closed on error: silently degrading to a single SHA-256 round would
     /// make every offline guess ~600 000 times cheaper while looking identical.
-    static func stretch(_ password: String) -> Data? {
-        let salt = Array("boltkvm-psk-v1".utf8)
+    static func stretch(_ password: String, salt: Data = Data()) -> Data? {
+        let saltBytes = salt.isEmpty ? Array("boltkvm-psk-v1".utf8) : Array(salt)
         var out = [UInt8](repeating: 0, count: 32)
         let input = Array(normalize(password).utf8)
         let status = CCKeyDerivationPBKDF(CCPBKDFAlgorithm(kCCPBKDF2),
                                           input, input.count,
-                                          salt, salt.count,
+                                          saltBytes, saltBytes.count,
                                           CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
                                           600_000,
                                           &out, out.count)
@@ -136,13 +144,111 @@ enum PSK {
         return Data(out)
     }
 
-    /// Writes a fresh password to `path` (0600) and returns it. Used by the panel's
-    /// "重新生成密码" button: rotating the key is exactly a new file plus a restart.
+    /// Final auth key for whatever the user stores: a generated password is
+    /// stretched (with the per-deployment salt when the handshake provided
+    /// one), a 64-hex static key is used raw, anything else is UTF-8 bytes.
+    /// `salt == nil` means "peer did not offer a salt" → legacy fixed salt.
+    static func authKey(forSecret secret: String, salt: Data?) -> Data? {
+        if isGeneratedPassword(secret) {
+            return stretch(secret, salt: salt ?? Data())
+        }
+        let raw = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.count == 64, raw.allSatisfy({ $0.isHexDigit }) {
+            var out = Data(capacity: 32)
+            var i = raw.startIndex
+            while i < raw.endIndex {
+                let j = raw.index(i, offsetBy: 2)
+                guard let b = UInt8(raw[i..<j], radix: 16) else { return Data(raw.utf8) }
+                out.append(b)
+                i = j
+            }
+            return out
+        }
+        return Data(secret.utf8)
+    }
+
+    static func hex(_ data: Data) -> String {
+        data.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func salt(fromHex hex: String) -> Data? {
+        let t = hex.trimmingCharacters(in: .whitespaces)
+        guard t.count == 32, t.allSatisfy({ $0.isHexDigit }) else { return nil }
+        var out = Data(capacity: 16)
+        var i = t.startIndex
+        while i < t.endIndex {
+            let j = t.index(i, offsetBy: 2)
+            guard let b = UInt8(t[i..<j], radix: 16) else { return nil }
+            out.append(b)
+            i = j
+        }
+        return out
+    }
+
+    /// Second line of the key file: the per-deployment PBKDF2 salt, when one
+    /// has been generated. Absent on files written before 0.17 and on static
+    /// key files (raw keys do not stretch, so they need no salt).
+    static func storedSalt(at path: String = defaultPath) -> Data? {
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        let lines = text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        guard lines.count >= 2 else { return nil }
+        return salt(fromHex: lines[1])
+    }
+
+    /// Returns the deployment salt, generating and appending it to the key file
+    /// on first use. Nil when there is no usable key file (nothing to protect)
+    /// or the salt cannot be persisted — callers then fall back to the legacy
+    /// fixed salt so authentication keeps working at the previous level.
+    @discardableResult
+    static func ensureSalt() -> Data? {
+        if let existing = storedSalt() { return existing }
+        guard let stored = storedText(), isGeneratedPassword(stored) else { return nil }
+        var bytes = Data(count: 16)
+        let status = bytes.withUnsafeMutableBytes { raw -> Int32 in
+            guard let base = raw.baseAddress else { return errSecParam }
+            return SecRandomCopyBytes(kSecRandomDefault, 16, base)
+        }
+        guard status == errSecSuccess else { return nil }
+        let path = defaultPath
+        guard var text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        if !text.hasSuffix("\n") { text += "\n" }
+        text += hex(bytes) + "\n"
+        do {
+            try text.write(toFile: path, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+            log("key: per-deployment PBKDF2 salt generated (R-4)")
+            return bytes
+        } catch {
+            log("key: cannot persist PBKDF2 salt: \(error.localizedDescription); keeping legacy salt")
+            return nil
+        }
+    }
+
+    /// Writes a fresh password to `path` (0600) plus a fresh per-deployment
+    /// salt line, and returns it. Used by the panel's "重新生成密码" button:
+    /// rotating the key is exactly a new file plus a restart.
     static func writeNewPassword(to path: String = defaultPath) throws -> String {
         let password = makePassword()
-        try (password + "\n").write(toFile: path, atomically: true, encoding: .utf8)
+        let salt = PSK.secureSalt()
+        try (password + "\n" + PSK.hex(salt) + "\n").write(toFile: path, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
         return password
+    }
+
+    /// 16 fresh random bytes for a new deployment salt.
+    static func secureSalt() -> Data {
+        var bytes = Data(count: 16)
+        let status = bytes.withUnsafeMutableBytes { raw -> Int32 in
+            guard let base = raw.baseAddress else { return errSecParam }
+            return SecRandomCopyBytes(kSecRandomDefault, 16, base)
+        }
+        if status != errSecSuccess {
+            // Same fail-loud spirit as the nonce: an all-zero salt would defeat
+            // the point, but a missing salt file must not take the panel down.
+            log("key: SecRandomCopyBytes failed for salt (\(status)); refusing to persist a salt")
+            return Data()
+        }
+        return bytes
     }
 
     /// Creates `~/.boltkvm-key` when neither `--key`, `$BOLTKVM_KEY` nor the file
@@ -152,9 +258,10 @@ enum PSK {
     static func ensureKey(args: [String]) -> String? {
         if resolveAuthKey(args) != nil { return nil }
         let password = makePassword()
+        let salt = PSK.secureSalt()
         let path = defaultPath
         do {
-            try (password + "\n").write(toFile: path, atomically: true, encoding: .utf8)
+            try (password + "\n" + PSK.hex(salt) + "\n").write(toFile: path, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
         } catch {
             log("key: cannot write \(path): \(error.localizedDescription)")
@@ -175,8 +282,9 @@ extension CLI {
             exit(1)
         }
         let password = PSK.makePassword()
+        let salt = PSK.secureSalt()
         do {
-            try (password + "\n").write(toFile: path, atomically: true, encoding: .utf8)
+            try (password + "\n" + PSK.hex(salt) + "\n").write(toFile: path, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
         } catch {
             log("keygen: cannot write \(path): \(error.localizedDescription)")
@@ -184,11 +292,12 @@ extension CLI {
         }
         // The handshake uses the stretched key, so the fingerprint shown here has
         // to be the stretched one too: otherwise "both ends must show the same
-        // fingerprint" can never hold.
-        guard let key = PSK.stretch(password) else {
-            log("keygen: PBKDF2 failed; refusing to write a key that would stretch wrongly")
-            exit(1)
-        }
+        // fingerprint" can never hold. The fingerprint uses the SAME salt that
+        // was written to the file (line 2); a 0.17+ client receives it from the
+        // auth challenge and derives the identical key.
+        let key = salt.isEmpty
+            ? (PSK.stretch(password) ?? Data())
+            : (PSK.stretch(password, salt: salt) ?? Data())
         print("wrote \(path) (0600)")
         print("connection password \(password)")
         print("fingerprint \(PSK.fingerprint(key))")
