@@ -47,3 +47,4 @@
 | 2026-11-18 | [fullscreen-toolbar-macos272](2026-11-18-fullscreen-toolbar-macos272.md) | 27.2.1 全屏菜单栏卡死与 orderOut 方案证伪 | 根因系统级 wedge；`killall Dock` 解除；Feedback FB25636635 已提交 |
 | 2026-11-29 | [fullscreen-menubar-wedge](2026-11-29-fullscreen-menubar-wedge.md) | 同族复发：killall Dock 失效，注销解除，UU 远程排除 | 运维梯子升级为 killall Dock → 注销；UU 四条证据排除；产品代码 0 改动 |
 | 2026-12-04 | [review-fixes](2026-12-04-review-fixes.md) | 外部评审 9 命题逐条核对与 A 组修复 | 6 项落地（安全 fail-closed、剪贴板配额/预扫描、硬编探测、客户端 IDR、文档降级）；ditto symlink 实验与 R-1~R-6 登记 |
+| 2026-12-04 | [r1-r2-r6-measurements](2026-12-04-r1-r2-r6-measurements.md) | R-1/R-2/R-6 双端实测与 0.16.0 部署 | IDR 恢复 p50=30ms（旧 ~1s）；高细节桌面 @60fps ≈2.2Gbps；1GbE 满载下音频 gap 无变化；HEVC 6K 硬编 58.8fps；0.16.0 双端部署 |
