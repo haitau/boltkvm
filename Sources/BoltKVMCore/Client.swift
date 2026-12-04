@@ -66,6 +66,16 @@ final class VideoDecoder {
     private var keyframeRequests = KeyframeRequestPolicy()
     /// Wired by SessionPump to send the `requestKeyframe` command to the server.
     var onRequestKeyframe: (() -> Void)?
+    /// Debug-only (R-2, 2026-12-04): when set, every Nth frame is dropped
+    /// before decode — exactly like a queue-full drop — so the client→server
+    /// keyframe-request path can be exercised on real hardware without a weak
+    /// link. Inert unless `BOLTKVM_CLIENT_DROP_EVERY_N` is set.
+    private static let debugDropEveryN: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["BOLTKVM_CLIENT_DROP_EVERY_N"],
+              let n = Int(raw), n > 0 else { return 0 }
+        return n
+    }()
+    private var framesSeen = 0
 
     func setClockOffset(_ offset: Int64, rttMs: Double) {
         lock.lock()
@@ -228,6 +238,17 @@ final class VideoDecoder {
             lock.lock(); dropped += 1; lock.unlock()
             noteFrameLost()
             return
+        }
+        if Self.debugDropEveryN > 0 {
+            lock.lock()
+            framesSeen += 1
+            let inject = framesSeen % Self.debugDropEveryN == 0
+            lock.unlock()
+            if inject {
+                lock.lock(); dropped += 1; lock.unlock()
+                noteFrameLost()
+                return
+            }
         }
         let offset = serverToLocalOffsetMicros
         lock.lock(); let syncRTT = clockSyncRTTms; lock.unlock()

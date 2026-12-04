@@ -91,6 +91,10 @@ final class AudioPlayer: @unchecked Sendable {
     private var bytes = 0
     private var sumSquares: Double = 0
     private var windowFrames = 0
+    /// Arrival-to-arrival gaps (ms) collected within the reporting window, for
+    /// the jitter log line (R-6).
+    private var arrivalGaps: [Double] = []
+    private var lastArrival: UInt64 = 0
     private var windowBytes = 0
     private var loggedWriteError = false
     private var windowSumSquares: Double = 0
@@ -221,6 +225,12 @@ final class AudioPlayer: @unchecked Sendable {
         frames += count
         windowFrames += count
         windowBytes += data.count
+        let arrival = DispatchTime.now().uptimeNanoseconds
+        if lastArrival != 0 {
+            let gap = Double(arrival - lastArrival) / 1e6
+            if gap > 0, gap < 10_000 { arrivalGaps.append(gap) }
+        }
+        lastArrival = arrival
 
         let fileSink = file
         // `playbackActive` is false while a rebuild is in flight: do not queue
@@ -587,13 +597,27 @@ final class AudioPlayer: @unchecked Sendable {
         let rms = (windowSumSquares / Double(n)).squareRoot()
         let kbps = secs > 0 ? Double(windowBytes) * 8 / secs / 1e6 : 0
         let framesInWindow = windowFrames
+        let gaps = arrivalGaps
+        arrivalGaps.removeAll(keepingCapacity: true)
         windowStart = now
         windowFrames = 0
         windowBytes = 0
         windowSumSquares = 0
         lock.unlock()
         let dbfs = rms > 0 ? 20 * log10(rms / 32768.0) : -120
-        log(String(format: "audio.win frames=%d rms=%.1f dBFS mbps=%.2f", framesInWindow, dbfs, kbps))
+        // Inter-arrival jitter of the packets themselves (R-6, 2026-12-04):
+        // on a single-TCP link a large video frame delays audio packets, which
+        // shows up here as a fat p95 gap. Nominal gap = the capture buffer
+        // duration; p50 should sit at it, p95 is the congestion signal.
+        var jitterLine = ""
+        if gaps.count > 1 {
+            let sorted = gaps.sorted()
+            let p50 = sorted[sorted.count / 2]
+            let p95 = sorted[min(sorted.count - 1, Int((Double(sorted.count) * 0.95).rounded(.up)) - 1)]
+            jitterLine = String(format: " gap p50=%.1fms p95=%.1fms max=%.1fms n=%d",
+                                p50, p95, sorted.last ?? 0, sorted.count)
+        }
+        log(String(format: "audio.win frames=%d rms=%.1f dBFS mbps=%.2f%@", framesInWindow, dbfs, kbps, jitterLine))
     }
 
     func finish() {
