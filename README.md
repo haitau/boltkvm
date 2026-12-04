@@ -14,10 +14,10 @@
 
 ## 下载与安装
 
-最新发布包见 [Releases](https://github.com/haitau/boltkvm/releases)，每次发布附带 `BoltKVM-<版本>.zip` 与同名 `.sha256`。当前最新发布为 **v0.13**。本版包含 24-bit/48 kHz 音频、认证/按键释放与音频生命周期修复；`v0.13` 标签与发布包已推送：
+最新发布包见 [Releases](https://github.com/haitau/boltkvm/releases)，每次发布附带 `BoltKVM-<版本>.zip` 与同名 `.sha256`。当前最新发布为 **v0.15.0**；**0.16.0** 已完成本地双端部署（评审修复：认证 fail-closed、剪贴板配额与 zip 预扫描、编码器硬件探测、HEVC 客户端丢帧请求 IDR），tag 待确认后推送，发布记录见 [2026-12-04 评审修复报告](docs/reports/2026-12-04-review-fixes.md)。
 
 ```bash
-V=0.13
+V=0.15.0
 unzip BoltKVM-$V.zip -d BoltKVM-$V
 shasum -a 256 -c BoltKVM-$V.zip.sha256
 open BoltKVM-$V/BoltKVM.app
