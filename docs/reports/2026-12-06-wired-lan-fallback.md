@@ -30,15 +30,45 @@
 | loopback E2E | server `--bind 127.0.0.1 --seconds 8 --key <测试口令>`；client `--host 127.0.0.1 --seconds 4 --key <同>` | auth ok（X25519 前向保密）、decoded=58 failed=0、fps=31.8、recv p50=8.8 ms【事实】 |
 | 选择矩阵 | `WiredFallbackTests` 15 例 | 桥优先 / Wi-Fi 永不选 / 未知 media 不选 / link-local 降级、仅剩时可用 / en 序号确定序 / anpi·utun 排除 / 2002 保持瞬态 / accept 超时有界 全过【事实】 |
 
-## 双端有线 E2E（占位，待 19:00 后回填）
+## 双端验证（2026-12-06 19:35–19:50 回填）
 
-计划（用户指定 19:00 后执行，避免打断正在使用的会话）：部署 0.18.0 到 mini（`scripts/deploy-app.sh mini`，同签名保 TCC 授权），随后：
+### 部署与版本
 
-1. mini CLI helper `--bind <mini 有线 IP>` 与本机 client 在有线网段直连短跑（HEVC），记录 auth/帧率/丢帧；
-2. 桥路径回归：app helper 仍 `listening on bridge0`，客户端自动重连成功；
-3. mini 实机 doctor 输出（有线候选被正确识别）。
+- `scripts/deploy-app.sh mini`：0.18.0（build 304），输出「签名身份未变，保留现有 TCC 授权」【事实】；
+- 双端版本核对：mini 与主控端 Info.plist 均 0.18.0【事实】；
+- 部署后 mini helper `listening on bridge0 <mini 桥 IP>:7474`——**auto 回归：桥在时仍绑桥，wired 回退不抢占既有路径**【事实】；
+- 主控端 GUI 客户端自动重连并恢复出流（重连循环无尝试上限、间隔封顶 5 s；`time sync rtt≈0.3 ms` 行证明活跃）【事实】。
 
-（待回填）
+### 有线网段传输/认证级 E2E【事实】
+
+mini app 内 helper（`--bind <mini 有线 IP>` + `--virtual-display external`，不建第二虚拟屏）+ 主控端 CLI 客户端：
+
+```
+auth: key fingerprint 0B1E 31D7 4163 AB33   ← 两端一致
+auth: forward secrecy on (X25519)
+auth ok
+client connected
+```
+
+「同一网段下有线」场景的可达性、PSK 认证、握手全部走通。主控端 CLI 客户端 Local Network TCC 预检通过（先连 mini 的 ssh 端口确认，未占用 7474）。
+
+### 帧级有线流的边界（如实登记）
+
+- 【事实】app 内 `boltkvm-server` 从 ssh 单独启动时 Screen Recording 前置 FAIL（`boltkvm 1001`，fail-closed 正常工作）——采集授权归因于 GUI 启动链，CLI 测试实例只能到 auth；
+- 【事实】双 server 被 `~/Library/Application Support/BoltKVM/server.pid` 的 flock 单实例拦截（第一轮 19:05 实测发现）；测试窗口内 app helper 退避、GUI 持续重连，窗口结束后自动收敛（helper 绑 bridge0、GUI 重连出流）；
+- 【推断】帧级有线流需要「GUI 授权 helper 绑定有线口」⇔「桥让出 auto 选择」，而双端无免密 sudo 不能临时下桥——**帧级有线流未取得**，登记为未经核实；带宽维度由 R-6（mini 网口协商 1000baseT、1GbE 线速饱和注入）与 ADR-0003 码率估算覆盖，解码/传输代码路径与桥上会话完全同一套。
+
+### mini 实机 doctor（0.18.0 二进制）【事实】
+
+```
+bind candidate: bridge0 <mini 桥 IP>  ifi=209 media?   up
+bind candidate: en0    <mini 有线 IP> ifi=6   wired     up
+bind candidate: en1    <mini Wi-Fi IP> ifi=6  wifi      up   ← 内核把 Wi-Fi 报成 ifi=6，媒体类纠正生效
+bind candidate: en5    169.254.x       ifi=6  media0x26 up   ← 非标准媒体类，保守排除（只认 0x20）
+bind auto → bridge0 <mini 桥 IP> [kind: bridge]
+```
+
+mini 裸 CLI 二进制（即使同签名）TCC 全 FAIL——授权绑定在已安装 app bundle 上，进一步印证上一条。
 
 ## 未验证 / 边界
 

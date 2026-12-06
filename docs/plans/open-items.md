@@ -141,4 +141,6 @@ R-1/R-2/R-6 测量细节、命令与原始数字见 [2026-12-04 测量报告](..
 
 ## 6. 有线回退落地（2026-12-06）
 
-评审的「局域网/Wi-Fi 不在正式支持范围」裁决按用户实际拓扑收窄更新：**同网段有线以太网自 0.18.0 起为兼容路径**——被控端 `--bind auto` 在无雷雳桥地址时自动回退监听同机有线口（`en<N>` + SIOCGIFMEDIA 媒体类 IFM_ETHER；Wi-Fi/隧道/loopback 永不自动选中），R-3 的「仅当 LAN 转正」重估条件就此部分触发（HEVC 路径；ProRes@1GbE 仍是容量问题）。安全边界（LAN 暴露建议 256 位密钥）与带宽建议（ProRes→hevc）由服务端日志提示。实测发现 getifaddrs 对 Wi-Fi 报 `ifi_type == IFT_ETHER`，有线/Wi-Fi 判别必须用 SIOCGIFMEDIA 媒体类（坑与矩阵见 [报告](../reports/2026-12-06-wired-lan-fallback.md)）。物理拔桥整链仍未经核实（无免密 sudo），由单测 + doctor 候选枚举覆盖。同批顺带修复 `--seconds N` 不生效（accept 无限阻塞绕过 deadline）。
+评审的「局域网/Wi-Fi 不在正式支持范围」裁决按用户实际拓扑收窄更新：**同网段有线以太网自 0.18.0 起为兼容路径**——被控端 `--bind auto` 在无雷雳桥地址时自动回退监听同机有线口（`en<N>` + SIOCGIFMEDIA 媒体类 IFM_ETHER；Wi-Fi/隧道/loopback 永不自动选中），R-3 的「仅当 LAN 转正」重估条件就此部分触发（HEVC 路径；ProRes@1GbE 仍是容量问题）。安全边界（LAN 暴露建议 256 位密钥）与带宽建议（ProRes→hevc）由服务端日志提示。实测发现 getifaddrs 对 Wi-Fi 报 `ifi_type == IFT_ETHER`（主控端与 mini 双端实锤），有线/Wi-Fi 判别必须用 SIOCGIFMEDIA 媒体类（坑与矩阵见 [报告](../reports/2026-12-06-wired-lan-fallback.md)）。0.18.0 已双端部署：桥路径回归（auto 仍选桥）、GUI 自动重连、有线网段传输/认证 E2E 通过；帧级有线流受「GUI 授权 helper + 桥必在线 + 无免密 sudo」三重约束未取得，如实登记。同批顺带修复 `--seconds N` 不生效（accept 无限阻塞绕过 deadline）。
+
+遗留触发条件：**物理拔雷雳线的整链验证**（auto 实时落到有线口）——需要免密 sudo 或一次性人工拔插窗口，任一具备时补测；`en*` 非标准媒体类（如实测 media0x26）按保守策略排除，如遇真实网卡被误排再扩白名单。
