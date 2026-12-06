@@ -199,9 +199,29 @@ public enum CLI {
                 ? DispatchTime.now().uptimeNanoseconds + UInt64(seconds * 1_000_000_000)
                 : nil
             log("listening on \(listener.label):\(port) (\(seconds > 0 ? "\(Int(seconds))s total" : "forever")), auth=\(authSecret == nil ? "OFF" : "psk"); waiting for client")
+            if listener.bindKind == .wiredLAN {
+                // A bridge keeps the stream inside a two-machine subnet; a wired
+                // LAN bind exposes the port to the segment and usually caps the
+                // link at 1GbE, which full-motion ProRes outgrows (ADR-0003).
+                let baud = listener.bindBaudBps.map { " at \(String(format: "%.1f", Double($0) / 1_000_000_000)) Gbps" } ?? ""
+                log("bind: wired LAN fallback\(baud); the 8-char password's threat model assumed a physically-reachable bridge — on a LAN prefer the panel's 256-bit static key")
+                if codec == .prores422 {
+                    log("bind: ProRes 422 full motion can exceed 1GbE; consider --codec hevc and a lower resolution (README: 局域网/Wi-Fi 限制)")
+                }
+            }
             while true {
                 if let d = deadline, DispatchTime.now().uptimeNanoseconds >= d { break }
-                let conn = try await acceptAsync(listener)
+                // With a deadline, accept waits in poll-bounded slices so this
+                // loop can actually reach the deadline; without one (seconds=0)
+                // it parks in accept(2) forever by design.
+                let conn: TCPConnection
+                if let deadline {
+                    let remaining = Double(deadline - DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+                    guard let c = try await acceptAsync(listener, timeoutSeconds: remaining) else { continue }
+                    conn = c
+                } else {
+                    conn = try await acceptAsync(listener)
+                }
                 log("client connected")
                 var requested: SessionConfig?
                 if let secret = authSecret {
@@ -353,6 +373,25 @@ public enum CLI {
         print("\(mark(listen)) Input Monitoring / listen events (CGPreflightListenEventAccess)")
         print("\(mark(post)) Accessibility / post events (CGPreflightPostEventAccess)")
         print("\(mark(ax)) Accessibility trust (AXIsProcessTrusted)")
+        if role == "server" || role == "all" {
+            // What `--bind auto` sees right now: the candidates it walks and the
+            // one it would choose. Diagnosing "被控端没有监听" without this means
+            // guessing whether the bridge or a wired port carries an address.
+            let snapshots = gatherInterfaceSnapshots()
+            let chosen = try? pickAutoBind(from: snapshots)
+            for i in snapshots.sorted(by: { $0.name < $1.name }) where !i.addresses.isEmpty {
+                // media, not ifi_type, is what pickAutoBind trusts: the kernel
+                // reports Wi-Fi with ifi_type == IFT_ETHER (measured).
+                let media = i.mediaType.map { $0 == 0x20 ? "wired"
+                    : ($0 == 0x80 ? "wifi" : String(format: "media0x%02x", $0)) } ?? "media?"
+                let ifi = i.ifType.map { "ifi=\($0)" } ?? "ifi=?"
+                let state = i.up && i.running ? "up" : "down"
+                let addrs = i.addresses.map { ipv4String($0) }.joined(separator: ",")
+                print("bind candidate: \(i.name) \(addrs) \(ifi) \(media) \(state)")
+            }
+            let verdict = chosen.map { "\($0.label) [kind: \($0.kind == .bridge ? "bridge" : ($0.kind == .wiredLAN ? "wired LAN" : "explicit"))]" } ?? "none (2002, would wait for a network)"
+            print("bind auto → \(verdict)")
+        }
         var requiredOK = true
         if role == "server" || role == "all" {
             requiredOK = requiredOK && screen

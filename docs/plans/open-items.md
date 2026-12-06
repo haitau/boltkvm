@@ -138,3 +138,7 @@
 | ~~R-6 1GbE 音频抖动实测~~ | **已完成（2026-12-04）**：mini 网口协商 1000baseT；1GbE 线速饱和下音频 gap p95=21.8 ms 与干净基线一致；「同 TCP 大帧必致音频抖动」在 HEVC 低码率路径不成立，ProRes@1GbE 不可用属容量问题 | — |
 
 R-1/R-2/R-6 测量细节、命令与原始数字见 [2026-12-04 测量报告](../reports/2026-12-04-r1-r2-r6-measurements.md)。
+
+## 6. 有线回退落地（2026-12-06）
+
+评审的「局域网/Wi-Fi 不在正式支持范围」裁决按用户实际拓扑收窄更新：**同网段有线以太网自 0.18.0 起为兼容路径**——被控端 `--bind auto` 在无雷雳桥地址时自动回退监听同机有线口（`en<N>` + SIOCGIFMEDIA 媒体类 IFM_ETHER；Wi-Fi/隧道/loopback 永不自动选中），R-3 的「仅当 LAN 转正」重估条件就此部分触发（HEVC 路径；ProRes@1GbE 仍是容量问题）。安全边界（LAN 暴露建议 256 位密钥）与带宽建议（ProRes→hevc）由服务端日志提示。实测发现 getifaddrs 对 Wi-Fi 报 `ifi_type == IFT_ETHER`，有线/Wi-Fi 判别必须用 SIOCGIFMEDIA 媒体类（坑与矩阵见 [报告](../reports/2026-12-06-wired-lan-fallback.md)）。物理拔桥整链仍未经核实（无免密 sudo），由单测 + doctor 候选枚举覆盖。同批顺带修复 `--seconds N` 不生效（accept 无限阻塞绕过 deadline）。

@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | **English**
 
-Low-latency screen control between two Macs. A single app bundle serves both roles: **Controlled Mac** (creates a virtual display and shares the screen, including headless Macs with no physical monitor attached) and **Controller** (renders the remote screen in a window or full screen and forwards keyboard, mouse, and trackpad scroll events). Designed primarily for direct Thunderbolt Bridge links—no relay servers, accounts, or internet access required. Both ends authenticate and encrypt traffic using a shared connection password.
+Low-latency screen control between two Macs. A single app bundle serves both roles: **Controlled Mac** (creates a virtual display and shares the screen, including headless Macs with no physical monitor attached) and **Controller** (renders the remote screen in a window or full screen and forwards keyboard, mouse, and trackpad scroll events). Designed primarily for direct Thunderbolt Bridge links—no relay servers, accounts, or internet access required. Both ends authenticate and encrypt traffic using a shared connection password. Without a Thunderbolt cable, the controlled Mac also listens automatically on wired Ethernet in the same subnet, including USB adapters (since 0.18.0 — see the bandwidth and security notes under Known Limitations).
 
 ## Key Characteristics
 
@@ -150,7 +150,7 @@ Then stop and restart the server from the menu bar icon.
 
 ### 3. Set Up the Controller
 
-Launch the app, select **As the controller**, click **Add Remote Mac**, and enter the display name, Thunderbolt Bridge IP address, port (default `7474`), and the 8-character connection password from the controlled Mac.
+Launch the app, select **As the controller**, click **Add Remote Mac**, and enter the display name, the controlled Mac's Thunderbolt Bridge or wired LAN IP address, port (default `7474`), and the 8-character connection password from the controlled Mac. The controlled Mac's menu bar shows the interface and address it actually listens on (e.g. `en7 192.0.2.20 · port 7474`) — copy that.
 
 - **8-Character Connection Password**: Lowercase letters and digits with lookalikes (`0/o/1/l/i`) removed; case, spaces, and hyphens are ignored on input. Stretched to a 32-byte key via PBKDF2-HMAC-SHA256 (600,000 iterations, per OWASP password-storage guidance). Since 0.17 every deployment generates its own **random salt** (line 2 of `~/.boltkvm-key`) and ships it to the client inside the auth challenge, so precomputation against one deployment cannot be replayed against another. Older clients keep authenticating through a compatibility path (fixed salt) and the server logs the hit; with both ends on the same version the panel fingerprints match, while mixed versions authenticate but the older panel shows the legacy derivation — keep both ends on the same version.
 - **256-Bit Static Key**: For higher entropy, click **256-bit key…** on the controlled Mac panel to generate a 64-character hex key and paste it into the controller's password field.
@@ -219,7 +219,8 @@ Common server flags:
 ```bash
 --virtual-display builtin          # Built-in CGVirtualDisplay (default); "external" uses an existing display
 --virtual-display-size 3008x1692   # Logical resolution of the virtual display
---bind auto                        # Bind only bridge* interfaces by default; pass 127.0.0.1 for loopback tests
+--bind auto                        # Address selection: bridge* Thunderbolt first; with no bridge, falls back to this Mac's wired Ethernet en* (never Wi-Fi); pass 127.0.0.1 for loopback tests
+--bind <ipv4>                      # Bind an explicit address (LAN IP, 0.0.0.0, ...); explicit binds never fall back
 --audio                            # Enable system audio capture (48 kHz stereo; negotiated 16/24-bit, ~1.5/2.3 Mbps)
 --local-mute                       # Explicitly mute the controlled Mac's default output (off by default)
 --codec hevc                       # Use HEVC instead of the default ProRes 422 encoder
@@ -259,9 +260,9 @@ Reboot ──► SSH ready ──► Auto-login into Aqua desktop session
 ## Known Limitations
 
 - **Pre-Shared Password Authority**: Any party holding the password can connect and control the remote Mac (past recorded sessions remain protected by X25519 forward secrecy). Rotate the password immediately via **New password…** if exposed; see [ADR-0004](docs/adr/0004-psk-over-pairing-code.md).
-- **LAN / Wi-Fi Is Not a Supported Target**: The supported path is a direct Thunderbolt bridge. A routable LAN IP will connect, but the default ProRes stream reaches an estimated ~2.9 Gbps under full-motion content (see the Color Mode table), beyond 1 GbE and every Wi-Fi link; audio, video, and clipboard share a single TCP connection, so a large video frame directly delays audio packets and a large clipboard file squeezes video bandwidth. On 1 GbE/Wi-Fi use `--codec hevc` at a reduced resolution — that combination is not end-to-end measured. The default 8-character password's margin is also designed for the physical-access threat model of a bridge ([ADR-0004](docs/adr/0004-psk-over-pairing-code.md)); on a LAN prefer the 256-bit static key from the panel.
+- **LAN Bandwidth and Security Boundaries**: The supported path is still a direct Thunderbolt bridge. Since 0.18.0, a controlled Mac without a bridge automatically falls back to listening on **wired Ethernet** (an `en*` interface whose media class is wired, including USB adapters; Wi-Fi and tunnel interfaces are never auto-selected) for the "downgraded from Thunderbolt to wired, same subnet" scenario. Know the boundaries: the default ProRes stream reaches an estimated ~2.9 Gbps under full-motion content (see the Color Mode table), beyond 1 GbE and every Wi-Fi link; audio, video, and clipboard share a single TCP connection, so a large video frame directly delays audio packets and a large clipboard file squeezes video bandwidth. On a wired LAN use `--codec hevc` at a reduced resolution (the server logs this advice when it binds a wired port while encoding ProRes). The default 8-character password's margin is designed for the physical-access threat model of a bridge ([ADR-0004](docs/adr/0004-psk-over-pairing-code.md)); a wired-LAN bind makes the port reachable from the whole subnet, so prefer the 256-bit static key from the panel (the server logs that reminder too). Wi-Fi remains unsupported and is never auto-selected.
 - **Single Virtual Display**: Having two high-resolution virtual displays active simultaneously causes ScreenCaptureKit frame rates to drop to 3–8 fps. Use `boltkvm displays` to inspect active displays and terminate external virtual display tools if needed.
-- **No Thunderbolt Bridge**: The controlled Mac still creates and keeps its virtual display (so its resolution can be changed from the menu while accessed through a remote desktop or screen sharing), but does not listen for BoltKVM clients until a bridge appears. The menu bar shows "Display ready, waiting for network"; plugging in the cable starts listening without rebuilding the display. This prevents the helper from restarting in a loop and the desktop from flipping between two resolutions.
+- **No Thunderbolt Bridge and No Wired Network**: The controlled Mac still creates and keeps its virtual display (so its resolution can be changed from the menu while accessed through a remote desktop or screen sharing), but does not listen for BoltKVM clients until a bridge or a wired port has an address. The menu bar shows "Display ready, waiting for network"; plugging in the cable starts listening without rebuilding the display, and the menu bar then shows the actual listen address. This prevents the helper from restarting in a loop and the desktop from flipping between two resolutions. `boltkvm doctor` lists every interface `--bind auto` considers and the one it picks.
 - **Stale Server Processes**: Ensure no orphaned `boltkvm server` process is running before starting the CLI server manually, or `SCStream` initialization may hang.
 - **Secure Input & Lock Screen**: macOS blocks session-level event capture and injection while the lock screen or a Secure Input password field is active; use built-in macOS Screen Sharing (VNC) to unlock a locked screen.
 - **Single-Monitor Streaming**: The server creates and captures a single virtual display per session.
@@ -300,7 +301,7 @@ Background and target metrics are documented in the [Project Charter](docs/desig
 
 - macOS 15+ on Apple Silicon;
 - **ProRes (default) needs a ProRes hardware engine**: M1 Pro / Max / Ultra and later Pro-class chips. Base M1/M2/M3 machines (MacBook Air, base Mac mini, …) do not have the engine and should use `--codec hevc`. The server probes automatically and announces the software fallback in its log and the client status; ProRes on those chips is software encoding and cannot hold 60 fps at 6K;
-- Direct Thunderbolt Bridge connection; a routable LAN IP technically works but is **not a measured or supported target** (see Known Limitations);
+- Direct Thunderbolt Bridge connection; wired Ethernet in the same subnet is a supported compatibility path since 0.18.0 (the controlled Mac falls back to it automatically — see Known Limitations for bandwidth and security notes); Wi-Fi is unsupported;
 - Swift 6 / Xcode Command Line Tools to build from source;
 - CI runs on `macos-15` with the runner's Swift 6.1.2, which can differ from a newer local toolchain—trust CI for release behaviour (toolchain pitfalls are recorded in [docs/releasing.md](docs/releasing.md)).
 

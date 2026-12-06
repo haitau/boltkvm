@@ -78,6 +78,7 @@ func usage() -> Never {
       boltkvm server [--width 3840] [--height 2160] [--port 7474] [--seconds 0]
                      [--virtual-display builtin|external] [--virtual-display-size WxH]
                      [--bind auto|<ipv4>] [--codec prores|hevc] [--key <psk>|--insecure]
+                     #   --bind auto：bridge* 雷雳优先，无桥回退有线以太网 en*（非 Wi-Fi）
                      [--audio]   # 默认不传音频；加 --audio 才采集并转发
                      [--local-mute]  # 显式静音被控端输出（默认只暂停媒体）
 
@@ -340,10 +341,25 @@ func handleTimeSync(_ header: PacketHeader, _ payload: Data, decoder: VideoDecod
     log("time sync rtt=\(rttMs)ms server-local offset=\(Double(offset) / 1000.0)ms")
 }
 
+/// Unbounded accept on a queue thread — used only by callers that have no
+/// deadline (a `--seconds 0` server runs forever by design).
 func acceptAsync(_ listener: TCPListener) async throws -> TCPConnection {
     try await withCheckedThrowingContinuation { (cont: CheckedContinuation<TCPConnection, Error>) in
         DispatchQueue.global(qos: .userInitiated).async {
             do { cont.resume(returning: try listener.accept()) }
+            catch { cont.resume(throwing: error) }
+        }
+    }
+}
+
+/// Accept that resumes within `timeoutSeconds` even when nobody connects
+/// (nil on timeout). The poll(2) wait happens on a queue thread, so the
+/// continuation is guaranteed to resume and the caller's deadline loop can
+/// actually break — see TCPListener.acceptOrTimeout.
+func acceptAsync(_ listener: TCPListener, timeoutSeconds: Double) async throws -> TCPConnection? {
+    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<TCPConnection?, Error>) in
+        DispatchQueue.global(qos: .userInitiated).async {
+            do { cont.resume(returning: try listener.acceptOrTimeout(timeoutSeconds)) }
             catch { cont.resume(throwing: error) }
         }
     }

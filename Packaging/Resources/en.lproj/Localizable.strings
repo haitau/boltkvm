@@ -53,8 +53,9 @@
 "server.status.stopped" = "Stopped";
 "server.status.blocked" = "Another instance is running";
 "server.status.listening" = "Listening";
+"server.status.listeningAt" = "%@ · port %d";
 "server.status.displayOnly" = "Display ready, waiting for network";
-"server.status.displayOnly.detail" = "No Thunderbolt bridge yet; it will listen once the cable is connected, without rebuilding the display";
+"server.status.displayOnly.detail" = "No Thunderbolt bridge or wired Ethernet yet; it will listen once one is connected, without rebuilding the display";
 "server.status.connected" = "Connected";
 "server.status.starting" = "Starting…";
 "server.status.restarting" = "Exited, restarting in 3s";

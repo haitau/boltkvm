@@ -458,7 +458,7 @@ final class ServerAppController: NSObject, NSMenuDelegate {
         return (3008, 1692)
     }
 
-    /// Encode size. "standard" keeps the stream at most 3840 wide to stay light;
+/// Encode size. "standard" keeps the stream at most 3840 wide to stay light;
     /// "pixel" matches the virtual display's real pixels so nothing is resampled.
     private var streamSize: (Int, Int) {
         let (w, h) = displaySize
@@ -623,18 +623,30 @@ final class ServerAppController: NSObject, NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
     }
 
+    /// The helper's "listening on <label>:<port> ..." line carries the interface
+    /// and address it actually bound. Showing it in the menu is how the operator
+    /// learns which IP to type on the controller — indispensable on a wired LAN,
+    /// where the address is a DHCP-assigned one nobody memorized.
+    func listeningDetail(for line: String) -> String {
+        if let label = listenLabel(fromLine: line) {
+            return L.f("server.status.listeningAt", label, Prefs.serverPort)
+        }
+        return L.f("server.status.port", Prefs.serverPort)
+    }
+
     private func ingest(_ line: String) {
         guard !line.isEmpty else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             // (remote actions are performed by the server process itself; no relay)
             if line.contains("listening on") {
-                self.setState(L.t("server.status.listening"), detail: L.f("server.status.port", Prefs.serverPort))
+                self.setState(L.t("server.status.listening"), detail: self.listeningDetail(for: line))
                 self.lastStats = ""
             } else if line.contains("waiting for a usable network") {
-                // The helper keeps the virtual display up when the bridge is not
-                // connected (remote console at home, UU/ARD): say so instead of
-                // leaving the menu on "starting" forever.
+                // The helper keeps the virtual display up when neither the
+                // bridge nor a wired port has an address (remote console at
+                // home, UU/ARD): say so instead of leaving the menu on
+                // "starting" forever.
                 self.setState(L.t("server.status.displayOnly"), detail: L.t("server.status.displayOnly.detail"))
             } else if line.contains("client connected") {
                 self.setState(L.t("server.status.connected"), detail: L.f("server.status.port", Prefs.serverPort))
@@ -651,6 +663,18 @@ final class ServerAppController: NSObject, NSMenuDelegate {
             }
         }
     }
+}
+
+/// "listening on bridge0 10.0.0.2:7474 ..." → "bridge0 10.0.0.2";
+/// "listening on en7 192.0.2.20 (wired LAN):7474 ..." → "en7 192.0.2.20 (wired LAN)".
+/// Nil when the line is not a listening line or carries no parseable label.
+/// Bind is IPv4-only (Protocol.swift), so the first colon always ends the label.
+func listenLabel(fromLine line: String) -> String? {
+    guard let r = line.range(of: "listening on ") else { return nil }
+    let rest = line[r.upperBound...]
+    guard let colon = rest.firstIndex(of: ":"), colon > rest.startIndex else { return nil }
+    let label = rest[..<colon].trimmingCharacters(in: .whitespaces)
+    return label.isEmpty ? nil : String(label)
 }
 
 public enum AppLog {
