@@ -37,6 +37,9 @@ final class Server: NSObject, SCStreamOutput {
     private let clipboardMaxItemBytes: Int
     private let clipboardMaxTransferBytes: Int64
     private var clipboard: ClipboardSync?
+    /// T7: hardware cursor shape tracker (30 Hz seed poll, packet per shape
+    /// change). Started with the session, stopped on teardown.
+    private var cursorTracker: ServerCursorTracker?
     private var localMute: AudioOutputMute?
     /// Mute requested by the controller for this session after it actually
     /// selected audio. Kept separate from the explicit `--local-mute` opt-in so
@@ -387,6 +390,14 @@ final class Server: NSObject, SCStreamOutput {
                 log("audio: local mute requested, but this output cannot be muted; leaving it audible")
             }
         }
+        // T7: capture draws no cursor (showsCursor stays false above), so the
+        // client gets the real shape over PacketType.cursor instead. The
+        // tracker resolves CGS via dlsym and degrades on its own (CGS bitmap →
+        // NSCursor bitmap → no packets); installing it is always safe.
+        let tracker = ServerCursorTracker(connection: connection)
+        tracker.start()
+        cursorTracker = tracker
+        log("cursor: \(CGSCursorSupport.describe())")
     }
 
     private func dumpFrame(_ pb: CVPixelBuffer) {
@@ -823,6 +834,8 @@ final class Server: NSObject, SCStreamOutput {
         audioState.mute?.stop()
         clipboard?.stop()
         clipboard = nil
+        cursorTracker?.stop()
+        cursorTracker = nil
         if let stream {
             try? await stream.stopCapture()
         }

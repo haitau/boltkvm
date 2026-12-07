@@ -48,6 +48,9 @@ final class ClientController: NSWindowController, NSWindowDelegate {
     /// 指针离开 HUD/触发带后的宽限计时：穿过触发带与 HUD 之间的小缝、在
     /// 按钮之间移动，都不应让 HUD 闪没。
     private var hudHideWorkItem: DispatchWorkItem?
+    /// T7: 本地 mouseMoved 监视器，事件驱动的远端光标刷新（进/出画面、
+    /// 进/出 HUD 的瞬间还原本地箭头或应用远端光标）。
+    private var cursorMoveMonitor: Any?
 
     /// Set when the list window opens this controller: prefills the fields and
     /// connects right away.
@@ -160,6 +163,9 @@ final class ClientController: NSWindowController, NSWindowDelegate {
             self.streamColor = color
             self.refreshToolbarStatus()
             self.fitWindowToRemote(width: width, height: height)
+            // 分辨率切换会改动画面矩形（窗口适配/letterbox），指针可能随之
+            // 落到画面外；让远端光标立即按新几何重新判定。
+            self.session?.cursorApplier.refresh()
         }
         session?.onStats = { [weak self] text in
             guard let self else { return }
@@ -174,6 +180,19 @@ final class ClientController: NSWindowController, NSWindowDelegate {
             self.stateText = text
             self.refreshToolbarStatus()
             log("server notice: \(text)")
+        }
+        // T7: 远端光标同步接线。provider 由本控制器回答「指针在不在远端画面
+        // 里、有没有悬在 HUD 上」；mouseMoved 监视器保证进出画面的瞬间刷新。
+        session?.cursorApplier.pointerContextProvider = { [weak self] in
+            self?.cursorPointerContext() ?? .outside
+        }
+        cursorMoveMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        ) { [weak self] event in
+            if event.window === self?.window {
+                self?.session?.cursorApplier.refresh()
+            }
+            return event
         }
         toolbarStatusLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         toolbarStatusLabel.textColor = .secondaryLabelColor
@@ -190,6 +209,33 @@ final class ClientController: NSWindowController, NSWindowDelegate {
         reportTimer?.invalidate()
         reportTimer = nil
         if report { renderer?.report() }
+    }
+
+    // MARK: - Remote cursor (T7)
+
+    /// T7: 指针上下文（主线程调用，provider 由 applier.refresh 触发）。
+    ///
+    /// - 会话不活跃或转发关闭：画面外（本地 UI 自己管理光标，远端光标不再
+    ///   跟随本机指针，应用它只会是陈旧形态）。
+    /// - 全屏 HUD 可见且指针命中其 frame：overHUD，还原本地箭头。判定来源
+    ///   与 WindowInputCapture 的点击路由一致（`FullScreenHUDView.current`）。
+    /// - 命中画面但落在 letterbox 黑边：也不算画面（与输入转发同规则）。
+    private func cursorPointerContext() -> ClientCursorApplier.PointerContext {
+        guard let window, let session, session.isActive, session.isForwardingInput,
+              let videoView, let content = window.contentView else { return .outside }
+        let mouse = window.mouseLocationOutsideOfEventStream
+        let inContent = content.convert(mouse, from: nil)
+        if let hud = FullScreenHUDView.current, hud.window === window, hud.isShown {
+            let hudFrame = content.convert(hud.frame, from: hud.superview ?? content)
+            if hudFrame.contains(inContent) {
+                return ClientCursorApplier.PointerContext(inVideo: false, overHUD: true)
+            }
+        }
+        let local = videoView.convert(inContent, from: content)
+        guard videoView.bounds.contains(local) else { return .outside }
+        let fit = ClientCursorApplier.fittedRect(in: videoView.bounds,
+                                                 aspect: renderer?.imageAspect ?? 0)
+        return ClientCursorApplier.PointerContext(inVideo: fit.contains(local), overHUD: false)
     }
 
     // MARK: - Toolbar
@@ -416,6 +462,7 @@ final class ClientController: NSWindowController, NSWindowDelegate {
 
     deinit {
         reportTimer?.invalidate()
+        if let cursorMoveMonitor { NSEvent.removeMonitor(cursorMoveMonitor) }
     }
 
     // MARK: - Actions

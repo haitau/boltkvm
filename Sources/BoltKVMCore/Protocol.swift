@@ -65,6 +65,14 @@ enum PacketType: UInt8 {
     /// permission was lost at runtime. Old clients decode this as `.unknown` and
     /// skip it, so the server may send it unconditionally.
     case notice = 15
+    /// Hardware cursor shape sync (T7): the server's capture paints no cursor
+    /// (`showsCursor = false`), so the client needs the real one separately.
+    /// Payload is a `CursorPacket` (see CursorSync.swift): seed, bitmap size,
+    /// hotspot, scale, visibility and a PNG of the shape — sent only when the
+    /// hardware cursor seed changes, so it costs one 1–8 KB packet per shape
+    /// change, nothing at 30 Hz. Appended, never renumbered: peers that predate
+    /// it decode `.unknown`, skip the length-prefixed payload, and keep working.
+    case cursor = 16
 }
 
 /// Colour pipeline. `.standard` is what every session used before this existed:

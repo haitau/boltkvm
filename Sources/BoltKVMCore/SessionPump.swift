@@ -26,6 +26,12 @@ final class SessionPump {
     /// input-injection permission was lost at runtime and clicks/keys will not
     /// reach the remote until it is re-granted.
     var onNotice: ((String) -> Void)?
+    /// Server → client hardware cursor shape (T7, `.cursor`): fired with the
+    /// decoded `CursorPacket` whenever the remote's cursor shape changed. The
+    /// GUI client applies it as a native `NSCursor`; the CLI leaves it nil and
+    /// the packet is simply dropped after decode. Malformed payloads (oversized
+    /// dimensions, truncated PNG) never fire the callback.
+    var onCursor: ((CursorPacket) -> Void)?
     var onWindow: ((Window) -> Void)?
     /// Lifetime totals every 60 s; the CLI smoke test uses it to prove the loop
     /// is still alive on a quiet screen.
@@ -146,6 +152,16 @@ final class SessionPump {
             case .notice:
                 if let text = String(data: payload, encoding: .utf8), !text.isEmpty {
                     onNotice?(text)
+                }
+            case .cursor:
+                // T7: only after the session is sealed, like every other
+                // server→client content packet. A payload that fails the
+                // CursorPacket validation (oversized dimensions, length
+                // mismatch) is dropped silently — an old-style forged or
+                // corrupt frame must not disturb the session.
+                try requireSession()
+                if let cursorPacket = CursorPacket.decode(payload) {
+                    onCursor?(cursorPacket)
                 }
             case .timeSync:
                 handleTimeSync(header, payload, decoder: decoder)

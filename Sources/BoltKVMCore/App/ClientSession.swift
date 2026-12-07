@@ -30,6 +30,10 @@ final class ClientSession: @unchecked Sendable {
     var onEnd: (() -> Void)?
 
     private(set) var renderer: Renderer
+    /// T7: 远端硬件光标同步。收 `.cursor` 包重建 `NSCursor`，指针在画面内时
+    /// 主线程应用；会话任何形式的结束都还原箭头。ClientController 通过它
+    /// 注入指针上下文（画面内 / HUD 命中）。
+    let cursorApplier = ClientCursorApplier()
     private var task: Task<Void, Never>?
     private var conn: TCPConnection?
     private var input: InputCapture?
@@ -163,6 +167,11 @@ final class ClientSession: @unchecked Sendable {
                             guard let self, self.isCurrent(gen) else { return }
                             self.onNotice?(text)
                         }
+                    }
+                    // T7: 远端光标形态。包在 pump 线程解码完成后跳主线程应用；
+                    // 与视频/输入互不阻塞（形态包只在变化时到达）。
+                    pump.onCursor = { [weak self] pkt in
+                        self?.cursorApplier.handle(packet: pkt)
                     }
                     pump.onChallenge = { payload in
                         authResponseSentAt = Int64(Date().timeIntervalSince1970 * 1_000_000)
@@ -320,6 +329,8 @@ final class ClientSession: @unchecked Sendable {
                     self.endRouteSystemMute()
                     self.audio?.finish()
                     self.audio = nil
+                    // 断线瞬间必须把远端光标还给本地 UI（pop + 还原箭头）。
+                    self.cursorApplier.endSession()
                 }
                 if authRejected { break }
                 if Task.isCancelled || !self.isCurrent(gen) { return }
@@ -346,6 +357,7 @@ final class ClientSession: @unchecked Sendable {
             self.audio?.finish()
             self.audio = nil
             self.decoder = nil
+            self.cursorApplier.endSession()
             self.onStats?("")
             if case .failed = self.state {} else { self.setState(.idle) }
             self.onEnd?()
@@ -382,6 +394,10 @@ final class ClientSession: @unchecked Sendable {
                 self.input?.stop()
                 self.input = nil
             }
+            // 转发开关改变指针上下文（provider 读 isForwardingInput）：关掉时
+            // pop 还原箭头；重新打开时直接从 seed 缓存重放，无需等服务端在
+            // 下一次形态变化时重推。
+            self.cursorApplier.refresh()
         }
     }
 
