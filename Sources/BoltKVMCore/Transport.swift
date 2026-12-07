@@ -48,6 +48,9 @@ enum StreamClass: UInt8, CaseIterable, Equatable {
 
     /// 包类型 → 流等级。纯函数，测试钉住：format/frame/tileFrame 必须同路
     /// 同序；认证全在 control 上（会话密钥派生与时序不能被音频/剪贴板插队）。
+    /// T11：能力通告与 clipboardRequest 是会话级小帧，走 control——请求不能
+    /// 排在它触发的 bulk 传输后面；offer/promise 数据仍在 bulk（与既有
+    /// clipboard/fileTransfer 同路，保持同族 FIFO）。
     static func streamClass(for type: PacketType) -> StreamClass {
         switch type {
         case .format, .frame, .tileFrame:
@@ -57,7 +60,8 @@ enum StreamClass: UInt8, CaseIterable, Equatable {
         case .clipboard, .fileTransfer:
             return .bulk
         case .heartbeat, .timeSync, .input, .command, .authChallenge, .authResponse,
-             .authOk, .authExchange, .config, .notice, .cursor, .unknown:
+             .authOk, .authExchange, .config, .notice, .cursor, .unknown,
+             .capability, .clipboardRequest:
             return .control
         }
     }

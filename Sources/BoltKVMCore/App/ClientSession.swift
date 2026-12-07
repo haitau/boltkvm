@@ -248,8 +248,11 @@ final class ClientSession: @unchecked Sendable {
                         // decrypts too, not just server→client.
                         try? c.send(timeSyncRequest())
                         if shareClipboard {
+                            // T11：构造点改走 SessionTransport（TCPConnection
+                            // 本身就是其一）；GUI 会话仍是 TCP，行为与之前逐
+                            // 字节一致。
                             let sync = ClipboardSync(
-                                conn: c, enabled: true,
+                                transport: c, enabled: true,
                                 maxItemBytes: Prefs.clipboardMaxMB << 20,
                                 maxTransferBytes: Int64(Prefs.clipboardMaxGB) << 30)
                             sync.start()

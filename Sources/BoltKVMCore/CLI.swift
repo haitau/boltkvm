@@ -1652,17 +1652,14 @@ public enum CLI {
                     installPauseOnRouteChange(audio, transport: conn)
                 }
                 if !args.contains("--no-clipboard") {
-                    // T10：剪贴板同步仍以 TCPConnection 为底座（T11 重写时接入
-                    // QUIC）；QUIC 会话上显式停用并说明。
-                    if let tcp = conn.tcpConnection {
-                        let sync = ClipboardSync(conn: tcp, enabled: true,
-                                                 maxItemBytes: clipboardMaxItemBytes(args),
-                                                 maxTransferBytes: clipboardMaxTransferBytes(args))
-                        sync.start()
-                        clipboardSync = sync
-                    } else {
-                        log("clipboard: 剪贴板同步暂不支持 QUIC 传输；本次会话已停用")
-                    }
+                    // T11：剪贴板以 SessionTransport 为底座——QUIC 会话的
+                    // 客户端侧从本任务起点亮（数据走 bulk 流，能力通告与懒
+                    // 拉取请求走 control 流）。TCP 会话行为不变。
+                    let sync = ClipboardSync(transport: conn, enabled: true,
+                                             maxItemBytes: clipboardMaxItemBytes(args),
+                                             maxTransferBytes: clipboardMaxTransferBytes(args))
+                    sync.start()
+                    clipboardSync = sync
                 }
                 if header.payloadLength >= 9, payload.first == 1, authSentAt > 0 {
                     let t2 = payload.readInt64BE(payload.startIndex + 1)

@@ -282,19 +282,15 @@ final class Server: NSObject, SCStreamOutput {
             sendNotice("被控端输入注入权限失效：点击/按键无法控制被控端。请在被控端「系统设置 → 隐私与安全性 → 辅助功能」重新允许 BoltKVM，然后重启被控端的 BoltKVM。(input injection disabled)")
         }
         if clipboardEnabled {
-            // ClipboardSync 仍以 TCPConnection 为参数（T11 会随剪贴板 Promise
-            // 协议一起重写）。QUIC 会话上没有 TCP 底座：显式降级并告知，
-            // 而不是静默丢包。
-            if let tcp = connection.tcpConnection {
-                let sync = ClipboardSync(conn: tcp, enabled: true,
-                                         maxItemBytes: clipboardMaxItemBytes,
-                                         maxTransferBytes: clipboardMaxTransferBytes)
-                sync.start()
-                clipboard = sync
-            } else {
-                log("clipboard: 剪贴板同步暂不支持 QUIC 传输（T11 重写剪贴板协议时接入）；本次会话已停用")
-                sendNotice("当前 QUIC 会话暂不支持剪贴板同步（TCP 会话不受影响）。(clipboard unavailable over QUIC)")
-            }
+            // T11：剪贴板面向 SessionTransport——TCP 会话行为不变，QUIC 会话
+            // 的剪贴板从本任务起点亮（bulk 流传数据、control 流传能力通告与
+            // 懒拉取请求）。对 v0.18.0 旧对端的线序等价性由能力协商保证：
+            // 旧对端不回应 capability 包，剪贴板始终走旧急切路径。
+            let sync = ClipboardSync(transport: connection, enabled: true,
+                                     maxItemBytes: clipboardMaxItemBytes,
+                                     maxTransferBytes: clipboardMaxTransferBytes)
+            sync.start()
+            clipboard = sync
         }
         startClockResponder()
         startHeartbeat()
@@ -950,8 +946,14 @@ final class Server: NSObject, SCStreamOutput {
                         self.handleSessionConfigSync(payload)
                     } else if h.type == .clipboard {
                         self.clipboard?.handleClipboard(payload)
+                    } else if h.type == .clipboardRequest {
+                        // T11 懒拉取请求（promise request 帧）。
+                        self.clipboard?.handleClipboard(payload)
                     } else if h.type == .fileTransfer {
                         self.clipboard?.handleFile(payload)
+                    } else if h.type == .capability {
+                        // T11 能力通告：对端声明支持懒拉取。旧对端不发送。
+                        self.clipboard?.handleCapability(payload)
                     }
                 } catch {
                     // A connection closed by the write side (send timeout,

@@ -84,6 +84,26 @@ enum PacketType: UInt8 {
     /// anyway so the bytes on their wire stay exactly what they were before
     /// T9. Appended, never renumbered (number confirmed free).
     case tileFrame = 17
+    /// Session capability announcement (T11). Sent by each end's ClipboardSync
+    /// right after the session starts; payload is version(1) + flags(1)
+    /// (`ClipboardSync.capabilityVersion` / `ClipboardSync.capabilityFlagPromise`).
+    ///
+    /// Compatibility contract (same as cursor/notice/config): appended, never
+    /// renumbered. A peer that predates it decodes `.unknown`, skips the
+    /// length-prefixed payload and keeps working, so the challenge/authOk
+    /// handshake bytes stay exactly what v0.18.0 expects. A peer that DOES
+    /// understand it answers with its own announcement, and both sides then
+    /// enable the lazy-fetch clipboard (promise) semantics towards each other;
+    /// without the announcement everything stays on the eager v0.18.0 path
+    /// byte for byte.
+    case capability = 18
+    /// Lazy clipboard fetch request (T11 promise mode): payload is the promise
+    /// request frame, `ClipboardSync.promiseMarker` + kind + transferID(4 BE).
+    /// Sent only by a peer that has seen the other side's `capability`
+    /// announcement — a v0.18.0 peer can never receive one. Rides the control
+    /// stream class on QUIC: the request is a handful of bytes and must not
+    /// queue behind the very bulk transfer the paste is asking for.
+    case clipboardRequest = 19
 }
 
 /// Colour pipeline. `.standard` is what every session used before this existed:

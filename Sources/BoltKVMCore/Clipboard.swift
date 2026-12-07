@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import CryptoKit
+import Compression
 
 /// Clipboard sync between the two ends of a session.
 ///
@@ -15,6 +16,23 @@ import CryptoKit
 /// Text/rich text/images are reassembled in memory (a pasteboard item has to be
 /// resident anyway); files stream to disk in `~/Downloads/BoltKVM Clipboard/`.
 ///
+/// T11 adds a second, lazy mode — the "promise" path — enabled ONLY towards
+/// peers that announced the capability (`.capability` packet, sent by
+/// `announceCapabilities` the moment the session starts):
+///   - Items up to `promiseInlineBytes` ride the eager v0.18.0 chunk format
+///     unchanged, so a paste is zero-wait exactly as before.
+///   - Larger items (and every file/folder copy) send metadata only. The peer
+///     writes a lazy pasteboard item (`NSPasteboardItemDataProvider`) and the
+///     bytes are fetched on demand when the local user actually pastes: a
+///     `.clipboardRequest` (control lane) makes the sender stream the item
+///     over the bulk lane.
+///   - Folder trees stream as a relative-path manifest with per-entry
+///     SHA-256 into a staging directory — no `ditto`, no `unzip`, no pacing
+///     sleeps. Towards peers without the capability the wire format is the
+///     historical one: a ditto-style zip inside `fileTransfer` chunks,
+///     produced by the in-process `ZipWriter` (an old receiver cannot tell it
+///     apart from a `ditto -c -k` archive).
+///
 /// Echo prevention has two layers: `NSPasteboard.changeCount` stops us from
 /// re-reading our own writes, and a SHA-256 of the encoded item stops the two
 /// ends from bouncing identical content back and forth. Content marked
@@ -27,7 +45,7 @@ import CryptoKit
 /// marked `currentHostOnly` so our own writes are not advertised back to
 /// other devices either — that used to bounce a synced item between the two
 /// Macs and produce a second, out-of-context progress window.
-final class ClipboardSync: @unchecked Sendable {
+final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Sendable {
     static let textType = "public.utf8-plain-text"
     static let htmlType = "public.html"
     static let rtfType = "public.rtf"
@@ -69,7 +87,35 @@ final class ClipboardSync: @unchecked Sendable {
     static let fileChunk = 1 << 20
     static let diskReserve: Int64 = 20 << 30
 
-    private let conn: TCPConnection
+    // MARK: T11 promise (lazy fetch) negotiation
+
+    /// First byte of every promise frame on the `.clipboard` packet. Legacy
+    /// chunk payloads start with the high byte of a small sequential
+    /// transferID (0x00 for the first ~16M transfers of a session), so this
+    /// marker can never collide with the v0.18.0 framing.
+    static let promiseMarker: UInt8 = 0xC1
+    /// Capability payload: version(1) + flags(1). Sent unsolicited right after
+    /// the session starts; old peers decode the packet as `.unknown` and skip
+    /// it by payload length, which is the whole negotiation contract — no
+    /// handshake byte changes.
+    static let capabilityVersion: UInt8 = 1
+    /// Bit 0 of the capability flags: this end speaks the lazy-fetch (promise)
+    /// clipboard dialect.
+    static let capabilityFlagPromise: UInt8 = 1
+    /// Representations up to this size ride the offer inline (zero-wait paste
+    /// exactly like the eager path); anything larger is fetched on demand.
+    static let promiseInlineBytes = 256 << 10
+    /// How long a pasteboard data provider may block the paste while the bytes
+    /// are fetched from the peer. Files/folders can be many GB; the old eager
+    /// path made the paste wait for the whole transfer too, so this bounds a
+    /// stuck link rather than honest throughput.
+    static let promisePasteTimeoutSeconds: Double = 300
+
+    /// T10/T11：面向 SessionTransport（TCPConnection / LegacyTCPTransport /
+    /// QUICTransport）。TCP 上与 T10 之前逐字节一致；QUIC 上 clipboard/
+    /// fileTransfer 自动走 bulk 流（StreamClass 路由），能力通告与
+    /// clipboardRequest 走 control 流。
+    private let conn: SessionTransport
     private let enabled: Bool
     private let maxItemBytes: Int
     /// 0 means "as much as fits on disk minus the reserve"; a positive value is
@@ -83,19 +129,35 @@ final class ClipboardSync: @unchecked Sendable {
     private var nextTransferID: UInt32 = 1
     private var sending = false
     private var stopped = false
+    /// Queue-confined: the peer announced the promise capability (or an offer
+    /// arrived, which proves it). Until true, everything sends on the eager
+    /// v0.18.0 path.
+    private var peerPromiseCapable = false
 
     private var incomingClipboard: (id: UInt32, total: Int, data: Data)?
     private var incomingFiles: IncomingFiles?
 
     var onSent: ((String) -> Void)?
 
-    init(conn: TCPConnection, enabled: Bool,
+    /// Primary init: any SessionTransport. QUIC sessions light the clipboard
+    /// up through this path (T10 had them explicitly disabled).
+    init(transport: SessionTransport, enabled: Bool,
          maxItemBytes: Int = ClipboardSync.defaultMaxItemBytes,
          maxTransferBytes: Int64 = 0) {
-        self.conn = conn
+        self.conn = transport
         self.enabled = enabled
         self.maxItemBytes = min(max(1, maxItemBytes), Int(UInt32.max) - 1024)
         self.maxTransferBytes = max(0, maxTransferBytes)
+        super.init()
+    }
+
+    /// Historical init kept for the GUI/CLI call sites and tests: a
+    /// TCPConnection is a SessionTransport, so behaviour is identical.
+    convenience init(conn: TCPConnection, enabled: Bool,
+                     maxItemBytes: Int = ClipboardSync.defaultMaxItemBytes,
+                     maxTransferBytes: Int64 = 0) {
+        self.init(transport: conn, enabled: enabled,
+                  maxItemBytes: maxItemBytes, maxTransferBytes: maxTransferBytes)
     }
 
     func start() {
@@ -114,7 +176,44 @@ final class ClipboardSync: @unchecked Sendable {
             t.setEventHandler { [weak self] in self?.poll() }
             t.resume()
             self.timer = t
+            self.announceCapabilities()
             log("clipboard: started (max item \(self.maxItemBytes >> 20) MB)")
+        }
+    }
+
+    /// T11 negotiation point. Announce what this end supports. The packet type
+    /// is appended (never renumbered): a v0.18.0 peer decodes `.unknown` and
+    /// skips the length-prefixed payload, so the challenge/authOk handshake
+    /// bytes and the rest of the session are untouched. A peer that answers
+    /// with its own announcement enables the promise dialect in BOTH
+    /// directions; until then everything stays on the eager path, which every
+    /// version ever shipped understands.
+    private func announceCapabilities() {
+        do {
+            try conn.send(packet(type: .capability,
+                                 payload: Data([Self.capabilityVersion, Self.capabilityFlagPromise])))
+            log("clipboard: announced capability promise=1")
+        } catch {
+            // Best effort: a failure here is a dying session; the poller will
+            // hit the same error on its first real send.
+            log("clipboard: capability announce failed: \(error)")
+        }
+    }
+
+    /// Peer's announcement arrived (server read loop / SessionPump dispatch).
+    func handleCapability(_ payload: Data) {
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            guard payload.count >= 2, payload[payload.startIndex] == Self.capabilityVersion else {
+                log("clipboard: ignored capability payload (version \(payload.first.map(String.init) ?? "?"))")
+                return
+            }
+            let flags = payload[payload.startIndex + 1]
+            let promise = flags & Self.capabilityFlagPromise != 0
+            if self.peerPromiseCapable != promise {
+                log("clipboard: peer capability promise=\(promise ? 1 : 0)")
+            }
+            self.peerPromiseCapable = promise
         }
     }
 
@@ -136,10 +235,13 @@ final class ClipboardSync: @unchecked Sendable {
 
     /// Stop polling and abort any partial file transfer. Safe to call more than
     /// once and deliberately non-blocking: teardown paths call this on the app's
-    /// main thread, and the queue may be mid-way through a large transfer that
-    /// would otherwise keep the UI frozen until it finishes. The caller closes
-    /// (or has already closed) the socket, so an in-flight `send` fails on its
-    /// own and the running transfer aborts through the normal error path.
+    /// main thread, and the queue may be mid-way through a large transfer.
+    /// The caller closes (or has already closed) the socket, so an in-flight
+    /// `send` fails on its own and the running transfer aborts through the
+    /// normal error path. T11: the chunk pumps reschedule themselves through
+    /// this queue, so a stop() between chunks is honoured within one chunk —
+    /// that is what replaced the `usleep` pacing, and every staging directory
+    /// and pending promise is torn down here.
     func stop() {
         queue.async { [weak self] in
             guard let self, !self.stopped else { return }
@@ -149,6 +251,17 @@ final class ClipboardSync: @unchecked Sendable {
             self.incomingClipboard = nil
             self.incomingFiles?.abort()
             self.incomingFiles = nil
+            for (id, transfer) in self.incomingStreams {
+                transfer.abort()
+                self.completeStream(id: id, urls: nil)
+            }
+            self.incomingStreams = [:]
+            for id in Array(self.pendingDataPromises.keys) {
+                self.pendingDataPromises[id] = nil
+                self.deliverDataResult(id: id, data: nil)
+            }
+            self.promisedItems = [:]
+            self.activeSendID = nil
         }
     }
 
@@ -191,28 +304,42 @@ final class ClipboardSync: @unchecked Sendable {
                 log("clipboard: skipped files already inside \(inbox)")
                 return
             }
-            sendFiles(urls)
-            return
-        }
-
-        if let png = imageData(from: pb) {
-            let entry = ClipboardBundle.Entry(uti: Self.pngType, data: png)
-            sendBundle(ClipboardBundle(entries: [entry]), label: "image \(png.count) B")
+            if peerPromiseCapable {
+                sendStreamOffer(urls)
+            } else {
+                sendFiles(urls)
+            }
             return
         }
 
         var entries: [ClipboardBundle.Entry] = []
-        if let html = pb.data(forType: NSPasteboard.PasteboardType(Self.htmlType)) {
-            entries.append(.init(uti: Self.htmlType, data: html))
-        }
-        if let rtf = pb.data(forType: NSPasteboard.PasteboardType(Self.rtfType)) {
-            entries.append(.init(uti: Self.rtfType, data: rtf))
-        }
-        if let text = pb.string(forType: .string), !text.isEmpty {
-            entries.append(.init(uti: Self.textType, data: Data(text.utf8)))
+        var label = ""
+        if let png = imageData(from: pb) {
+            entries = [ClipboardBundle.Entry(uti: Self.pngType, data: png)]
+            label = "image \(png.count) B"
+        } else {
+            if let html = pb.data(forType: NSPasteboard.PasteboardType(Self.htmlType)) {
+                entries.append(.init(uti: Self.htmlType, data: html))
+            }
+            if let rtf = pb.data(forType: NSPasteboard.PasteboardType(Self.rtfType)) {
+                entries.append(.init(uti: Self.rtfType, data: rtf))
+            }
+            if let text = pb.string(forType: .string), !text.isEmpty {
+                entries.append(.init(uti: Self.textType, data: Data(text.utf8)))
+            }
+            label = "\(entries.count) text representation(s)"
         }
         guard !entries.isEmpty else { return }
-        sendBundle(ClipboardBundle(entries: entries), label: "\(entries.count) text representation(s)")
+
+        let totalBytes = entries.reduce(0) { $0 + $1.data.count }
+        // Promise-capable peer + oversized item: metadata only, bytes on
+        // demand. Everything else — including ALL traffic towards peers
+        // without the capability — stays on the eager chunk format unchanged.
+        if peerPromiseCapable, totalBytes > Self.promiseInlineBytes {
+            sendItemPromise(entries: entries, label: label)
+            return
+        }
+        sendBundle(ClipboardBundle(entries: entries), label: label)
     }
 
     private func imageData(from pb: NSPasteboard) -> Data? {
@@ -226,9 +353,63 @@ final class ClipboardSync: @unchecked Sendable {
         return png
     }
 
-    // MARK: - Sending clipboard bundles
+    // MARK: - Chunk pump (replaces the usleep pacing)
 
-    private func sendBundle(_ bundle: ClipboardBundle, label: String) {
+    /// The id of the transfer currently owning the wire, if any.
+    private var activeSendID: UInt32?
+
+    /// Sends one chunk per clipboard-queue drain and reschedules itself, so
+    /// `stop()` (and anything else queued) runs between chunks. On QUIC the
+    /// bulk lane's send pipeline applies native backpressure; on TCP each
+    /// write is bounded by SO_SNDTIMEO. There is deliberately NO artificial
+    /// pacing: the old `usleep(sendNanos/8_000)` hack throttled large copies
+    /// on fast links, and its 500 µs floor was an assumption, not a
+    /// measurement (docs/reports/2026-12-04-review-fixes.md).
+    private func pumpChunks(_ id: UInt32,
+                            step: @escaping () throws -> Bool,
+                            onFinish: @escaping () -> Void,
+                            onError: @escaping (Error) -> Void,
+                            onCancel: @escaping () -> Void) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard !self.stopped else {
+                if self.activeSendID == id {
+                    self.activeSendID = nil
+                    onCancel()
+                }
+                return
+            }
+            guard self.activeSendID == id else {
+                // Superseded by a newer send; the newer transfer owns the
+                // wire, so no abort frame for this one.
+                return
+            }
+            do {
+                if try step() {
+                    self.pumpChunks(id, step: step, onFinish: onFinish,
+                                    onError: onError, onCancel: onCancel)
+                } else {
+                    self.activeSendID = nil
+                    onFinish()
+                }
+            } catch {
+                self.activeSendID = nil
+                onError(error)
+            }
+        }
+    }
+
+    private func allocTransferID() -> UInt32 {
+        let id = nextTransferID
+        nextTransferID &+= 1
+        return id
+    }
+
+    // MARK: - Sending clipboard bundles (eager path, v0.18.0 format)
+
+    /// Eager send: the whole bundle chunked, byte-identical to the format
+    /// every version ever shipped reads (id/total/offset + chunk).
+    func sendBundle(_ bundle: ClipboardBundle, label: String) {
         let data = bundle.encode()
         guard data.count <= maxItemBytes, data.count <= Int(UInt32.max) else {
             log("clipboard: skipped \(label); \(data.count) B exceeds the \(maxItemBytes >> 20) MB item limit")
@@ -238,29 +419,157 @@ final class ClipboardSync: @unchecked Sendable {
         guard hash != lastSentHash, hash != lastAppliedHash else { return }
         lastSentHash = hash
 
-        let id = nextTransferID
-        nextTransferID &+= 1
+        let id = allocTransferID()
         sending = true
-        defer { sending = false }
-
+        activeSendID = id
         var offset = 0
-        do {
-            while offset < data.count {
-                guard !stopped else { throw POSIXError(.ECANCELED) }
+        pumpChunks(id,
+            step: { [weak self] in
+                guard let self else { throw POSIXError(.ECANCELED) }
+                guard !self.stopped else { throw POSIXError(.ECANCELED) }
+                guard offset < data.count else { return false }
                 let end = min(offset + Self.clipboardChunk, data.count)
                 var payload = Data(capacity: 12 + (end - offset))
                 payload.appendUInt32BE(id)
                 payload.appendUInt32BE(UInt32(data.count))
                 payload.appendUInt32BE(UInt32(offset))
                 payload.append(data.subdata(in: offset..<end))
-                try conn.send(packet(type: .clipboard, payload: payload))
+                try self.conn.send(packet(type: .clipboard, payload: payload))
                 offset = end
-            }
-            log("clipboard: sent \(label), \(data.count) B in \(max(1, (data.count + Self.clipboardChunk - 1) / Self.clipboardChunk)) chunk(s)")
-            onSent?(label)
-        } catch {
-            log("clipboard: send failed: \(error)")
+                return true
+            },
+            onFinish: {
+                self.sending = false
+                self.logSentAndNotify(label, bytes: data.count,
+                                      chunks: max(1, (data.count + Self.clipboardChunk - 1) / Self.clipboardChunk))
+            },
+            onError: { error in
+                self.sending = false
+                log("clipboard: send failed: \(error)")
+            },
+            onCancel: {
+                self.sending = false
+                log("clipboard: send cancelled")
+            })
+    }
+
+    private func logSentAndNotify(_ label: String, bytes: Int, chunks: Int) {
+        log("clipboard: sent \(label), \(bytes) B in \(chunks) chunk(s)")
+        onSent?(label)
+    }
+
+    // MARK: - Sending lazy item promises (T11)
+
+    /// Items the peer may still ask for, keyed by transferID.
+    private struct PromisedItem {
+        enum Source {
+            case bundleData(Data)                        // reassembled clipboard representations
+            case stream(manifest: StreamManifest, manifestData: Data, roots: [URL])
         }
+        let source: Source
+        var fulfilled = false
+    }
+    private var promisedItems: [UInt32: PromisedItem] = [:]
+
+    /// Sends offer metadata only: transferID, the UTI list, the total size and
+    /// the small representations inline. Everything bigger is promised and
+    /// fetched on request.
+    func sendItemPromise(entries: [ClipboardBundle.Entry], label: String) {
+        let bundleBytes = ClipboardBundle(entries: entries).encode()
+        guard bundleBytes.count <= maxItemBytes else {
+            log("clipboard: skipped \(label); \(bundleBytes.count) B exceeds the \(maxItemBytes >> 20) MB item limit")
+            return
+        }
+        let contentHash = Self.hash(bundleBytes)
+        guard contentHash != lastSentHash, contentHash != lastAppliedHash else { return }
+
+        let promisedEntries = entries.filter { $0.data.count > Self.promiseInlineBytes }
+        guard !promisedEntries.isEmpty else {
+            sendBundle(ClipboardBundle(entries: entries), label: label)
+            return
+        }
+        let promisedBundle = ClipboardBundle(entries: promisedEntries).encode()
+        guard promisedBundle.count <= maxItemBytes else {
+            log("clipboard: skipped \(label); promised bundle exceeds the item limit")
+            return
+        }
+
+        let inlineEntries = entries.filter { $0.data.count <= Self.promiseInlineBytes }
+        let promisedTotal = promisedEntries.reduce(Int64(0)) { $0 + Int64($1.data.count) }
+        let id = allocTransferID()
+        let offer = PromiseFrame.Offer(
+            transferID: id,
+            name: promisedEntries[0].uti,
+            totalBytes: promisedTotal,
+            utis: entries.map { .init(uti: $0.uti, promised: $0.data.count > Self.promiseInlineBytes) },
+            inline: inlineEntries)
+        do {
+            try conn.send(packet(type: .clipboard, payload: offer.encode()))
+        } catch {
+            log("clipboard: offer send failed: \(error)")
+            return
+        }
+        lastSentHash = contentHash
+        // Drop any promises this copy supersedes: the peer's pasteboard was
+        // just replaced, so nothing older will ever be requested.
+        promisedItems.removeAll()
+        promisedItems[id] = PromisedItem(source: .bundleData(promisedBundle))
+        log("clipboard: offered \(label), \(promisedEntries.count) representation(s) on demand (\(promisedTotal) B), \(inlineEntries.count) inline")
+        onSent?(label)
+    }
+
+    /// Receiver asked for a promised item: stream the bundle bytes over the
+    /// bulk lane (`.clipboard` chunks with the promise framing). The request
+    /// itself arrives on `.clipboardRequest` (control lane), so it can never
+    /// queue behind the transfer it starts.
+    private func fulfilDataPromise(_ id: UInt32) {
+        guard let item = promisedItems[id] else {
+            log("clipboard: request for unknown transfer \(id); cancelling")
+            sendCancel(id)
+            return
+        }
+        guard case .bundleData(let data) = item.source else {
+            // Stream promises are fulfilled through the fileTransfer request
+            // phase; a data-lane request for them means a confused peer.
+            log("clipboard: request kind mismatch for transfer \(id)")
+            return
+        }
+        guard !item.fulfilled else { return }
+        promisedItems[id]?.fulfilled = true
+        sending = true
+        let total = Int64(data.count)
+        var offset: Int64 = 0
+        activeSendID = id
+        pumpChunks(id,
+            step: { [weak self] in
+                guard let self else { throw POSIXError(.ECANCELED) }
+                guard !self.stopped else { throw POSIXError(.ECANCELED) }
+                guard offset < total else { return false }
+                let end = min(offset + Int64(Self.clipboardChunk), total)
+                let chunk = data.subdata(in: Int(offset)..<Int(end))
+                try self.conn.send(packet(type: .clipboard, payload:
+                    PromiseFrame.encodeData(id: id, total: total, offset: offset, chunk: chunk)))
+                offset = end
+                return true
+            },
+            onFinish: {
+                self.sending = false
+                log("clipboard: promise \(id) delivered, \(total) B")
+            },
+            onError: { error in
+                self.sending = false
+                log("clipboard: promise \(id) send failed: \(error)")
+            },
+            onCancel: { [weak self] in
+                guard let self else { return }
+                self.sending = false
+                self.sendCancel(id)
+            })
+    }
+
+    private func sendCancel(_ id: UInt32) {
+        try? conn.send(packet(type: .clipboard,
+                              payload: PromiseFrame.encodeCancel(id: id)))
     }
 
     func handleClipboard(_ payload: Data) {
@@ -270,7 +579,20 @@ final class ClipboardSync: @unchecked Sendable {
     }
 
     private func receiveClipboard(_ payload: Data) {
-        guard !stopped, payload.count >= 12 else { return }
+        guard !stopped, !payload.isEmpty else { return }
+        if payload[payload.startIndex] == Self.promiseMarker {
+            receivePromiseFrame(payload)
+            return
+        }
+        // v0.18.0 chunk format. Sequential transferIDs make the first byte
+        // 0x00 for any realistic session, which is why the marker dispatch
+        // above cannot misfire on legacy traffic.
+        guard payload.count >= 12 else { return }
+        receiveLegacyChunk(payload)
+    }
+
+    /// Legacy chunk reassembly — unchanged bytes, unchanged semantics.
+    private func receiveLegacyChunk(_ payload: Data) {
         let id = payload.readUInt32BE(payload.startIndex)
         let total = Int(payload.readUInt32BE(payload.startIndex + 4))
         let offset = Int(payload.readUInt32BE(payload.startIndex + 8))
@@ -300,6 +622,286 @@ final class ClipboardSync: @unchecked Sendable {
         apply(bundle)
     }
 
+    /// Promise frames on the clipboard lane. Offers and data build the local
+    /// pasteboard (lazily); requests and cancels belong to the sending side.
+    private func receivePromiseFrame(_ payload: Data) {
+        guard payload.count >= 2 else { return }
+        switch payload[payload.startIndex + 1] {
+        case PromiseFrame.Kind.offer.rawValue:
+            guard let offer = PromiseFrame.Offer.decode(payload),
+                  offer.totalBytes >= 0, offer.totalBytes <= Int64(maxItemBytes) else {
+                log("clipboard: rejected malformed offer")
+                return
+            }
+            // The offer itself proves the peer speaks the promise dialect —
+            // announce-driven capability is monotone in practice, this keeps
+            // the sender side correct even if the announce frame was dropped.
+            peerPromiseCapable = true
+            applyOffer(offer)
+        case PromiseFrame.Kind.request.rawValue:
+            guard payload.count >= 6 else { return }
+            fulfilDataPromise(payload.readUInt32BE(payload.startIndex + 2))
+        case PromiseFrame.Kind.data.rawValue:
+            guard let frame = PromiseFrame.decodeData(payload) else {
+                log("clipboard: rejected malformed promise data")
+                return
+            }
+            appendPromiseData(frame)
+        case PromiseFrame.Kind.cancel.rawValue:
+            guard payload.count >= 6 else { return }
+            let id = payload.readUInt32BE(payload.startIndex + 2)
+            if pendingDataPromises[id] != nil {
+                log("clipboard: peer cancelled promise \(id)")
+                pendingDataPromises[id] = nil
+                deliverDataResult(id: id, data: nil)
+            }
+        default:
+            log("clipboard: unknown promise frame kind")
+        }
+    }
+
+    // MARK: - Receiving lazy items (T11)
+
+    /// transferID → reassembly buffer for promised bundles.
+    private var pendingDataPromises: [UInt32: IncomingPromise] = [:]
+    /// transferID → lazy stream transfers (files/folders), registered at the
+    /// manifest begin and activated when the bytes actually flow.
+    private var incomingStreams: [UInt32: IncomingStreamTransfer] = [:]
+    /// Completed (or failed-and-consumed) stream results, kept briefly so a
+    /// provider callback that arrives after `end` still finds its URLs.
+    private var completedStreamResults: [UInt32: [URL]] = [:]
+
+    private func appendPromiseData(_ frame: PromiseFrame.DataChunk) {
+        guard frame.total >= 0, frame.total <= Int64(maxItemBytes),
+              frame.offset >= 0, frame.offset <= frame.total,
+              frame.chunk.count <= frame.total - frame.offset else {
+            log("clipboard: rejected out-of-bounds promise data (transfer \(frame.id))")
+            return
+        }
+        guard let promise = pendingDataPromises[frame.id] else {
+            // Data for a promise we dropped (stop, superseded copy): tell the
+            // peer to stop sending.
+            sendCancel(frame.id)
+            return
+        }
+        guard promise.append(frame.chunk) else {
+            log("clipboard: promise \(frame.id) overflowed its declared size; cancelling")
+            pendingDataPromises[frame.id] = nil
+            deliverDataResult(id: frame.id, data: nil)
+            sendCancel(frame.id)
+            return
+        }
+        guard promise.isComplete else { return }
+        pendingDataPromises[frame.id] = nil
+        deliverDataResult(id: frame.id, data: promise.buffer)
+    }
+
+    /// Pasteboard provider waiters. `provideDataForType` runs on the main
+    /// thread and must block until the bytes are here, so the clipboard queue
+    /// hands results to these waiters when reassembly/streaming completes.
+    private final class Waiter<T>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: T?
+        private var resolved = false
+        private let semaphore = DispatchSemaphore(value: 0)
+        func resolve(_ v: T?) {
+            lock.lock()
+            if !resolved { value = v; resolved = true }
+            lock.unlock()
+            semaphore.signal()
+        }
+        func wait(seconds: Double) -> T? {
+            _ = semaphore.wait(timeout: .now() + seconds)
+            lock.lock(); defer { lock.unlock() }
+            return resolved ? value : nil
+        }
+    }
+    private var dataWaiters: [UInt32: [Waiter<Data>]] = [:]
+    private var streamWaiters: [UInt32: [Waiter<[URL]>]] = [:]
+
+    private func deliverDataResult(id: UInt32, data: Data?) {
+        let waiters = dataWaiters[id] ?? []
+        dataWaiters[id] = nil
+        for waiter in waiters { waiter.resolve(data) }
+    }
+
+    private func deliverStreamResult(id: UInt32, urls: [URL]?) {
+        let waiters = streamWaiters[id] ?? []
+        streamWaiters[id] = nil
+        for waiter in waiters { waiter.resolve(urls) }
+    }
+
+    /// Terminal state of a stream transfer: hand URLs (or failure) to every
+    /// waiter and remember the outcome for callbacks that arrive later.
+    private func completeStream(id: UInt32, urls: [URL]?) {
+        incomingStreams[id] = nil
+        if let urls {
+            completedStreamResults[id] = urls
+            while completedStreamResults.count > 8,
+                  let oldest = completedStreamResults.keys.sorted().first {
+                completedStreamResults[oldest] = nil
+            }
+        } else {
+            completedStreamResults[id] = nil
+        }
+        deliverStreamResult(id: id, urls: urls)
+    }
+
+    /// Main-thread side of a pasteboard data-provider fetch. Registers a
+    /// waiter and sends the request (once) on the control lane.
+    private func waitPromiseData(id: UInt32) -> Data? {
+        let waiter = Waiter<Data>()
+        providerLock.lock()
+        let alreadyRequested = requestedDataPromises.contains(id)
+        if !alreadyRequested { requestedDataPromises.insert(id) }
+        providerLock.unlock()
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { waiter.resolve(nil); return }
+            if !alreadyRequested {
+                try? self.conn.send(packet(type: .clipboardRequest,
+                                           payload: PromiseFrame.encodeRequest(id: id)))
+                log("clipboard: requesting transfer \(id) on paste")
+            }
+            self.dataWaiters[id, default: []].append(waiter)
+            // A result that already arrived (fast link) must not strand the
+            // waiter behind this registration.
+            if let promise = self.pendingDataPromises[id], promise.isComplete {
+                self.pendingDataPromises[id] = nil
+                self.deliverDataResult(id: id, data: promise.buffer)
+            }
+        }
+        let result = waiter.wait(seconds: Self.promisePasteTimeoutSeconds)
+        if result == nil {
+            providerLock.lock()
+            requestedDataPromises.remove(id)
+            providerLock.unlock()
+        }
+        return result
+    }
+
+    /// Main-thread side of a lazy file/folder materialisation.
+    private func waitStreamMaterialize(id: UInt32) -> [URL]? {
+        let waiter = Waiter<[URL]>()
+        providerLock.lock()
+        let alreadyRequested = requestedStreamPromises.contains(id)
+        if !alreadyRequested { requestedStreamPromises.insert(id) }
+        providerLock.unlock()
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { waiter.resolve(nil); return }
+            if let urls = self.completedStreamResults[id] {
+                waiter.resolve(urls)
+                return
+            }
+            if !alreadyRequested {
+                var request = Data()
+                request.append(FilePhase.request.rawValue)
+                request.appendUInt32BE(id)
+                try? self.conn.send(packet(type: .fileTransfer, payload: request))
+                log("clipboard: requesting stream \(id) on paste")
+            }
+            self.streamWaiters[id, default: []].append(waiter)
+        }
+        let result = waiter.wait(seconds: Self.promisePasteTimeoutSeconds)
+        if result == nil {
+            providerLock.lock()
+            requestedStreamPromises.remove(id)
+            providerLock.unlock()
+        }
+        return result
+    }
+
+    // MARK: - Pasteboard application
+
+    /// Main-thread pasteboard callbacks need to map an NSPasteboardItem back
+    /// to the transfer that will fulfil it. Written on the clipboard queue,
+    /// read on the main thread — hence the dedicated lock.
+    private let providerLock = NSLock()
+    private var dataProviderItems: [ObjectIdentifier: UInt32] = [:]
+    private var fileProviderItems: [ObjectIdentifier: (transferID: UInt32, rootIndex: Int)] = [:]
+    private var requestedDataPromises = Set<UInt32>()
+    private var requestedStreamPromises = Set<UInt32>()
+
+    private func noteDataItem(_ item: NSPasteboardItem, transferID: UInt32) {
+        providerLock.lock()
+        dataProviderItems[ObjectIdentifier(item)] = transferID
+        providerLock.unlock()
+    }
+
+    private func noteFileItems(_ items: [NSPasteboardItem], transferID: UInt32) {
+        providerLock.lock()
+        for (index, item) in items.enumerated() {
+            fileProviderItems[ObjectIdentifier(item)] = (transferID, index)
+        }
+        providerLock.unlock()
+    }
+
+    /// NSPasteboardItemDataProvider: the system calls this exactly when the
+    /// local user pastes. That is the moment we ask the peer for the bytes —
+    /// nothing moves across the link until then.
+    func pasteboard(_ sender: NSPasteboard?, item: NSPasteboardItem,
+                    provideDataForType type: NSPasteboard.PasteboardType) {
+        let uti = type.rawValue
+        if uti == Self.fileURLType {
+            providerLock.lock()
+            let slot = fileProviderItems[ObjectIdentifier(item)]
+            providerLock.unlock()
+            guard let slot else { return }
+            guard let urls = waitStreamMaterialize(id: slot.transferID) else {
+                log("clipboard: lazy fetch of transfer \(slot.transferID) failed or timed out")
+                return
+            }
+            guard slot.rootIndex < urls.count else { return }
+            item.setData((urls[slot.rootIndex] as NSURL).dataRepresentation, forType: type)
+            return
+        }
+        providerLock.lock()
+        let id = dataProviderItems[ObjectIdentifier(item)]
+        providerLock.unlock()
+        guard let id else { return }
+        guard let bundleData = waitPromiseData(id: id),
+              let bundle = ClipboardBundle.decode(bundleData) else {
+            log("clipboard: lazy fetch of transfer \(id) failed or timed out")
+            return
+        }
+        if let entry = bundle.entries.first(where: { $0.uti == uti }) {
+            item.setData(entry.data, forType: type)
+        }
+    }
+
+    private func applyOffer(_ offer: PromiseFrame.Offer) {
+        let hash = Self.hash(offer.contentFingerprint())
+        guard hash != lastAppliedHash else { return }
+        let pb = NSPasteboard.general
+        pb.prepareForNewContents(with: .currentHostOnly)
+        let item = NSPasteboardItem()
+        for entry in offer.inline {
+            item.setData(entry.data, forType: NSPasteboard.PasteboardType(entry.uti))
+        }
+        var promised = false
+        for uti in offer.utis where uti.promised {
+            item.setDataProvider(self, forTypes: [NSPasteboard.PasteboardType(uti.uti)])
+            promised = true
+        }
+        guard promised || !offer.inline.isEmpty else { return }
+        pb.writeObjects([item])
+        if promised { noteDataItem(item, transferID: offer.transferID) }
+        // Same echo rules as `apply`: mark before the next poll can see it.
+        pb.setData(Data([1]), forType: NSPasteboard.PasteboardType(Self.originMarkerType))
+        lastChangeCount = pb.changeCount
+        lastAppliedHash = hash
+        lastSentHash = hash
+        pendingDataPromises[offer.transferID] = IncomingPromise(
+            id: offer.transferID, totalBytes: offer.totalBytes)
+        // One pending copy at a time keeps memory bounded; anything older can
+        // never be requested again because its pasteboard item is gone.
+        while pendingDataPromises.count > 2 {
+            let stale = pendingDataPromises.keys.sorted().first!
+            pendingDataPromises[stale] = nil
+            deliverDataResult(id: stale, data: nil)
+        }
+        log("clipboard: applied offer \(offer.transferID), \(offer.inline.count) inline + \(offer.utis.filter(\.promised).count) on demand (\(offer.totalBytes) B)")
+    }
+
     private func apply(_ bundle: ClipboardBundle) {
         let hash = Self.hash(bundle.encode())
         guard hash != lastAppliedHash else { return }
@@ -326,13 +928,41 @@ final class ClipboardSync: @unchecked Sendable {
         log("clipboard: applied \(bundle.entries.count) representation(s), \(bundle.encodedSize) B")
     }
 
-    // MARK: - Sending files
+    /// Placeholder pasteboard for a lazy file/folder transfer: file-URL items
+    /// whose bytes do not exist here yet. The provider materialises the tree
+    /// (and only then) when something actually pastes.
+    private func applyStreamPlaceholder(_ transfer: IncomingStreamTransfer) {
+        let hash = Self.hash(transfer.manifestData)
+        guard hash != lastAppliedHash else { return }
+        let pb = NSPasteboard.general
+        pb.prepareForNewContents(with: .currentHostOnly)
+        var items: [NSPasteboardItem] = []
+        for _ in transfer.manifest.rootNames {
+            let item = NSPasteboardItem()
+            item.setDataProvider(self, forTypes: [NSPasteboard.PasteboardType(Self.fileURLType)])
+            items.append(item)
+        }
+        guard !items.isEmpty else { return }
+        pb.writeObjects(items)
+        noteFileItems(items, transferID: transfer.id)
+        pb.setData(Data([1]), forType: NSPasteboard.PasteboardType(Self.originMarkerType))
+        lastChangeCount = pb.changeCount
+        lastAppliedHash = hash
+        lastSentHash = hash
+        log("clipboard: file promise \(transfer.id) registered (\(transfer.manifest.rootNames.count) root(s), \(transfer.manifest.totalBytes) B)")
+    }
 
-    private func sendFiles(_ urls: [URL]) {
+    // MARK: - Sending files (legacy eager path — v0.18.0 wire format)
+
+    /// Historical wire format, kept byte-identical for peers that did not
+    /// announce the promise capability: manifest begin, chunk frames, end.
+    /// Folders are packed by the in-process `ZipWriter` (a ditto-style PKZip
+    /// archive the old receiver extracts with its own tooling) — no
+    /// `/usr/bin/ditto`, no `/usr/bin/unzip`, no `usleep`.
+    func sendFiles(_ urls: [URL]) {
         var manifest = FileManifest(items: [])
         var sources: [URL] = []
         var temporary: [URL] = []
-        defer { for url in temporary { try? FileManager.default.removeItem(at: url) } }
 
         for url in urls {
             var isDir: ObjCBool = false
@@ -349,7 +979,10 @@ final class ClipboardSync: @unchecked Sendable {
                     continue
                 }
                 temporary.append(zip)
-                guard let size = Self.fileSize(zip), let hash = Self.fileHash(zip) else { continue }
+                guard let size = Self.fileSize(zip), let hash = Self.fileHash(zip) else {
+                    try? FileManager.default.removeItem(at: zip)
+                    continue
+                }
                 manifest.items.append(.init(name: url.lastPathComponent, isDirectory: true,
                                             size: size, sha256: hash))
                 sources.append(zip)
@@ -362,20 +995,22 @@ final class ClipboardSync: @unchecked Sendable {
                 sources.append(url)
             }
         }
-        guard !manifest.items.isEmpty else { return }
+        guard !manifest.items.isEmpty else {
+            for url in temporary { try? FileManager.default.removeItem(at: url) }
+            return
+        }
 
         let total = manifest.items.reduce(Int64(0)) { $0 + $1.size }
         let diskLimit = Self.freeDiskBytes() - Self.diskReserve
         let limit = maxTransferBytes > 0 ? min(maxTransferBytes, diskLimit) : diskLimit
         guard total <= limit else {
             log("clipboard: refused \(total) B; transfer limit is \(limit) B")
+            for url in temporary { try? FileManager.default.removeItem(at: url) }
             return
         }
 
-        let id = nextTransferID
-        nextTransferID &+= 1
+        let id = allocTransferID()
         sending = true
-        defer { sending = false }
         do {
             let json = try JSONEncoder().encode(manifest)
             var begin = Data(capacity: 5 + json.count)
@@ -384,53 +1019,243 @@ final class ClipboardSync: @unchecked Sendable {
             begin.appendUInt32BE(UInt32(json.count))
             begin.append(json)
             try conn.send(packet(type: .fileTransfer, payload: begin))
-
-            var sentBytes: Int64 = 0
-            var nextProgress: Int64 = 64 << 20
-            for (index, source) in sources.enumerated() {
-                let item = manifest.items[index]
-                guard let handle = try? FileHandle(forReadingFrom: source) else {
-                    throw POSIXError(.EIO)
-                }
-                defer { try? handle.close() }
-                while true {
-                    guard !stopped else { throw POSIXError(.ECANCELED) }
-                    guard let chunk = try handle.read(upToCount: Self.fileChunk), !chunk.isEmpty else { break }
-                    var payload = Data(capacity: 7 + chunk.count)
-                    payload.append(FilePhase.chunk.rawValue)
-                    payload.appendUInt32BE(id)
-                    payload.appendUInt16BE(UInt16(index))
-                    payload.append(chunk)
-                    let chunkStarted = DispatchTime.now().uptimeNanoseconds
-                    try conn.send(packet(type: .fileTransfer, payload: payload))
-                    sentBytes += Int64(chunk.count)
-                    if sentBytes >= nextProgress {
-                        log("clipboard: file progress \(sentBytes >> 20) / \(total >> 20) MB")
-                        nextProgress += 64 << 20
-                    }
-                    // Yield in proportion to what the chunk just cost on the
-                    // link, so a video frame queued behind us goes out before
-                    // the next chunk instead of behind a long file burst. The
-                    // old flat 500 µs was an assumption, not a measurement: on
-                    // a 1 GbE hop a 1 MB chunk takes ~8 ms, on the bridge <1 ms.
-                    let sendNanos = DispatchTime.now().uptimeNanoseconds - chunkStarted
-                    usleep(useconds_t(max(500, sendNanos / 8_000)))
-                }
-                log("clipboard: sent \(item.isDirectory ? "folder" : "file") \(item.name) (\(item.size) B)")
-            }
-            var end = Data()
-            end.append(FilePhase.end.rawValue)
-            end.appendUInt32BE(id)
-            try conn.send(packet(type: .fileTransfer, payload: end))
-            log("clipboard: file transfer complete, \(manifest.items.count) item(s), \(total) B")
-            onSent?("\(manifest.items.count) file(s), \(total) B")
         } catch {
+            sending = false
             log("clipboard: file send failed: \(error)")
-            var abort = Data()
-            abort.append(FilePhase.abort.rawValue)
-            abort.appendUInt32BE(id)
-            try? conn.send(packet(type: .fileTransfer, payload: abort))
+            for url in temporary { try? FileManager.default.removeItem(at: url) }
+            sendFileAbort(id)
+            return
         }
+
+        var sentBytes: Int64 = 0
+        var nextProgress: Int64 = 64 << 20
+        var index = 0
+        var handle: FileHandle?
+        activeSendID = id
+
+        func finish(successful: Bool) {
+            try? handle?.close()
+            handle = nil
+            sending = false
+            for url in temporary { try? FileManager.default.removeItem(at: url) }
+            if successful {
+                log("clipboard: file transfer complete, \(manifest.items.count) item(s), \(total) B")
+                onSent?("\(manifest.items.count) file(s), \(total) B")
+            }
+        }
+
+        pumpChunks(id,
+            step: { [weak self] in
+                guard let self else { throw POSIXError(.ECANCELED) }
+                guard !self.stopped else { throw POSIXError(.ECANCELED) }
+                if handle == nil {
+                    guard index < sources.count else { return false }
+                    guard let opened = try? FileHandle(forReadingFrom: sources[index]) else {
+                        throw POSIXError(.EIO)
+                    }
+                    handle = opened
+                }
+                guard let chunk = try handle?.read(upToCount: Self.fileChunk), !chunk.isEmpty else {
+                    if index < manifest.items.count {
+                        let item = manifest.items[index]
+                        log("clipboard: sent \(item.isDirectory ? "folder" : "file") \(item.name) (\(item.size) B)")
+                    }
+                    try? handle?.close()
+                    handle = nil
+                    index += 1
+                    return index < sources.count
+                }
+                var payload = Data(capacity: 7 + chunk.count)
+                payload.append(FilePhase.chunk.rawValue)
+                payload.appendUInt32BE(id)
+                payload.appendUInt16BE(UInt16(index))
+                payload.append(chunk)
+                try self.conn.send(packet(type: .fileTransfer, payload: payload))
+                sentBytes += Int64(chunk.count)
+                if sentBytes >= nextProgress {
+                    log("clipboard: file progress \(sentBytes >> 20) / \(total >> 20) MB")
+                    nextProgress += 64 << 20
+                }
+                return true
+            },
+            onFinish: { [weak self] in
+                guard let self else { return }
+                finish(successful: true)
+                // The historical wire contract: after the last chunk comes the
+                // end frame; the receiver only then assembles the pasteboard.
+                var end = Data()
+                end.append(FilePhase.end.rawValue)
+                end.appendUInt32BE(id)
+                do {
+                    try self.conn.send(packet(type: .fileTransfer, payload: end))
+                } catch {
+                    log("clipboard: file end send failed: \(error)")
+                    self.sendFileAbort(id)
+                }
+            },
+            onError: { [weak self] error in
+                guard let self else { return }
+                log("clipboard: file send failed: \(error)")
+                finish(successful: false)
+                self.sendFileAbort(id)
+            },
+            onCancel: { [weak self] in
+                guard let self else { return }
+                log("clipboard: file send cancelled")
+                finish(successful: false)
+                self.sendFileAbort(id)
+            })
+    }
+
+    private func sendFileAbort(_ id: UInt32) {
+        var abort = Data()
+        abort.append(FilePhase.abort.rawValue)
+        abort.appendUInt32BE(id)
+        try? conn.send(packet(type: .fileTransfer, payload: abort))
+    }
+
+    // MARK: - Sending directory trees (T11 promise path)
+
+    /// Metadata-only offer for files/folders: a `StreamManifest` begin frame
+    /// carries the transferID, the relative-path entry list (name + size +
+    /// hash) and the root names. No payload bytes move until the peer's user
+    /// actually pastes — then the same begin is re-sent (activation) and the
+    /// entries stream over the bulk lane into the peer's staging directory.
+    func sendStreamOffer(_ urls: [URL]) {
+        guard let built = Self.buildStreamManifest(urls: urls) else { return }
+        guard StreamManifest.isSafe(built.manifest, maxTransferBytes: maxTransferBytes) else {
+            log("clipboard: refused folder copy; manifest rejected by safety checks")
+            return
+        }
+        let json: Data
+        do { json = try JSONEncoder().encode(built.manifest) } catch { return }
+
+        let id = allocTransferID()
+        sending = true
+        do {
+            var begin = Data(capacity: 5 + json.count)
+            begin.append(FilePhase.begin.rawValue)
+            begin.appendUInt32BE(id)
+            begin.appendUInt32BE(UInt32(json.count))
+            begin.append(json)
+            try conn.send(packet(type: .fileTransfer, payload: begin))
+        } catch {
+            sending = false
+            log("clipboard: file offer failed: \(error)")
+            return
+        }
+        promisedItems.removeAll()
+        promisedItems[id] = PromisedItem(source: .stream(manifest: built.manifest,
+                                                         manifestData: json,
+                                                         roots: built.roots))
+        sending = false
+        log("clipboard: offered \(built.manifest.entries.count) entr(y/ies), \(built.manifest.totalBytes) B across \(built.manifest.rootNames.count) root(s) — bytes on paste")
+        onSent?("\(built.manifest.rootNames.count) item(s), \(built.manifest.totalBytes) B")
+    }
+
+    /// The peer pasted: activate the transfer (re-send begin) and stream every
+    /// file entry, one chunk per queue drain, until end.
+    private func fulfilStreamPromise(_ id: UInt32) {
+        guard let item = promisedItems[id] else {
+            log("clipboard: stream request for unknown transfer \(id); aborting")
+            sendFileAbort(id)
+            return
+        }
+        guard case .stream(let manifest, let manifestData, let roots) = item.source else { return }
+        guard !item.fulfilled else { return }
+        promisedItems[id]?.fulfilled = true
+        sending = true
+        do {
+            var begin = Data(capacity: 5 + manifestData.count)
+            begin.append(FilePhase.begin.rawValue)
+            begin.appendUInt32BE(id)
+            begin.appendUInt32BE(UInt32(manifestData.count))
+            begin.append(manifestData)
+            try conn.send(packet(type: .fileTransfer, payload: begin))
+        } catch {
+            sending = false
+            log("clipboard: stream activation failed: \(error)")
+            sendFileAbort(id)
+            return
+        }
+
+        // (entryIndex, absolute URL) for every file entry, in manifest order.
+        let fileSlots: [(index: Int, url: URL)] = manifest.entries.enumerated()
+            .filter { !$0.element.isDirectory }
+            .compactMap { slot -> (Int, URL)? in
+                guard let url = Self.localURL(for: slot.element.path, roots: roots) else {
+                    return nil
+                }
+                return (slot.offset, url)
+            }
+        var slotIndex = 0
+        var handle: FileHandle?
+        var sentBytes: Int64 = 0
+        var nextProgress: Int64 = 64 << 20
+        activeSendID = id
+
+        func finish() {
+            try? handle?.close()
+            handle = nil
+            sending = false
+        }
+
+        pumpChunks(id,
+            step: { [weak self] in
+                guard let self else { throw POSIXError(.ECANCELED) }
+                guard !self.stopped else { throw POSIXError(.ECANCELED) }
+                if handle == nil {
+                    guard slotIndex < fileSlots.count else { return false }
+                    guard let opened = try? FileHandle(forReadingFrom: fileSlots[slotIndex].url) else {
+                        throw POSIXError(.EIO)
+                    }
+                    handle = opened
+                }
+                guard let chunk = try handle?.read(upToCount: Self.fileChunk), !chunk.isEmpty else {
+                    try? handle?.close()
+                    handle = nil
+                    slotIndex += 1
+                    return slotIndex < fileSlots.count
+                }
+                var payload = Data(capacity: 7 + chunk.count)
+                payload.append(FilePhase.chunk.rawValue)
+                payload.appendUInt32BE(id)
+                payload.appendUInt16BE(UInt16(fileSlots[slotIndex].index))
+                payload.append(chunk)
+                try self.conn.send(packet(type: .fileTransfer, payload: payload))
+                sentBytes += Int64(chunk.count)
+                if sentBytes >= nextProgress {
+                    log("clipboard: stream progress \(sentBytes >> 20) / \(manifest.totalBytes >> 20) MB")
+                    nextProgress += 64 << 20
+                }
+                return true
+            },
+            onFinish: { [weak self] in
+                guard let self else { return }
+                finish()
+                var end = Data()
+                end.append(FilePhase.end.rawValue)
+                end.appendUInt32BE(id)
+                do {
+                    try self.conn.send(packet(type: .fileTransfer, payload: end))
+                    log("clipboard: stream transfer complete, \(manifest.entries.count) entr(y/ies), \(manifest.totalBytes) B")
+                } catch {
+                    log("clipboard: stream end send failed: \(error)")
+                    self.sendFileAbort(id)
+                }
+            },
+            onError: { [weak self] error in
+                guard let self else { return }
+                log("clipboard: stream send failed: \(error)")
+                finish()
+                self.sendFileAbort(id)
+            },
+            onCancel: { [weak self] in
+                guard let self else { return }
+                log("clipboard: stream send cancelled")
+                finish()
+                self.sendFileAbort(id)
+            })
     }
 
     func handleFile(_ payload: Data) {
@@ -449,6 +1274,10 @@ final class ClipboardSync: @unchecked Sendable {
             let length = Int(payload.readUInt32BE(payload.startIndex + 5))
             guard length > 0, payload.count >= 9 + length else { return }
             let json = payload.subdata(in: (payload.startIndex + 9)..<(payload.startIndex + 9 + length))
+            if let stream = StreamManifest.decode(json) {
+                receiveStreamBegin(id: id, manifest: stream, manifestData: json)
+                return
+            }
             guard let manifest = FileManifest.decode(json),
                   FileManifest.isSafe(manifest, maxTransferBytes: maxTransferBytes) else {
                 log("clipboard: rejected unsafe file manifest")
@@ -459,21 +1288,44 @@ final class ClipboardSync: @unchecked Sendable {
             incomingFiles?.begin()
             log("clipboard: receiving \(manifest.items.count) item(s), \(manifest.totalBytes) B")
         case FilePhase.chunk.rawValue:
-            guard payload.count >= 7, let incoming = incomingFiles, incoming.id == id else { return }
+            guard payload.count >= 7 else { return }
             let index = Int(payload.readUInt16BE(payload.startIndex + 5))
             let data = payload.subdata(in: (payload.startIndex + 7)..<payload.endIndex)
+            if let stream = incomingStreams[id] {
+                stream.append(index: index, data: data)
+                if stream.didFail {
+                    log("clipboard: stream transfer \(id) failed; aborting")
+                    sendFileAbort(id)
+                    completeStream(id: id, urls: nil)
+                }
+                return
+            }
+            guard let incoming = incomingFiles, incoming.id == id else { return }
             incoming.append(index: index, data: data)
             if incoming.didFail {
                 // The peer kept streaming past the manifest's declared size.
                 // Tell it to stop; its own transfer aborts on socket close
                 // anyway, and our staging is already gone.
-                var abort = Data()
-                abort.append(FilePhase.abort.rawValue)
-                abort.appendUInt32BE(id)
-                try? conn.send(packet(type: .fileTransfer, payload: abort))
+                sendFileAbort(id)
                 incomingFiles = nil
             }
         case FilePhase.end.rawValue:
+            if let stream = incomingStreams[id] {
+                if let urls = stream.finish() {
+                    let pb = NSPasteboard.general
+                    pb.prepareForNewContents(with: .currentHostOnly)
+                    _ = pb.writeObjects(urls as [NSURL])
+                    pb.setData(Data([1]), forType: NSPasteboard.PasteboardType(Self.originMarkerType))
+                    lastChangeCount = pb.changeCount
+                    log("clipboard: stream transfer applied, \(urls.count) item(s) in \(stream.destination.path)")
+                    completeStream(id: id, urls: urls)
+                } else {
+                    log("clipboard: stream transfer failed verification; nothing pasted")
+                    stream.abort()
+                    completeStream(id: id, urls: nil)
+                }
+                return
+            }
             guard let incoming = incomingFiles, incoming.id == id else { return }
             incomingFiles = nil
             if let urls = incoming.finish() {
@@ -489,13 +1341,45 @@ final class ClipboardSync: @unchecked Sendable {
                 log("clipboard: file transfer failed verification; nothing pasted")
                 incoming.abort()
             }
+        case FilePhase.request.rawValue:
+            // Sender side: the peer's user pasted; start streaming.
+            fulfilStreamPromise(id)
         case FilePhase.abort.rawValue:
             if incomingFiles?.id == id { incomingFiles?.abort() }
             incomingFiles = nil
+            if incomingStreams[id] != nil || completedStreamResults[id] != nil {
+                incomingStreams[id]?.abort()
+                completeStream(id: id, urls: nil)
+            }
             log("clipboard: peer aborted the file transfer")
         default:
             log("clipboard: unknown file phase \(phase)")
         }
+    }
+
+    private func receiveStreamBegin(id: UInt32, manifest: StreamManifest, manifestData: Data) {
+        guard StreamManifest.isSafe(manifest, maxTransferBytes: maxTransferBytes) else {
+            log("clipboard: rejected unsafe stream manifest (transfer \(id))")
+            return
+        }
+        if let existing = incomingStreams[id] {
+            // Second begin for the same transfer = activation: the peer's user
+            // pasted and the bytes are coming. Idempotent — a repeated begin
+            // must not rebuild the staging tree mid-stream.
+            existing.activate()
+            return
+        }
+        // Bound lazily-registered (never-activated) manifests: a hostile peer
+        // could otherwise accumulate thousands of them.
+        while incomingStreams.count >= 8 {
+            let oldest = incomingStreams.keys.sorted().first!
+            incomingStreams[oldest]?.abort()
+            incomingStreams[oldest] = nil
+        }
+        let transfer = IncomingStreamTransfer(id: id, manifest: manifest, manifestData: manifestData)
+        incomingStreams[id] = transfer
+        applyStreamPlaceholder(transfer)
+        log("clipboard: file promise received, \(manifest.entries.count) entr(y/ies), \(manifest.totalBytes) B — bytes on paste")
     }
 
     // MARK: - Helpers
@@ -536,57 +1420,73 @@ final class ClipboardSync: @unchecked Sendable {
         return value?.volumeAvailableCapacityForImportantUsage ?? 0
     }
 
+    /// In-process PKZip writer (the ditto replacement). Same container dialect
+    /// the old `ditto -c -k` produced — plain files and explicit directory
+    /// entries, Unix mode bits in the external attributes — so a v0.18.0
+    /// receiver extracts it exactly like it extracted a ditto archive. Only
+    /// data forks are stored: symlinks are rejected long before this runs, and
+    /// resource forks were never part of the supported content.
     static func zipDirectory(_ directory: URL, to zip: URL) -> Bool {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        p.arguments = ["-c", "-k", "--sequesterRsrc", directory.path, zip.path]
-        do { try p.run(); p.waitUntilExit(); return p.terminationStatus == 0 }
-        catch { return false }
-    }
-
-    static func unzip(_ zip: URL, to directory: URL) -> Bool {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        p.arguments = ["-x", "-k", zip.path, directory.path]
-        do { try p.run(); p.waitUntilExit(); return p.terminationStatus == 0 }
-        catch { return false }
-    }
-
-    /// Rejects archives that contain symlink entries *before* extraction. ditto
-    /// restores genuine symlinks from ditto-created archives (measured on
-    /// macOS 27.2.1), and a link that comes to life before later entries are
-    /// written could in principle redirect those writes outside the staging
-    /// folder (zip-slip). The post-extraction scan in `finish` stays as
-    /// defence in depth, but it runs after the writes have already happened.
-    /// `unzip -Zv` reports each entry's Unix attributes, so a symlink entry
-    /// (`lrwxr-xr-x`, mode 12xxxx octal) is visible without touching disk.
-    /// Cannot verify the archive (unzip missing, nonzero status, undecodable
-    /// output) counts as "contains a symlink": refuse rather than extract.
-    static func zipContainsSymlinkEntry(_ zip: URL) -> Bool {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-        p.arguments = ["-Zv", zip.path]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        do { try p.run() } catch { return true }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        guard p.terminationStatus == 0,
-              let text = String(data: data, encoding: .utf8) else { return true }
-        // "  Unix file attributes (120755 octal):            lrwxr-xr-x"
-        guard let regex = try? NSRegularExpression(
-            pattern: "Unix file attributes \\(([0-7]+) octal\\):\\s+([a-z-]{9,10})") else {
+        guard let writer = try? ZipWriter(url: zip) else { return false }
+        do {
+            // Deterministic ordering: names sorted within each directory,
+            // directories before their contents, depth-first.
+            let entries = walkDirectoryTree(directory)
+            for (entry, isDir) in entries {
+                let name = relativeName(entry, in: directory)
+                if isDir {
+                    try writer.addDirectory(name)
+                } else {
+                    try writer.addFileFromDisk(name, sourceURL: entry)
+                }
+            }
+            try writer.finish()
             return true
+        } catch {
+            log("clipboard: zip writer failed: \(error)")
+            return false
         }
-        let range = NSRange(text.startIndex..., in: text)
-        for match in regex.matches(in: text, range: range) {
-            guard let modeRange = Range(match.range(at: 1), in: text),
-                  let mode = UInt32(text[modeRange], radix: 8) else { continue }
-            if mode & 0o170000 == 0o120000 { return true }
-            if let permRange = Range(match.range(at: 2), in: text),
-               text[permRange].first == "l" { return true }
+    }
+
+    private static func relativeName(_ url: URL, in root: URL) -> String {
+        for prefix in rootPathPrefixes(of: root) {
+            if url.path.hasPrefix(prefix + "/") {
+                return String(url.path.dropFirst(prefix.count + 1))
+            }
         }
-        return false
+        return url.lastPathComponent
+    }
+
+    /// Children enumerated from disk may arrive under the symlink-resolved
+    /// prefix (`/private/var/…`) while the URL the caller handed us keeps the
+    /// unresolved form (`/var/…`), and neither `standardizedFileURL` nor
+    /// `resolvingSymlinksInPath` reliably re-derives that spelling (measured
+    /// 2026-12-07 on /var/folders). Every tree walk therefore enumerates plain
+    /// NAMES and constructs children against OUR OWN root URL, which makes the
+    /// prefix structurally consistent.
+    private static func walkDirectoryTree(_ root: URL) -> [(url: URL, isDirectory: Bool)] {
+        let fm = FileManager.default
+        var result: [(url: URL, isDirectory: Bool)] = []
+        var pending: [URL] = [root]
+        while let dir = pending.popLast() {
+            let names = (try? fm.contentsOfDirectory(atPath: dir.path))?
+                .sorted { $0 < $1 } ?? []
+            for name in names {
+                let child = dir.appendingPathComponent(name)
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: child.path, isDirectory: &isDir) else { continue }
+                result.append((child, isDir.boolValue))
+                if isDir.boolValue { pending.append(child) }
+            }
+        }
+        return result
+    }
+
+    private static func rootPathPrefixes(of root: URL) -> [String] {
+        let forms = [root.path, root.standardizedFileURL.path, root.resolvingSymlinksInPath().path]
+            .map { $0.hasSuffix("/") ? String($0.dropLast()) : $0 }
+        var seen = Set<String>()
+        return forms.filter { seen.insert($0).inserted }
     }
 
     /// Reject absolute paths and `..` before extracting a peer-supplied zip.
@@ -605,21 +1505,294 @@ final class ClipboardSync: @unchecked Sendable {
         return false
     }
 
-    static func zipEntriesAreSafe(_ zip: URL) -> Bool {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-        p.arguments = ["-Z1", zip.path]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        do { try p.run() } catch { return false }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        guard p.terminationStatus == 0 else { return false }
-        let text = String(data: data, encoding: .utf8) ?? ""
-        for line in text.split(separator: "\n") {
-            let entry = String(line)
-            if entry.hasPrefix("/") || entry.split(separator: "/").contains("..") { return false }
+    // MARK: - Stream manifest building (sender side)
+
+    /// Walks the copied URLs into a relative-path manifest. Any symlink
+    /// anywhere in a tree rejects that whole tree (the receiver could not
+    /// represent it safely), matching the legacy folder rule.
+    static func buildStreamManifest(urls: [URL]) -> (manifest: StreamManifest, roots: [URL])? {
+        var entries: [StreamManifest.Entry] = []
+        var rootNames: [String] = []
+        var roots: [URL] = []
+        let fm = FileManager.default
+
+        for url in urls {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
+            if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+                log("clipboard: skipped symlink \(url.lastPathComponent)")
+                continue
+            }
+            let root = url.lastPathComponent
+            guard StreamManifest.isValidComponent(root) else {
+                log("clipboard: skipped \(root); name is not a safe path component")
+                continue
+            }
+            if isDir.boolValue {
+                guard !Self.containsSymlink(url) else {
+                    log("clipboard: skipped folder \(url.lastPathComponent); symlinks are not supported")
+                    continue
+                }
+                entries.append(.init(path: root, isDirectory: true, size: 0,
+                                     sha256: String(repeating: "0", count: 64)))
+                var subtree: [StreamManifest.Entry] = []
+                for (child, isChildDir) in Self.walkDirectoryTree(url) {
+                    guard let rel = streamRelativePath(child, rootName: root, rootURL: url) else {
+                        continue
+                    }
+                    if isChildDir {
+                        subtree.append(.init(path: rel, isDirectory: true, size: 0,
+                                             sha256: String(repeating: "0", count: 64)))
+                    } else {
+                        guard let size = Self.fileSize(child),
+                              let hash = Self.fileHash(child) else { continue }
+                        subtree.append(.init(path: rel, isDirectory: false,
+                                             size: size, sha256: hash))
+                    }
+                }
+                subtree.sort { $0.path < $1.path }
+                entries.append(contentsOf: subtree)
+            } else {
+                guard let size = Self.fileSize(url), let hash = Self.fileHash(url) else { continue }
+                entries.append(.init(path: root, isDirectory: false, size: size, sha256: hash))
+            }
+            rootNames.append(root)
+            roots.append(url)
         }
+        guard !rootNames.isEmpty else { return nil }
+        let total = entries.reduce(Int64(0)) { $0 + $1.size }
+        return (StreamManifest(version: StreamManifest.currentVersion,
+                               rootNames: rootNames, entries: entries, totalBytes: total),
+                roots)
+    }
+
+    private static func streamRelativePath(_ child: URL, rootName: String, rootURL: URL) -> String? {
+        for prefix in rootPathPrefixes(of: rootURL) {
+            if child.path.hasPrefix(prefix + "/") {
+                return rootName + String(child.path.dropFirst(prefix.count))
+            }
+        }
+        return nil
+    }
+
+    /// Absolute on-disk URL for a manifest entry path, resolved against the
+    /// roots the sender captured when the copy happened.
+    static func localURL(for path: String, roots: [URL]) -> URL? {
+        let components = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard let first = components.first, !components.isEmpty else { return nil }
+        let rootName = String(first)
+        guard let root = roots.first(where: { $0.lastPathComponent == rootName }) else { return nil }
+        var url = root
+        for component in components.dropFirst() {
+            url.appendPathComponent(String(component))
+        }
+        return url
+    }
+}
+
+// MARK: - Promise wire frames (T11)
+
+/// The lazy-fetch dialect that rides the `.clipboard` / `.clipboardRequest`
+/// packets between capability-announced peers. The first byte is always
+/// `ClipboardSync.promiseMarker`, which a legacy chunk (first byte = high byte
+/// of a small sequential transferID) can never produce.
+enum PromiseFrame {
+    enum Kind: UInt8 {
+        case offer = 1
+        case request = 2
+        case data = 3
+        case cancel = 4
+    }
+
+    struct Offer {
+        struct AdvertisedUTI {
+            let uti: String
+            let promised: Bool
+        }
+
+        let transferID: UInt32
+        /// Free-form label carried for logs; never a path.
+        let name: String
+        let totalBytes: Int64
+        let utis: [AdvertisedUTI]
+        let inline: [ClipboardBundle.Entry]
+
+        /// Stable content id for the echo guards: representations and UTIs,
+        /// never the volatile transferID.
+        func contentFingerprint() -> Data {
+            var d = Data()
+            d.appendUInt32BE(UInt32(utis.count))
+            for uti in utis {
+                d.append(Data(uti.uti.utf8))
+                d.append(uti.promised ? 1 : 0)
+            }
+            d.appendUInt32BE(UInt32(inline.count))
+            for entry in inline {
+                d.append(Data(entry.uti.utf8))
+                d.appendUInt32BE(UInt32(entry.data.count))
+                d.append(entry.data)
+            }
+            d.append(Data(name.utf8))
+            return d
+        }
+
+        func encode() -> Data {
+            var d = Data()
+            d.append(ClipboardSync.promiseMarker)
+            d.append(Kind.offer.rawValue)
+            d.appendUInt32BE(transferID)
+            d.appendInt64BE(totalBytes)
+            let nameBytes = Data(name.utf8)
+            d.appendUInt16BE(UInt16(clamping: nameBytes.count))
+            d.append(nameBytes)
+            d.appendUInt16BE(UInt16(clamping: utis.count))
+            for uti in utis {
+                let bytes = Data(uti.uti.utf8)
+                d.appendUInt16BE(UInt16(clamping: bytes.count))
+                d.append(bytes)
+                d.append(uti.promised ? 1 : 0)
+            }
+            d.appendUInt16BE(UInt16(clamping: inline.count))
+            for entry in inline {
+                let bytes = Data(entry.uti.utf8)
+                d.appendUInt16BE(UInt16(clamping: bytes.count))
+                d.append(bytes)
+                d.appendUInt32BE(UInt32(clamping: entry.data.count))
+                d.append(entry.data)
+            }
+            return d
+        }
+
+        static func decode(_ data: Data) -> Offer? {
+            guard data.count >= 2, data[data.startIndex] == ClipboardSync.promiseMarker,
+                  data[data.startIndex + 1] == Kind.offer.rawValue else { return nil }
+            var o = data.startIndex + 2
+            guard data.count >= o + 12 else { return nil }
+            let id = data.readUInt32BE(o); o += 4
+            let total = data.readInt64BE(o); o += 8
+            guard total >= 0, total <= Int64(ClipboardSync.defaultMaxItemBytes) * 4 else { return nil }
+            guard data.count >= o + 2 else { return nil }
+            let nameLen = Int(data.readUInt16BE(o)); o += 2
+            guard nameLen <= 512, data.count >= o + nameLen else { return nil }
+            let name = String(data: data.subdata(in: o..<(o + nameLen)), encoding: .utf8) ?? ""
+            o += nameLen
+            guard data.count >= o + 2 else { return nil }
+            let utiCount = Int(data.readUInt16BE(o)); o += 2
+            guard utiCount <= 64 else { return nil }
+            var utis: [AdvertisedUTI] = []
+            for _ in 0..<utiCount {
+                guard data.count >= o + 3 else { return nil }
+                let len = Int(data.readUInt16BE(o)); o += 2
+                guard len > 0, len <= 256, data.count >= o + len + 1 else { return nil }
+                guard let uti = String(data: data.subdata(in: o..<(o + len)), encoding: .utf8) else {
+                    return nil
+                }
+                o += len
+                let promised = data[o] == 1
+                o += 1
+                utis.append(.init(uti: uti, promised: promised))
+            }
+            guard data.count >= o + 2 else { return nil }
+            let inlineCount = Int(data.readUInt16BE(o)); o += 2
+            guard inlineCount <= 64 else { return nil }
+            var inline: [ClipboardBundle.Entry] = []
+            for _ in 0..<inlineCount {
+                guard data.count >= o + 6 else { return nil }
+                let len = Int(data.readUInt16BE(o)); o += 2
+                guard len > 0, len <= 256, data.count >= o + len + 4 else { return nil }
+                guard let uti = String(data: data.subdata(in: o..<(o + len)), encoding: .utf8) else {
+                    return nil
+                }
+                o += len
+                let payloadLen = Int(data.readUInt32BE(o)); o += 4
+                guard payloadLen <= ClipboardSync.promiseInlineBytes,
+                      data.count >= o + payloadLen else { return nil }
+                inline.append(.init(uti: uti, data: data.subdata(in: o..<(o + payloadLen))))
+                o += payloadLen
+            }
+            return Offer(transferID: id, name: name, totalBytes: total, utis: utis, inline: inline)
+        }
+    }
+
+    static func encodeRequest(id: UInt32) -> Data {
+        var d = Data()
+        d.append(ClipboardSync.promiseMarker)
+        d.append(Kind.request.rawValue)
+        d.appendUInt32BE(id)
+        return d
+    }
+
+    static func decodeRequest(_ data: Data) -> UInt32? {
+        guard data.count == 6, data[data.startIndex] == ClipboardSync.promiseMarker,
+              data[data.startIndex + 1] == Kind.request.rawValue else { return nil }
+        return data.readUInt32BE(data.startIndex + 2)
+    }
+
+    struct DataChunk {
+        let id: UInt32
+        let total: Int64
+        let offset: Int64
+        let chunk: Data
+    }
+
+    static func encodeData(id: UInt32, total: Int64, offset: Int64, chunk: Data) -> Data {
+        var d = Data()
+        d.append(ClipboardSync.promiseMarker)
+        d.append(Kind.data.rawValue)
+        d.appendUInt32BE(id)
+        d.appendInt64BE(total)
+        d.appendInt64BE(offset)
+        d.appendUInt32BE(UInt32(clamping: chunk.count))
+        d.append(chunk)
+        return d
+    }
+
+    static func decodeData(_ data: Data) -> DataChunk? {
+        guard data.count >= 26, data[data.startIndex] == ClipboardSync.promiseMarker,
+              data[data.startIndex + 1] == Kind.data.rawValue else { return nil }
+        let base = data.startIndex
+        let id = data.readUInt32BE(base + 2)
+        let total = data.readInt64BE(base + 6)
+        let offset = data.readInt64BE(base + 14)
+        let len = Int(data.readUInt32BE(base + 22))
+        guard total >= 0, offset >= 0, offset <= total, len >= 0,
+              len <= TCPConnection.maxPayload, data.count >= 26 + len else { return nil }
+        let chunk = data.subdata(in: (base + 26)..<(base + 26 + len))
+        return DataChunk(id: id, total: total, offset: offset, chunk: chunk)
+    }
+
+    static func encodeCancel(id: UInt32) -> Data {
+        var d = Data()
+        d.append(ClipboardSync.promiseMarker)
+        d.append(Kind.cancel.rawValue)
+        d.appendUInt32BE(id)
+        return d
+    }
+
+    static func decodeCancel(_ data: Data) -> UInt32? {
+        guard data.count == 6, data[data.startIndex] == ClipboardSync.promiseMarker,
+              data[data.startIndex + 1] == Kind.cancel.rawValue else { return nil }
+        return data.readUInt32BE(data.startIndex + 2)
+    }
+}
+
+/// Receiver-side reassembly of a promised bundle.
+final class IncomingPromise {
+    let id: UInt32
+    let totalBytes: Int64
+    private(set) var buffer = Data()
+
+    init(id: UInt32, totalBytes: Int64) {
+        self.id = id
+        self.totalBytes = totalBytes
+    }
+
+    var isComplete: Bool { totalBytes >= 0 && Int64(buffer.count) >= totalBytes }
+
+    /// false = the chunk would overflow the declared size.
+    func append(_ chunk: Data) -> Bool {
+        guard Int64(buffer.count + chunk.count) <= totalBytes else { return false }
+        buffer.append(chunk)
         return true
     }
 }
@@ -631,6 +1804,9 @@ enum FilePhase: UInt8 {
     case chunk = 2
     case end = 3
     case abort = 4
+    /// T11 promise path: the receiver pasted; the sender streams the promised
+    /// tree now. Only ever sent between capability-announced peers.
+    case request = 5
 }
 
 struct ClipboardBundle {
@@ -717,9 +1893,251 @@ struct FileManifest: Codable {
     }
 }
 
-// MARK: - Incoming files
+/// T11 directory-tree manifest: every entry is a path RELATIVE to the transfer
+/// roots, directories and files in one list, each file with size and SHA-256.
+/// The JSON shape ("entries"/"rootNames") can never collide with the legacy
+/// `FileManifest` ("items"), so a receiver tells the two dialects apart by
+/// trying the new decoder first — an old receiver running
+/// `FileManifest.decode` on this JSON simply gets nil and rejects, which is
+/// why lazy manifests are only ever sent to capability-announced peers.
+struct StreamManifest: Codable {
+    struct Entry: Codable {
+        var path: String
+        var isDirectory: Bool
+        var size: Int64
+        var sha256: String
+    }
 
-/// One in-flight file/folder transfer on the receiving side. Internal (not
+    static let currentVersion = 1
+    static let maxRoots = 64
+    static let maxEntries = 16384
+    static let maxPathBytes = 1024
+    static let maxDepth = 64
+
+    var version: Int = StreamManifest.currentVersion
+    var rootNames: [String]
+    var entries: [Entry]
+    var totalBytes: Int64
+
+    func encode() throws -> Data { try JSONEncoder().encode(self) }
+
+    static func decode(_ data: Data) -> StreamManifest? {
+        try? JSONDecoder().decode(StreamManifest.self, from: data)
+    }
+
+    /// One path component without traversal tricks. `:` is rejected because a
+    /// component consisting only of a drive-like token has no meaning on a
+    /// Mac and Finder would render it oddly; backslash for the same reason.
+    static func isValidComponent(_ component: String) -> Bool {
+        !component.isEmpty && component != "." && component != ".."
+            && !component.contains("/") && !component.contains("\\")
+            && !component.contains("\0") && component != ":"
+    }
+
+    static func isValidPath(_ path: String) -> Bool {
+        guard !path.isEmpty, path.utf8.count <= maxPathBytes else { return false }
+        guard !path.hasPrefix("/") else { return false }   // absolute
+        let components = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard !components.isEmpty, components.count <= maxDepth else { return false }
+        return components.allSatisfy { isValidComponent(String($0)) }
+    }
+
+    static func isSafe(_ manifest: StreamManifest, maxTransferBytes: Int64 = 0) -> Bool {
+        guard manifest.version == StreamManifest.currentVersion else { return false }
+        guard !manifest.rootNames.isEmpty, manifest.rootNames.count <= maxRoots else { return false }
+        guard manifest.entries.count <= maxEntries else { return false }
+        let roots = Set(manifest.rootNames)
+        for root in manifest.rootNames where !isValidComponent(root) { return false }
+        var seen = Set<String>()
+        var total: Int64 = 0
+        for entry in manifest.entries {
+            guard isValidPath(entry.path) else { return false }
+            guard let first = entry.path.split(separator: "/").first,
+                  roots.contains(String(first)) else { return false }
+            guard !seen.contains(entry.path) else { return false }
+            seen.insert(entry.path)
+            guard entry.size >= 0, entry.sha256.count == 64,
+                  entry.sha256.allSatisfy({ $0.isHexDigit }) else { return false }
+            if entry.isDirectory && entry.size != 0 { return false }
+            let (sum, overflow) = total.addingReportingOverflow(entry.size)
+            if overflow { return false }
+            total = sum
+        }
+        guard total == manifest.totalBytes else { return false }
+        let diskLimit = ClipboardSync.freeDiskBytes() - ClipboardSync.diskReserve
+        let limit = maxTransferBytes > 0 ? min(maxTransferBytes, diskLimit) : diskLimit
+        return total <= limit
+    }
+}
+
+// MARK: - Incoming stream transfer (T11 directory-tree receiver)
+
+/// One in-flight lazy tree transfer. Registered at the manifest begin (nothing
+/// on disk yet), activated when the sender streams the bytes (its user pasted).
+/// Files are written straight into the staging tree while a streaming SHA-256
+/// runs per entry — verification happens as the bytes arrive, not after. The
+/// staging directory is removed on peer abort, verification failure and
+/// session teardown: a half-copied tree never survives the session.
+final class IncomingStreamTransfer {
+    let id: UInt32
+    let manifest: StreamManifest
+    let manifestData: Data
+    let destination: URL
+    private let staging: URL
+    private var handles: [FileHandle?]
+    private var written: [Int64]
+    private var hashers: [SHA256?]
+    private var activated = false
+    private var closed = false
+    private(set) var failed = false
+    private(set) var completedURLs: [URL]?
+    /// Readable name for callers deciding whether to abort the transfer.
+    var didFail: Bool { failed }
+
+    init(id: UInt32, manifest: StreamManifest, manifestData: Data = Data()) {
+        self.id = id
+        self.manifest = manifest
+        self.manifestData = manifestData
+        self.destination = ClipboardSync.inboxURL()
+        self.staging = destination.appendingPathComponent(".incoming-\(UUID().uuidString)", isDirectory: true)
+        self.handles = Array(repeating: nil, count: manifest.entries.count)
+        self.written = Array(repeating: 0, count: manifest.entries.count)
+        self.hashers = Array(repeating: nil, count: manifest.entries.count)
+    }
+
+    /// Creates the staging tree and opens a write handle per file entry.
+    func activate() {
+        guard !activated, !failed else { return }
+        activated = true
+        let fm = FileManager.default
+        try? fm.createDirectory(at: destination, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        log("clipboard: staging \(staging.path) entries=\(manifest.entries.count)")
+        for (index, entry) in manifest.entries.enumerated() where !entry.isDirectory {
+            let url = staging.appendingPathComponent(entry.path)
+            let dir = url.deletingLastPathComponent()
+            guard (try? fm.createDirectory(at: dir, withIntermediateDirectories: true)) != nil,
+                  fm.createFile(atPath: url.path, contents: nil),
+                  let handle = try? FileHandle(forWritingTo: url) else {
+                log("clipboard: cannot stage \(entry.path)")
+                failed = true
+                abort()
+                return
+            }
+            handles[index] = handle
+            hashers[index] = SHA256()
+        }
+    }
+
+    func append(index: Int, data: Data) {
+        guard !failed, index >= 0, index < handles.count else {
+            log("clipboard: stream chunk for out-of-range entry \(index)")
+            failed = true
+            abort()
+            return
+        }
+        if !activated { activate() }
+        guard !failed, let handle = handles[index], var hasher = hashers[index] else {
+            log("clipboard: no staging handle for entry \(index) (failed=\(failed))")
+            failed = true
+            abort()
+            return
+        }
+        // Enforce the manifest's declared size on every chunk, not only in
+        // `finish`'s final comparison: a peer that declares 1-byte entries and
+        // streams gigabytes would otherwise fill the disk first and only be
+        // caught after the transfer "ends". The sender's `isSafe` runs against
+        // its own declared numbers, so it cannot vouch for the bytes it sends.
+        let incoming = written[index] + Int64(data.count)
+        guard incoming <= manifest.entries[index].size else {
+            log("clipboard: entry \(index) exceeds declared size (\(incoming) > \(manifest.entries[index].size) B); aborting transfer")
+            failed = true
+            abort()
+            return
+        }
+        do {
+            try handle.write(contentsOf: data)
+            hasher.update(data: data)
+            hashers[index] = hasher
+            written[index] += Int64(data.count)
+        } catch {
+            log("clipboard: write failed for entry \(index): \(error)")
+            failed = true
+        }
+    }
+
+    /// Verify every entry (size + streaming hash), move the roots into the
+    /// inbox and return their URLs. nil = verification failed; staging is
+    /// destroyed either way.
+    func finish() -> [URL]? {
+        guard !failed else { return nil }
+        closeHandles()
+        let fm = FileManager.default
+        for (index, entry) in manifest.entries.enumerated() where !entry.isDirectory {
+            guard written[index] == entry.size else {
+                log("clipboard: size mismatch for \(entry.path) (\(written[index]) vs \(entry.size))")
+                return nil
+            }
+            let digest = hashers[index].map { hasher -> String in
+                hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            } ?? ""
+            guard digest == entry.sha256 else {
+                log("clipboard: checksum mismatch for \(entry.path)")
+                return nil
+            }
+        }
+        var result: [URL] = []
+        for root in manifest.rootNames {
+            let source = staging.appendingPathComponent(root)
+            guard fm.fileExists(atPath: source.path) else {
+                log("clipboard: missing root \(root) in staged transfer")
+                return nil
+            }
+            let target = Self.unique(root, in: destination)
+            guard (try? fm.moveItem(at: source, to: target)) != nil else {
+                log("clipboard: could not place \(root)")
+                return nil
+            }
+            result.append(target)
+        }
+        try? fm.removeItem(at: staging)
+        completedURLs = result
+        return result
+    }
+
+    /// Destroy the staging tree. Called on peer abort, verification failure
+    /// and session teardown (ClipboardSync.stop).
+    func abort() {
+        closeHandles()
+        try? FileManager.default.removeItem(at: staging)
+    }
+
+    private func closeHandles() {
+        guard !closed else { return }
+        closed = true
+        for handle in handles { try? handle?.close() }
+        handles = Array(repeating: nil, count: handles.count)
+    }
+
+    private static func unique(_ name: String, in directory: URL) -> URL {
+        let fm = FileManager.default
+        let base = (name as NSString).deletingPathExtension
+        let ext = (name as NSString).pathExtension
+        var candidate = directory.appendingPathComponent(name)
+        var n = 2
+        while fm.fileExists(atPath: candidate.path) {
+            let next = ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)"
+            candidate = directory.appendingPathComponent(next)
+            n += 1
+        }
+        return candidate
+    }
+}
+
+// MARK: - Legacy incoming files (v0.18.0 receiver path)
+
+/// One in-flight file/folder transfer on the receiving side, v0.18.0 dialect:
+/// a flat manifest whose folder items are single zip payloads. Internal (not
 /// private) so the quota and abort behaviour is testable with `@testable`.
 final class IncomingFiles {
     let id: UInt32
@@ -804,19 +2222,22 @@ final class IncomingFiles {
             }
             if item.isDirectory {
                 // Pre-extraction checks first: entries that could redirect a
-                // write outside staging must never reach `ditto -x`.
-                guard !ClipboardSync.zipContainsSymlinkEntry(part) else {
+                // write outside staging must never reach the extractor. Both
+                // checks parse the central directory in-process now — no
+                // `/usr/bin/unzip` spawn, and the parse failing (truncated or
+                // non-zip input) fails closed.
+                guard !ZipCentralDirectory.containsSymlinkEntry(part) else {
                     log("clipboard: refused \(item.name); archive contains a symlink entry")
                     return nil
                 }
-                guard ClipboardSync.zipEntriesAreSafe(part) else {
+                guard ZipCentralDirectory.entriesAreSafe(part) else {
                     log("clipboard: unsafe zip entries in \(item.name)")
                     return nil
                 }
                 let target = Self.unique(item.name, in: destination)
                 let extract = staging.appendingPathComponent("extract-\(index)", isDirectory: true)
                 try? fm.createDirectory(at: extract, withIntermediateDirectories: true)
-                guard ClipboardSync.unzip(part, to: extract),
+                guard ZipExtractor.extract(part, to: extract),
                       let children = try? fm.contentsOfDirectory(at: extract, includingPropertiesForKeys: nil),
                       !children.isEmpty else {
                     log("clipboard: could not extract \(item.name)")
@@ -826,8 +2247,8 @@ final class IncomingFiles {
                     log("clipboard: refused \(item.name); archive contains a symlink")
                     return nil
                 }
-                // ditto without --keepParent puts the folder's contents at the
-                // root of `extract`; move that directory to its final name.
+                // The archive holds the folder's contents at the root of
+                // `extract`; move that directory to its final name.
                 guard (try? fm.moveItem(at: extract, to: target)) != nil else {
                     log("clipboard: could not place folder \(item.name)")
                     return nil
@@ -864,4 +2285,561 @@ final class IncomingFiles {
         }
         return candidate
     }
+}
+
+// MARK: - CRC32 (zip)
+
+struct CRC32 {
+    private var value: UInt32 = 0xFFFF_FFFF
+    private static let table: [UInt32] = {
+        (0..<256).map { i -> UInt32 in
+            var c = UInt32(i)
+            for _ in 0..<8 {
+                c = (c & 1) != 0 ? (0xEDB8_8320 ^ (c >> 1)) : (c >> 1)
+            }
+            return c
+        }
+    }()
+
+    mutating func update(_ data: Data) {
+        for byte in data {
+            value = Self.table[Int((value ^ UInt32(byte)) & 0xFF)] ^ (value >> 8)
+        }
+    }
+
+    var final: UInt32 { value ^ 0xFFFF_FFFF }
+}
+
+// MARK: - Raw DEFLATE / inflate (zip payloads)
+
+/// Raw DEFLATE (RFC 1951) via libcompression. `COMPRESSION_ZLIB` in this API
+/// is raw deflate — no zlib header — which is exactly what zip entries carry.
+enum RawDeflate {
+    static let inputChunk = 1 << 20
+    static let outputChunk = 1 << 18
+
+    /// One-shot variant for in-memory payloads (tests, small payloads).
+    static func encode(_ input: Data, emit: (Data) -> Void) -> Bool {
+        var emitted = false
+        return encodeChunks(chunks: {
+            if emitted { return nil }
+            emitted = true
+            return input
+        }, emit: emit)
+    }
+
+    /// Streams the chunks produced by `next` (nil = end of input) through the
+    /// encoder, emitting compressed bytes as they come. false = encoder or
+    /// source failed; the caller falls back to a stored entry.
+    static func encodeChunks(chunks next: () throws -> Data?, emit: (Data) -> Void) -> Bool {
+        var stream = compression_stream(dst_ptr: UnsafeMutablePointer<UInt8>.init(bitPattern: 1)!,
+                                        dst_size: 0,
+                                        src_ptr: UnsafePointer<UInt8>.init(bitPattern: 1)!,
+                                        src_size: 0, state: nil)
+        guard compression_stream_init(&stream, COMPRESSION_STREAM_ENCODE, COMPRESSION_ZLIB)
+                == COMPRESSION_STATUS_OK else { return false }
+        defer { compression_stream_destroy(&stream) }
+
+        let dst = UnsafeMutablePointer<UInt8>.allocate(capacity: outputChunk)
+        defer { dst.deallocate() }
+
+        do {
+            while let chunk = try next() {
+                guard !chunk.isEmpty else { continue }
+                let fed = chunk.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
+                    guard let base = raw.baseAddress else { return false }
+                    stream.src_ptr = base.assumingMemoryBound(to: UInt8.self)
+                    stream.src_size = raw.count
+                    // Pump until this chunk is fully consumed; output drains
+                    // through `emit` every round.
+                    while stream.src_size > 0 {
+                        stream.dst_ptr = dst
+                        stream.dst_size = outputChunk
+                        switch compression_stream_process(&stream, 0) {
+                        case COMPRESSION_STATUS_OK:
+                            emit(Data(bytes: dst, count: outputChunk - stream.dst_size))
+                        case COMPRESSION_STATUS_END:
+                            // Only possible with FINALIZE; nothing left to do.
+                            emit(Data(bytes: dst, count: outputChunk - stream.dst_size))
+                            return true
+                        default:
+                            return false
+                        }
+                    }
+                    return true
+                }
+                guard fed else { return false }
+            }
+        } catch {
+            return false
+        }
+        // Flush the encoder with an empty source until it signals END.
+        stream.src_ptr = UnsafePointer(dst)   // non-nil so the API never sees a null pointer
+        stream.src_size = 0
+        while true {
+            stream.dst_ptr = dst
+            stream.dst_size = outputChunk
+            switch compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue)) {
+            case COMPRESSION_STATUS_OK:
+                emit(Data(bytes: dst, count: outputChunk - stream.dst_size))
+            case COMPRESSION_STATUS_END:
+                emit(Data(bytes: dst, count: outputChunk - stream.dst_size))
+                return true
+            default:
+                return false
+            }
+        }
+    }
+}
+
+/// Raw-deflate inflate for single zip payloads (one file per entry on the
+/// legacy ditto path, so the uncompressed size stays bounded by the manifest
+/// item the sender declared and the receiver quota-checked).
+enum RawInflate {
+    static func inflate(_ input: Data, expectedOutput: Int) -> Data? {
+        guard expectedOutput >= 0, expectedOutput <= 8 << 30, !input.isEmpty else { return nil }
+        var dst = Data(count: expectedOutput)
+        let written = dst.withUnsafeMutableBytes { (dstRaw: UnsafeMutableRawBufferPointer) -> Int in
+            input.withUnsafeBytes { (srcRaw: UnsafeRawBufferPointer) -> Int in
+                guard let dstBase = dstRaw.baseAddress, let srcBase = srcRaw.baseAddress else {
+                    return -1
+                }
+                return compression_decode_buffer(
+                    dstBase.assumingMemoryBound(to: UInt8.self), expectedOutput,
+                    srcBase.assumingMemoryBound(to: UInt8.self), input.count,
+                    nil, COMPRESSION_ZLIB)
+            }
+        }
+        guard written == expectedOutput else { return nil }
+        return dst
+    }
+}
+
+// MARK: - PKZip writer (in-process ditto replacement)
+
+/// Writes the container dialect the old `ditto -c -k` produced: local file
+/// headers, UTF-8 entry names (flag bit 11), stored or raw-deflate payloads,
+/// explicit directory entries, Unix mode bits in the external attributes.
+/// File entries are compressed straight into the archive (placeholder header,
+/// seek back and patch), so a multi-GB folder never doubles in memory or on
+/// disk beyond the archive itself.
+final class ZipWriter {
+    enum ZipError: Error {
+        case deflateFailed
+        case entryTooLarge
+    }
+
+    private let handle: FileHandle
+    private var offset: UInt64 = 0
+    private var centralRecords: [CentralRecord] = []
+
+    private struct CentralRecord {
+        let name: Data
+        let method: UInt16
+        let time: UInt16
+        let date: UInt16
+        let crc: UInt32
+        let compressedSize: UInt32
+        let uncompressedSize: UInt32
+        let localHeaderOffset: UInt32
+        let isDirectory: Bool
+        let mode: UInt16
+    }
+
+    init(url: URL) throws {
+        FileManager.default.createFile(atPath: url.path, contents: nil)
+        handle = try FileHandle(forWritingTo: url)
+    }
+
+    deinit {
+        try? handle.close()
+    }
+
+    /// DOS date/time (local time, like every zip tool ever).
+    private static func dosDateTime(_ date: Date) -> (time: UInt16, date: UInt16) {
+        let cal = Calendar(identifier: .gregorian)
+        let c = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+        let year = max(1980, min(2107, c.year ?? 1980))
+        let d = UInt16((year - 1980) << 9 | (c.month ?? 1) << 5 | (c.day ?? 1))
+        let t = UInt16((c.hour ?? 0) << 11 | (c.minute ?? 0) << 5 | ((c.second ?? 0) / 2))
+        return (t, d)
+    }
+
+    private func append(_ data: Data) throws {
+        try handle.seek(toOffset: offset)
+        try handle.write(contentsOf: data)
+        offset += UInt64(data.count)
+    }
+
+    private func writeLocalHeader(name: Data, method: UInt16, mtime: Date) throws -> UInt64 {
+        let (t, d) = Self.dosDateTime(mtime)
+        let entryOffset = offset
+        var h = Data(capacity: 30 + name.count)
+        h.append(le32(0x0403_4b50))
+        h.append(le16(20))           // version needed
+        h.append(le16(0x0800))       // flags: UTF-8 names
+        h.append(le16(method))
+        h.append(le16(t))
+        h.append(le16(d))
+        h.append(le32(0))            // crc (patched later)
+        h.append(le32(0))            // compressed size (patched later)
+        h.append(le32(0))            // uncompressed size (patched later)
+        h.append(le16(UInt16(clamping: name.count)))
+        h.append(le16(0))            // extra length
+        h.append(name)
+        try append(h)
+        return entryOffset
+    }
+
+    private func patchLocalHeader(_ entryOffset: UInt64, crc: UInt32,
+                                  compressed: UInt32, uncompressed: UInt32) throws {
+        var patch = Data(capacity: 12)
+        patch.append(le32(crc))
+        patch.append(le32(compressed))
+        patch.append(le32(uncompressed))
+        try handle.seek(toOffset: entryOffset + 14)
+        try handle.write(contentsOf: patch)
+        try handle.seek(toOffset: offset)
+    }
+
+    /// Explicit directory entry (central directory only, like ditto's).
+    func addDirectory(_ name: String, mode: UInt16 = 0o755) throws {
+        var dirName = name
+        if !dirName.hasSuffix("/") { dirName += "/" }
+        let nameBytes = Data(dirName.utf8)
+        let (t, d) = Self.dosDateTime(Date())
+        centralRecords.append(CentralRecord(name: nameBytes, method: 0, time: t, date: d,
+                                            crc: 0, compressedSize: 0, uncompressedSize: 0,
+                                            localHeaderOffset: UInt32(clamping: offset),
+                                            isDirectory: true, mode: mode))
+    }
+
+    /// In-memory variant (tests, small payloads).
+    func addFile(_ name: String, contents: Data, mode: UInt16 = 0o644) throws {
+        var crc = CRC32()
+        crc.update(contents)
+        var deflated = Data()
+        let ok = RawDeflate.encode(contents) { deflated.append($0) }
+        let useDeflate = ok && !deflated.isEmpty && deflated.count < contents.count
+        let payload = useDeflate ? deflated : contents
+        let method: UInt16 = useDeflate ? 8 : 0
+        let mtime = Date()
+        let entryOffset = try writeLocalHeader(name: Data(name.utf8), method: method, mtime: mtime)
+        try append(payload)
+        try patchLocalHeader(entryOffset, crc: crc.final,
+                             compressed: UInt32(payload.count),
+                             uncompressed: UInt32(contents.count))
+        let (t, d) = Self.dosDateTime(mtime)
+        centralRecords.append(CentralRecord(name: Data(name.utf8), method: method, time: t, date: d,
+                                            crc: crc.final, compressedSize: UInt32(payload.count),
+                                            uncompressedSize: UInt32(contents.count),
+                                            localHeaderOffset: UInt32(clamping: entryOffset),
+                                            isDirectory: false, mode: mode))
+    }
+
+    /// Streams a file from disk into the archive. Deflate first; if the
+    /// compressed result is not smaller than the source, the entry is
+    /// rewritten as stored (truncate + redo) — same outcome either way, and
+    /// the file never sits in memory whole.
+    func addFileFromDisk(_ name: String, sourceURL: URL, mode: UInt16 = 0o644) throws {
+        let nameBytes = Data(name.utf8)
+        let mtime = (try? sourceURL.resourceValues(forKeys: [.contentModificationDateKey])
+            .contentModificationDate) ?? Date()
+
+        let source = try FileHandle(forReadingFrom: sourceURL)
+        defer { try? source.close() }
+
+        let entryOffset = try writeLocalHeader(name: nameBytes, method: 8, mtime: mtime)
+        var crc = CRC32()
+        var uncomp: UInt64 = 0
+        var comp: UInt64 = 0
+        var usedMethod: UInt16 = 8
+        var writeError: Error?
+        let deflated = RawDeflate.encodeChunks(
+            chunks: { () -> Data? in
+                let chunk = try source.read(upToCount: RawDeflate.inputChunk)
+                if let chunk {
+                    crc.update(chunk)
+                    uncomp += UInt64(chunk.count)
+                }
+                return chunk
+            },
+            emit: { [weak self] chunk in
+                guard let self else { return }
+                do {
+                    try self.append(chunk)
+                    comp += UInt64(chunk.count)
+                } catch { writeError = error }
+            })
+        guard writeError == nil else { throw writeError! }
+        guard deflated else { throw ZipError.deflateFailed }
+
+        if comp >= uncomp {
+            // Compression did not help: rewrite the entry stored. The local
+            // header still says method 8, so truncate back to the header
+            // start and redo it completely.
+            usedMethod = 0
+            try handle.truncate(atOffset: entryOffset)
+            offset = entryOffset
+            crc = CRC32()
+            uncomp = 0
+            comp = 0
+            _ = try writeLocalHeader(name: nameBytes, method: 0, mtime: mtime)
+            try source.seek(toOffset: 0)
+            while let chunk = try source.read(upToCount: RawDeflate.inputChunk), !chunk.isEmpty {
+                crc.update(chunk)
+                uncomp += UInt64(chunk.count)
+                try append(chunk)
+                comp += UInt64(chunk.count)
+            }
+        }
+        guard comp <= UInt64(UInt32.max), uncomp <= UInt64(UInt32.max) else {
+            // The zip central fields are 32-bit; ditto would have written a
+            // ZIP64 archive here. Refuse the entry rather than emit a
+            // malformed archive the peer's extractor would choke on.
+            throw ZipError.entryTooLarge
+        }
+        try patchLocalHeader(entryOffset, crc: crc.final,
+                             compressed: UInt32(comp), uncompressed: UInt32(uncomp))
+        let (t, d) = Self.dosDateTime(mtime)
+        centralRecords.append(CentralRecord(name: nameBytes, method: usedMethod,
+                                            time: t, date: d, crc: crc.final,
+                                            compressedSize: UInt32(comp), uncompressedSize: UInt32(uncomp),
+                                            localHeaderOffset: UInt32(clamping: entryOffset),
+                                            isDirectory: false, mode: mode))
+    }
+
+    /// Central directory + end-of-central-directory, then the archive is
+    /// complete (the handle closes with the writer).
+    func finish() throws {
+        guard centralRecords.count <= 0xFFFF else {
+            // The EOCD entry count is 16-bit (no ZIP64); refuse rather than
+            // emit an archive every extractor would truncate.
+            throw ZipError.entryTooLarge
+        }
+        let centralStart = offset
+        for r in centralRecords {
+            var h = Data(capacity: 46 + r.name.count)
+            h.append(le32(0x0201_4b50))
+            h.append(le16((3 << 8) | 20))   // version made by: Unix, spec 2.0
+            h.append(le16(20))              // version needed
+            h.append(le16(0x0800))          // flags: UTF-8
+            h.append(le16(r.method))
+            h.append(le16(r.time))
+            h.append(le16(r.date))
+            h.append(le32(r.crc))
+            h.append(le32(r.compressedSize))
+            h.append(le32(r.uncompressedSize))
+            h.append(le16(UInt16(clamping: r.name.count)))
+            h.append(le16(0))               // extra
+            h.append(le16(0))               // comment
+            h.append(le16(0))               // disk start
+            h.append(le16(0))               // internal attrs
+            if r.isDirectory {
+                h.append(le32(UInt32(r.mode) << 16 | 0x10))  // Unix mode + MS-DOS dir bit
+            } else {
+                h.append(le32(UInt32(r.mode) << 16))
+            }
+            h.append(le32(r.localHeaderOffset))
+            h.append(r.name)
+            try append(h)
+        }
+        var eocd = Data()
+        eocd.append(le32(0x0605_4b50))
+        eocd.append(le16(0))                              // this disk
+        eocd.append(le16(0))                              // disk with central dir
+        eocd.append(le16(UInt16(clamping: centralRecords.count)))
+        eocd.append(le16(UInt16(clamping: centralRecords.count)))
+        eocd.append(le32(UInt32(clamping: offset - centralStart)))
+        eocd.append(le32(UInt32(clamping: centralStart)))
+        eocd.append(le16(0))                              // comment length
+        try append(eocd)
+    }
+}
+
+// MARK: - Zip central directory reader + safety checks (unzip replacement)
+
+/// Reads a PKZip central directory in-process — the replacement for
+/// `unzip -Zv` / `unzip -Z1`. Used to refuse symlink entries BEFORE anything
+/// is extracted (ditto restores genuine symlinks from archives — measured
+/// 2026-12-04, docs/reports/2026-12-04-review-fixes.md) and to reject
+/// traversal entry names. An archive that cannot be parsed fails closed.
+enum ZipCentralDirectory {
+    struct Entry {
+        let name: String
+        let mode: UInt32?          // POSIX mode when the creator was Unix
+        let method: UInt16
+        let flags: UInt16
+        let isDirectory: Bool
+        let compressedSize: UInt32
+        let uncompressedSize: UInt32
+        let localHeaderOffset: UInt32
+        var isSymlink: Bool {
+            guard let mode else { return true }   // unknown creator: fail closed
+            return mode & 0o170000 == 0o120000
+        }
+    }
+
+    /// nil = unparseable (truncated, not a zip, undecodable names).
+    static func read(_ url: URL) -> [Entry]? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let fileSize = try? handle.seekToEnd(), fileSize >= 22 else { return nil }
+        // The EOCD is at most 22 bytes + a comment of up to 65535 bytes.
+        let tailLen = min(Int(fileSize), 22 + 65535 + 512)
+        try? handle.seek(toOffset: fileSize - UInt64(tailLen))
+        guard let tail = try? handle.read(upToCount: tailLen), tail.count >= 22 else { return nil }
+        let pattern: [UInt8] = [0x50, 0x4b, 0x05, 0x06]
+        var eocd: Int?
+        for i in stride(from: tail.count - 22, through: 0, by: -1) {
+            if Array(tail[(tail.startIndex + i)..<(tail.startIndex + i + 4)]) == pattern {
+                eocd = i
+                break
+            }
+        }
+        guard let eocdRel = eocd else { return nil }
+        let base = tail.startIndex + eocdRel
+        let entryCount = Int(le16At(tail, base + 10))
+        let cdSize = Int(le32At(tail, base + 12))
+        let cdOffset = Int(le32At(tail, base + 16))
+        let commentLen = Int(le16At(tail, base + 20))
+        guard entryCount > 0, cdOffset > 0, cdSize >= entryCount * 46,
+              cdOffset + cdSize <= fileSize,
+              base + 22 + commentLen <= tail.count else { return nil }
+        try? handle.seek(toOffset: UInt64(cdOffset))
+        guard let central = try? handle.read(upToCount: cdSize), central.count == cdSize else {
+            return nil
+        }
+
+        var entries: [Entry] = []
+        var o = 0
+        for _ in 0..<entryCount {
+            guard o + 46 <= central.count else { return nil }
+            guard le32At(central, central.startIndex + o) == 0x0201_4b50 else { return nil }
+            let versionMadeBy = le16At(central, central.startIndex + o + 4)
+            let flags = le16At(central, central.startIndex + o + 8)
+            let method = le16At(central, central.startIndex + o + 10)
+            let compressedSize = le32At(central, central.startIndex + o + 20)
+            let uncompressedSize = le32At(central, central.startIndex + o + 24)
+            let nameLen = Int(le16At(central, central.startIndex + o + 28))
+            let extraLen = Int(le16At(central, central.startIndex + o + 30))
+            let commentLenEntry = Int(le16At(central, central.startIndex + o + 32))
+            let externalAttrs = le32At(central, central.startIndex + o + 38)
+            let localHeaderOffset = le32At(central, central.startIndex + o + 42)
+            let nameStart = o + 46
+            guard nameStart + nameLen + extraLen + commentLenEntry <= central.count else {
+                return nil
+            }
+            let nameRange = (central.startIndex + nameStart)..<(central.startIndex + nameStart + nameLen)
+            guard let name = String(data: central.subdata(in: nameRange), encoding: .utf8) else {
+                return nil   // undecodable name: fail closed
+            }
+            let mode: UInt32? = (versionMadeBy >> 8) == 3 ? externalAttrs >> 16 : nil
+            let isDirectory = name.hasSuffix("/")
+                || (mode.map { $0 & 0o170000 == 0o040000 } ?? false)
+            entries.append(Entry(name: name, mode: mode, method: method, flags: flags,
+                                 isDirectory: isDirectory,
+                                 compressedSize: compressedSize, uncompressedSize: uncompressedSize,
+                                 localHeaderOffset: localHeaderOffset))
+            o = nameStart + nameLen + extraLen + commentLenEntry
+        }
+        return entries
+    }
+
+    /// Refuse the archive if it carries a symlink entry — or if it cannot be
+    /// parsed at all. Extraction happens only after this says no.
+    static func containsSymlinkEntry(_ url: URL) -> Bool {
+        guard let entries = read(url) else { return true }
+        return entries.contains { $0.isSymlink }
+    }
+
+    /// Entry names must be relative and free of traversal. Encrypted archives
+    /// are refused outright (we have no key), as is any parse failure.
+    static func entriesAreSafe(_ url: URL) -> Bool {
+        guard let entries = read(url), !entries.isEmpty else { return false }
+        for entry in entries {
+            if entry.flags & 1 != 0 { return false }         // encrypted
+            if entry.name.hasPrefix("/") { return false }    // absolute
+            if entry.name.contains("\0") { return false }
+            if entry.name.split(separator: "/").contains("..") { return false }
+        }
+        return true
+    }
+}
+
+// MARK: - Zip extractor (ditto -x replacement)
+
+/// Extracts a PKZip archive into a directory — the in-process replacement for
+/// `ditto -x -k`. Every entry is re-vetted here (safe relative name, no
+/// symlink, no encryption, stored or raw-deflate payload) so extraction stays
+/// safe even if a future caller forgets the central-directory checks. Stored
+/// mode bits are deliberately ignored: a peer archive cannot set permissions
+/// on this Mac.
+enum ZipExtractor {
+    static func extract(_ zip: URL, to directory: URL) -> Bool {
+        guard let entries = ZipCentralDirectory.read(zip), !entries.isEmpty else { return false }
+        for entry in entries {
+            if entry.flags & 1 != 0 { return false }                       // encrypted
+            if entry.method != 0 && entry.method != 8 { return false }     // unknown method
+            if entry.isSymlink { return false }                            // never create links
+            if entry.name.hasPrefix("/") { return false }                  // absolute
+            if entry.name.contains("\0") { return false }
+            if entry.name.split(separator: "/").contains("..") { return false }  // traversal
+        }
+        let fm = FileManager.default
+        try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        for entry in entries where entry.isDirectory {
+            let target = directory.appendingPathComponent(entry.name)
+            try? fm.createDirectory(at: target, withIntermediateDirectories: true)
+        }
+        for entry in entries where !entry.isDirectory {
+            guard let data = entryPayload(zip, entry) else { return false }
+            let target = directory.appendingPathComponent(entry.name)
+            let dir = target.deletingLastPathComponent()
+            guard (try? fm.createDirectory(at: dir, withIntermediateDirectories: true)) != nil,
+                  fm.createFile(atPath: target.path, contents: data) else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func entryPayload(_ zip: URL, _ entry: ZipCentralDirectory.Entry) -> Data? {
+        guard entry.method == 0 || entry.method == 8, entry.flags & 1 == 0 else { return nil }
+        guard let handle = try? FileHandle(forReadingFrom: zip) else { return nil }
+        defer { try? handle.close() }
+        try? handle.seek(toOffset: UInt64(entry.localHeaderOffset))
+        guard let header = try? handle.read(upToCount: 30), header.count == 30 else { return nil }
+        guard le32At(header, header.startIndex) == 0x0403_4b50 else { return nil }
+        let nameLen = Int(le16At(header, header.startIndex + 26))
+        let extraLen = Int(le16At(header, header.startIndex + 28))
+        let dataOffset = UInt64(entry.localHeaderOffset) + UInt64(30 + nameLen + extraLen)
+        try? handle.seek(toOffset: dataOffset)
+        guard let payload = try? handle.read(upToCount: Int(entry.compressedSize)),
+              payload.count == Int(entry.compressedSize) else { return nil }
+        if entry.method == 0 {
+            return payload.count == Int(entry.uncompressedSize) ? payload : nil
+        }
+        return RawInflate.inflate(payload, expectedOutput: Int(entry.uncompressedSize))
+    }
+}
+
+// MARK: - small byte helpers
+
+private func le16(_ v: UInt16) -> Data {
+    var b = v.littleEndian
+    return withUnsafeBytes(of: &b) { Data($0) }
+}
+
+private func le32(_ v: UInt32) -> Data {
+    var b = v.littleEndian
+    return withUnsafeBytes(of: &b) { Data($0) }
+}
+
+private func le16At(_ d: Data, _ i: Int) -> UInt16 {
+    UInt16(d[i]) | (UInt16(d[i + 1]) << 8)
+}
+
+private func le32At(_ d: Data, _ i: Int) -> UInt32 {
+    UInt32(d[i]) | (UInt32(d[i + 1]) << 8) | (UInt32(d[i + 2]) << 16) | (UInt32(d[i + 3]) << 24)
 }

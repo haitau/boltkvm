@@ -26,6 +26,27 @@ final class SessionPump {
     var onAudio: ((Data) -> Void)?
     var onClipboard: ((Data) -> Void)?
     var onFileTransfer: ((Data) -> Void)?
+    /// 对端能力通告（T11 `.capability`，payload: version+flags）。可能先于
+    /// 回调装配到达：服务端在会话开始就广播，GUI 客户端却要等 authOk 处理
+    /// 到一半才创建 ClipboardSync——所以这里按帧缓冲，赋值回调时补投递，
+    /// 哪边先到都不丢。仅记录用；不消费通告的对端行为与 T10 前完全一致。
+    private let capabilityLock = NSLock()
+    private var capabilityPending: Data?
+    private var capabilityHandlerStored: ((Data) -> Void)?
+    var onCapability: ((Data) -> Void)? {
+        get {
+            capabilityLock.lock(); defer { capabilityLock.unlock() }
+            return capabilityHandlerStored
+        }
+        set {
+            capabilityLock.lock()
+            capabilityHandlerStored = newValue
+            let pending = capabilityPending
+            capabilityPending = nil
+            capabilityLock.unlock()
+            if let newValue, let pending { newValue(pending) }
+        }
+    }
     /// Server → client operational notice (`.notice`, UTF-8 text): e.g. the
     /// input-injection permission was lost at runtime and clicks/keys will not
     /// reach the remote until it is re-granted.
@@ -318,6 +339,18 @@ final class SessionPump {
         case .fileTransfer:
             try requireSession()
             onFileTransfer?(payload)
+        case .capability:
+            // T11 能力通告：与 clipboard/fileTransfer 同为会话内包，认证后
+            // 才可能出现。缓冲/补投递见 onCapability 的注释（多流读者线程
+            // 并发调用，靠 capabilityLock 串行化）。
+            try requireSession()
+            deliverCapability(payload)
+        case .clipboardRequest:
+            // T11 懒拉取请求（payload 是 promise request 帧）。分派进既有
+            // onClipboard 回调：GUI/CLI 现有接线零改动即可把请求送到
+            // ClipboardSync，旧对端永远不会收到这个类型。
+            try requireSession()
+            onClipboard?(payload)
         case .notice:
             if let text = String(data: payload, encoding: .utf8), !text.isEmpty {
                 onNotice?(text)
@@ -342,6 +375,15 @@ final class SessionPump {
         keepAliveLock.lock()
         keepAliveAllowed = true
         keepAliveLock.unlock()
+    }
+
+    /// 能力通告的到达/装配竞态处理（见 onCapability 注释）。
+    private func deliverCapability(_ payload: Data) {
+        capabilityLock.lock()
+        let handler = capabilityHandlerStored
+        if handler == nil { capabilityPending = payload }
+        capabilityLock.unlock()
+        handler?(payload)
     }
 
     private var isAuthenticated: Bool {
