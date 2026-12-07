@@ -12,8 +12,10 @@ import Darwin
 import IOKit.pwr_mgt
 
 final class Server: NSObject, SCStreamOutput {
-    let captureWidth: Int
-    let captureHeight: Int
+    /// Capture (streaming) size. `reconfigureCapture` (T5) updates these
+    /// mid-session when the picture shape changes without a reconnect.
+    private(set) var captureWidth: Int
+    private(set) var captureHeight: Int
     let codec: VideoCodec
     let connection: TCPConnection
     let dumpPath: String?
@@ -67,6 +69,10 @@ final class Server: NSObject, SCStreamOutput {
 
     private var stream: SCStream?
     private var session: VTCompressionSession?
+    /// The display `start()` chose, kept so `reconfigureCapture` can re-read
+    /// the bounds after a display mode flip and injected input keeps landing
+    /// on the right spot.
+    private var captureDisplayID: CGDirectDisplayID?
     private let sendQueue = DispatchQueue(label: "boltkvm.send")
     /// Frames allowed to sit between encoder output and the socket. Above this
     /// the newest frame is dropped: a slow client must cost quality, not memory
@@ -109,13 +115,26 @@ final class Server: NSObject, SCStreamOutput {
 
     /// How the stream is coloured. `.wide` asks ScreenCaptureKit for Display P3
     /// in 10-bit 4:2:2 and tags the ProRes bitstream accordingly; `.standard`
-    /// keeps the 8-bit BT.709 path every previous build used.
-    let colorMode: ColorMode
+    /// keeps the 8-bit BT.709 path every previous build used. Reconfigured
+    /// mid-session by `reconfigureCapture` (T5) together with the size.
+    private(set) var colorMode: ColorMode
 
     /// Runs when the controller deliberately ends the session and asks this Mac
     /// to lock (A-6). Production default is `lockScreenImmediate`; tests inject
     /// a counting closure. Failure to lock must not tear the session down.
     let lockScreen: () -> Void
+
+    /// T5: mid-session `.config` requests. The CLI installs this only when the
+    /// operator opted into experimental hot switching (BOLTKVM_VD_HOT_SWITCH=1,
+    /// see docs/reports/2026-12-07-vd-modeswitch-panic.md). Given a client's
+    /// new resolution/quality/colour wish it flips the display mode in place
+    /// (main thread) and returns the new streaming size, or nil when the
+    /// request cannot be honoured without a display rebuild — those stay
+    /// reconnect-only, because tearing the display down mid-session would kill
+    /// the capture stream this method exists to keep alive. Without the flag
+    /// the handler is nil and mid-session config frames are ignored, exactly
+    /// as before T5.
+    var sessionConfigHandler: ((SessionConfig) async -> (width: Int, height: Int, color: ColorMode)?)?
 
     init(width: Int, height: Int, codec: VideoCodec, connection: TCPConnection, dumpPath: String?,
          audioEnabled: Bool = false, audioFormat: AudioWireFormat = .int16,
@@ -338,6 +357,7 @@ final class Server: NSObject, SCStreamOutput {
         }
         let mode = CGDisplayCopyDisplayMode(display.displayID)
         displayBounds = CGDisplayBounds(display.displayID)
+        captureDisplayID = display.displayID
         log("capture display id=\(display.displayID) points=\(display.width)x\(display.height) pixel=\(mode?.pixelWidth ?? -1)x\(mode?.pixelHeight ?? -1) -> \(captureWidth)x\(captureHeight) bounds=\(displayBounds)")
 
         let filter = SCContentFilter(display: display, excludingWindows: [])
@@ -398,6 +418,222 @@ final class Server: NSObject, SCStreamOutput {
         tracker.start()
         cursorTracker = tracker
         log("cursor: \(CGSCursorSupport.describe())")
+    }
+
+    // MARK: mid-session reconfigure (T5)
+
+    /// Blocking bridge so the synchronous read loop can drive the async
+    /// reconfigure without restructuring the loop (the loop stays the single
+    /// owner of input injection ordering). Blocks for the switch duration
+    /// (~0.1 s quality-only, ~0.5 s with a display mode flip); heartbeat and
+    /// frame sends continue on the send queue, so the connection stays alive.
+    private func handleSessionConfigSync(_ payload: Data) {
+        guard let cfg = SessionConfig.decode(payload) else { return }
+        let done = DispatchSemaphore(value: 0)
+        Task { [weak self] in
+            await self?.handleSessionConfig(cfg)
+            done.signal()
+        }
+        done.wait()
+    }
+
+    private func handleSessionConfig(_ cfg: SessionConfig) async {
+        guard let handler = sessionConfigHandler else { return }
+        guard cfg.width > 0, cfg.height > 0 else { return }
+        guard let next = await handler(cfg) else {
+            log("config: \(cfg.width)x\(cfg.height) cannot be applied mid-session; asking the client to reconnect")
+            sendNotice("分辨率/画质变更需要主控端重连后生效（该档位不支持热切）。(reconnect needed for this resolution)")
+            return
+        }
+        guard !isDisconnected else { return }
+        do {
+            try await reconfigureCapture(width: next.width, height: next.height, colorMode: next.color)
+        } catch {
+            log("config: reconfigure to \(next.width)x\(next.height) failed: \(error); session continues at \(captureWidth)x\(captureHeight)")
+            sendNotice("分辨率切换失败，保持当前画质继续推流。(resolution switch failed, stream continues)")
+        }
+    }
+
+    /// T5: hot-switch the capture pipeline to a new size and/or colour mode
+    /// without dropping the connection. The display-side mode flip is the
+    /// experimental part (env-gated upstream); this method itself only
+    /// retargets capture + encoder, which is also what a quality/colour-only
+    /// mid-session change needs. Order of operations is what makes this
+    /// safe:
+    /// 1. flush + retire the old VTCompressionSession — CompleteFrames returns
+    ///    only after every in-flight output callback has run, so afterwards no
+    ///    frame of the old shape can be enqueued;
+    /// 2. publish the new captureWidth/Height/colorMode and clear formatKey —
+    ///    onEncoded builds `format` packets from these under the same lock, and
+    ///    the cleared key makes the next encoded frame carry a fresh format
+    ///    packet (new SPS/PPS + new size) before its frame, which is what the
+    ///    client's SessionPump reconfigures the decoder on;
+    /// 3. SCStream.updateConfiguration retargets capture geometry (same
+    ///    display, same content filter);
+    /// 4. a fresh VTCompressionSession at the new size takes over.
+    /// Frames arriving between 1 and 4 are dropped (a few frames, tens of
+    /// milliseconds) rather than encoded at a stale size. The TCP session,
+    /// heartbeat and input forwarding never stop.
+    func reconfigureCapture(width newWidth: Int, height newHeight: Int,
+                            colorMode newColorMode: ColorMode) async throws {
+        guard !isDisconnected else { return }
+        let even = evenVideoSize(width: newWidth, height: newHeight)
+        guard even.width != captureWidth || even.height != captureHeight || newColorMode != colorMode else {
+            log("config: \(newWidth)x\(newHeight) matches the current stream; nothing to reconfigure")
+            return
+        }
+        guard let stream else {
+            throw NSError(domain: "boltkvm", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "no capture stream to reconfigure"])
+        }
+
+        let oldSession = takeEncoderSession()
+        if let oldSession {
+            VTCompressionSessionCompleteFrames(oldSession, untilPresentationTimeStamp: .invalid)
+            VTCompressionSessionInvalidate(oldSession)
+        }
+
+        let gone = publishStreamShape(width: even.width, height: even.height, colorMode: newColorMode)
+        guard !gone else { return }
+
+        let config = makeStreamConfiguration(width: even.width, height: even.height)
+        try await stream.updateConfiguration(config)
+
+        let created = makeEncoderSession(width: even.width, height: even.height)
+        guard let newSession = created.session else {
+            throw NSError(domain: "boltkvm", code: Int(created.status),
+                          userInfo: [NSLocalizedDescriptionKey: "VTCompressionSessionCreate \(created.status) during reconfigure"])
+        }
+        applyEncoderProperties(newSession)
+
+        installEncoderSession(newSession)
+        if let id = captureDisplayID {
+            displayBounds = CGDisplayBounds(id)
+        }
+        log("capture reconfigured: \(captureWidth)x\(captureHeight) \(colorMode == .wide ? "wide gamut" : "standard") (encoder \(created.hardware ? "hardware" : "software")); next frame carries the new format")
+    }
+
+    // NSLock is not usable from async contexts (Swift 6 flags it as an error);
+    // the reconfigure steps below take the state out under synchronous helpers
+    // exactly like stop() does with takeClientAudioState().
+
+    /// Takes the live encoder session out (the caller flushes and invalidates
+    /// it). After this returns, no frame of the old shape can be enqueued.
+    private func takeEncoderSession() -> VTCompressionSession? {
+        lock.lock()
+        defer { lock.unlock() }
+        let old = session
+        session = nil
+        return old
+    }
+
+    /// Publishes the new stream shape and clears the format key so the next
+    /// encoded frame carries a fresh `format` packet. Returns whether the
+    /// session already closed underneath us.
+    private func publishStreamShape(width: Int, height: Int, colorMode newColorMode: ColorMode) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        captureWidth = width
+        captureHeight = height
+        colorMode = newColorMode
+        formatKey = nil
+        return closed
+    }
+
+    private func installEncoderSession(_ newSession: VTCompressionSession) {
+        lock.lock()
+        defer { lock.unlock() }
+        session = newSession
+    }
+
+    /// Same SCStreamConfiguration fields start() uses; T5 keeps a copy so the
+    /// startup path stays untouched while mid-session switches get the exact
+    /// same pixel format / colour space / cursor / audio decisions.
+    private func makeStreamConfiguration(width: Int, height: Int) -> SCStreamConfiguration {
+        let config = SCStreamConfiguration()
+        config.width = width
+        config.height = height
+        config.pixelFormat = colorMode == .wide
+            ? kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        if colorMode == .wide {
+            config.colorSpaceName = CGColorSpace.displayP3
+        }
+        config.minimumFrameInterval = CMTime(value: 0, timescale: 1)
+        config.queueDepth = 8
+        config.showsCursor = false
+        config.capturesAudio = audioEnabled
+        if audioEnabled {
+            config.sampleRate = 48_000
+            config.channelCount = 2
+            config.excludesCurrentProcessAudio = true
+        }
+        return config
+    }
+
+    /// Same encoder creation and probing order as start(): hardware-required
+    /// first, hint-only fallback second. Unlike start() there is no client
+    /// notice for the software fallback — an encoder that was hardware at
+    /// session start stays hardware here, and the log carries the diagnosis.
+    private func makeEncoderSession(width: Int, height: Int) -> (status: OSStatus, session: VTCompressionSession?, hardware: Bool) {
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let vtCodec: CMVideoCodecType = codec == .prores422 ? kCMVideoCodecType_AppleProRes422 : kCMVideoCodecType_HEVC
+        func createSession(requireHardware: Bool) -> (status: OSStatus, session: VTCompressionSession?) {
+            var spec: [CFString: Any] = [
+                kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true,
+            ]
+            if requireHardware {
+                spec[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = true
+            }
+            var created: VTCompressionSession?
+            let st = VTCompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                width: Int32(width),
+                height: Int32(height),
+                codecType: vtCodec,
+                encoderSpecification: spec as CFDictionary,
+                imageBufferAttributes: nil,
+                compressedDataAllocator: nil,
+                outputCallback: { refcon, _, status, flags, sampleBuffer in
+                    let server = Unmanaged<Server>.fromOpaque(refcon!).takeUnretainedValue()
+                    server.onEncoded(status: status, flags: flags, sampleBuffer: sampleBuffer)
+                },
+                refcon: refcon,
+                compressionSessionOut: &created
+            )
+            return (st, created)
+        }
+        let probe = createSession(requireHardware: true)
+        if probe.status == noErr, let session = probe.session {
+            return (noErr, session, true)
+        }
+        log("reconfigure: no hardware encoder probe hit (\(probe.status)); retrying with the hint")
+        let fallback = createSession(requireHardware: false)
+        return (fallback.status, fallback.session, false)
+    }
+
+    /// Encoder properties — the exact set start() applies (T4's measured
+    /// no-reordering HEVC at 60 fps, P3 tagging for wide colour).
+    private func applyEncoderProperties(_ target: VTCompressionSession) {
+        var props: [CFString: Any] = [
+            kVTCompressionPropertyKey_RealTime: true,
+            kVTCompressionPropertyKey_ExpectedFrameRate: 60,
+        ]
+        if colorMode == .wide {
+            props[kVTCompressionPropertyKey_ColorPrimaries] = kCVImageBufferColorPrimaries_P3_D65
+            props[kVTCompressionPropertyKey_TransferFunction] = kCVImageBufferTransferFunction_ITU_R_709_2
+            props[kVTCompressionPropertyKey_YCbCrMatrix] = kCVImageBufferYCbCrMatrix_ITU_R_709_2
+        }
+        if codec == .hevc {
+            props[kVTCompressionPropertyKey_AllowFrameReordering] = false
+            props[kVTCompressionPropertyKey_ProfileLevel] = kVTProfileLevel_HEVC_Main_AutoLevel
+            props[kVTCompressionPropertyKey_MaxKeyFrameInterval] = 60
+            props[kVTCompressionPropertyKey_AverageBitRate] = 120_000_000
+        }
+        for (k, v) in props {
+            let rst = VTSessionSetProperty(target, key: k, value: v as CFTypeRef)
+            if rst != noErr { log("encoder property \(k) -> \(rst)") }
+        }
     }
 
     private func dumpFrame(_ pb: CVPixelBuffer) {
@@ -476,6 +712,12 @@ final class Server: NSObject, SCStreamOutput {
                         }
                     } else if h.type == .command {
                         self.handleCommand(payload)
+                    } else if h.type == .config {
+                        // T5: a config frame after the session started is a
+                        // mid-session resolution/quality/colour request. Old
+                        // behaviour ignored it; with a handler installed it
+                        // hot-switches capture without dropping the socket.
+                        self.handleSessionConfigSync(payload)
                     } else if h.type == .clipboard {
                         self.clipboard?.handleClipboard(payload)
                     } else if h.type == .fileTransfer {
