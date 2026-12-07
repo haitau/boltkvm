@@ -17,7 +17,11 @@ final class Server: NSObject, SCStreamOutput {
     private(set) var captureWidth: Int
     private(set) var captureHeight: Int
     let codec: VideoCodec
-    let connection: TCPConnection
+    /// T10：面向 SessionTransport（TCPConnection / LegacyTCPTransport /
+    /// QUICTransport）。分流发送走 `StreamClass.streamClass(for:)` 的路由——
+    /// QUIC 上 format/frame/tileFrame 同在 video 流、认证与输入在 control 流；
+    /// TCP 上调用逐字节落到原来的 TCPConnection 实现，线序不变。
+    let connection: SessionTransport
     let dumpPath: String?
     /// When the virtual display is ours, capture exactly that one instead of
     /// guessing by area (the machine may also have a physical screen attached).
@@ -189,7 +193,7 @@ final class Server: NSObject, SCStreamOutput {
     var onStats: ((_ fps: Double, _ mbps: Double, _ encLatMs: Double) -> Void)?
     var onPermissionWarning: ((_ message: String) -> Void)?
 
-    init(width: Int, height: Int, codec: VideoCodec, connection: TCPConnection, dumpPath: String?,
+    init(width: Int, height: Int, codec: VideoCodec, connection: SessionTransport, dumpPath: String?,
          audioEnabled: Bool = false, audioFormat: AudioWireFormat = .int16,
          preferredDisplayID: CGDirectDisplayID? = nil, allowFallbackDisplay: Bool = true,
          colorMode: ColorMode = .standard, clipboardEnabled: Bool = true,
@@ -278,11 +282,19 @@ final class Server: NSObject, SCStreamOutput {
             sendNotice("被控端输入注入权限失效：点击/按键无法控制被控端。请在被控端「系统设置 → 隐私与安全性 → 辅助功能」重新允许 BoltKVM，然后重启被控端的 BoltKVM。(input injection disabled)")
         }
         if clipboardEnabled {
-            let sync = ClipboardSync(conn: connection, enabled: true,
-                                     maxItemBytes: clipboardMaxItemBytes,
-                                     maxTransferBytes: clipboardMaxTransferBytes)
-            sync.start()
-            clipboard = sync
+            // ClipboardSync 仍以 TCPConnection 为参数（T11 会随剪贴板 Promise
+            // 协议一起重写）。QUIC 会话上没有 TCP 底座：显式降级并告知，
+            // 而不是静默丢包。
+            if let tcp = connection.tcpConnection {
+                let sync = ClipboardSync(conn: tcp, enabled: true,
+                                         maxItemBytes: clipboardMaxItemBytes,
+                                         maxTransferBytes: clipboardMaxTransferBytes)
+                sync.start()
+                clipboard = sync
+            } else {
+                log("clipboard: 剪贴板同步暂不支持 QUIC 传输（T11 重写剪贴板协议时接入）；本次会话已停用")
+                sendNotice("当前 QUIC 会话暂不支持剪贴板同步（TCP 会话不受影响）。(clipboard unavailable over QUIC)")
+            }
         }
         startClockResponder()
         startHeartbeat()
@@ -497,10 +509,16 @@ final class Server: NSObject, SCStreamOutput {
         // client gets the real shape over PacketType.cursor instead. The
         // tracker resolves CGS via dlsym and degrades on its own (CGS bitmap →
         // NSCursor bitmap → no packets); installing it is always safe.
-        let tracker = ServerCursorTracker(connection: connection)
-        tracker.start()
-        cursorTracker = tracker
-        log("cursor: \(CGSCursorSupport.describe())")
+        // T10: the tracker still speaks to a TCPConnection; on a QUIC session
+        // it degrades the same way clipboard does above.
+        if let tcp = connection.tcpConnection {
+            let tracker = ServerCursorTracker(connection: tcp)
+            tracker.start()
+            cursorTracker = tracker
+            log("cursor: \(CGSCursorSupport.describe())")
+        } else {
+            log("cursor: 光标形状同步暂不支持 QUIC 传输；远程端使用渲染内建光标")
+        }
         // T9: capture goes quiet when the picture is static, so the Lossless
         // Refine (200 ms quiet after lossy output) needs its own clock.
         if codec == .hybrid444 {

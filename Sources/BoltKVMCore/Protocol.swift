@@ -649,6 +649,26 @@ final class SessionCipher {
         let box = try ChaChaPoly.SealedBox(nonce: nextNonce(), ciphertext: ct, tag: tag)
         return try ChaChaPoly.open(box, using: key, authenticating: header)
     }
+
+    /// 原始方向密钥，供 QUIC 的每流子密钥派生（deriveStreamKeys）读取。
+    /// 只在本模块内可见；除了 T10 的子密钥派生没有任何调用方。
+    var rawKey: SymmetricKey? {
+        key.withUnsafeBytes { raw in
+            guard raw.count == 32 else { return nil }
+            return SymmetricKey(data: Data(raw))
+        }
+    }
+}
+
+// MARK: - SessionTransport conformance (T10)
+//
+// TCPConnection 就是 SessionTransport 的第一个（也是行为基线的那个）实现：
+// 既有方法签名逐条满足协议要求，唯一的新增是 `tcpConnection`（返回自身）。
+// 「解耦」的含义在调用方一侧——Server / SessionPump / 握手助手从 T10 起
+// 面向协议编程，TCPConnection 不再是它们的参数类型；witness 全部落在
+// 既有实现上，TCP 线序、T4 fd 安全、心跳行为零改动。
+extension TCPConnection: SessionTransport {
+    var tcpConnection: TCPConnection? { self }
 }
 
 final class TCPConnection: @unchecked Sendable {

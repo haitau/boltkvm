@@ -3,6 +3,12 @@ import AppKit
 /// The connection list (R1): saved remote Macs, with add / edit / delete and
 /// double-click to connect. Replaces the old "launch straight into an empty
 /// video window" flow.
+///
+/// T10：列表下半段是 Bonjour 自动发现（`_boltkvm._udp`，带链路类型标记）。
+/// 排序沿用「永不自动选 Wi-Fi」：Wi-Fi/未知链路沉底展示但不参与自动直连，
+/// 雷雳桥 > 有线。发现行双击直连（预填 host/port 走既有连接流程，手动填
+/// IP 与 `--bind` 全保留）；+ 键在选中发现行时把它存成正式主机。
+/// 广播端在被控端（--advertise 显式开启）；本类只浏览，不注册任何服务。
 final class HostListController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate {
     /// Called when the user picks a host to connect to.
     var onConnect: ((SavedHost) -> Void)?
@@ -14,6 +20,14 @@ final class HostListController: NSWindowController, NSTableViewDataSource, NSTab
     private let scroll = NSScrollView()
     private let emptyLabel = NSTextField(labelWithString: L.t("client.hosts.empty"))
     private let versionLabel = NSTextField(labelWithString: "BoltKVM \(AppVersion.display)")
+    /// T10: Bonjour browse + link monitor. Callbacks arrive on private
+    /// queues; they hop to the main queue before touching the table.
+    private let browser = BonjourBrowser()
+    private let linkMonitor = LinkPathMonitor()
+    private var discovered: [DiscoveredHost] = []
+    /// Table rows: saved hosts first, then the discovered ones. nil/nil never
+    /// occurs (the empty state is handled by emptyLabel).
+    private var rows: [(saved: SavedHost?, nearby: DiscoveredHost?)] = []
     /// Guard for programmatic selection changes: `reload()`'s restore must not
     /// be persisted back as if the user had selected (or deselected) a row.
     private var restoringSelection = false
@@ -30,10 +44,48 @@ final class HostListController: NSWindowController, NSTableViewDataSource, NSTab
         window.delegate = self
         buildUI()
         reload()
+        startDiscovery()
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("not supported") }
+
+    /// T10: browse `_boltkvm._udp` and watch link up/down. Purely passive —
+    /// nothing is registered here. The browse callback fires on the browser's
+    /// queue; only the row model is touched there and the table reload is
+    /// dispatched to main.
+    private func startDiscovery() {
+        browser.onChange = { [weak self] hosts in
+            guard let self else { return }
+            DispatchQueue.main.async {
+                self.discovered = hosts
+                self.rebuildRows()
+                self.table.reloadData()
+            }
+        }
+        browser.start()
+        linkMonitor.onSnapshot = { [weak self] snap in
+            guard let self else { return }
+            DispatchQueue.main.async {
+                // 链路上线/掉线只影响展示口径（刷新一次排序）；发现列表本身
+                // 由 mDNS 事件驱动。桥/有线在线时自动重浏览一次，加快收敛。
+                if snap.hasSupportedLink { self.browser.start() }
+            }
+        }
+        linkMonitor.start()
+    }
+
+    private func rebuildRows() {
+        var r: [(saved: SavedHost?, nearby: DiscoveredHost?)] = []
+        for h in store.hosts { r.append((saved: h, nearby: nil)) }
+        for d in DiscoveredHost.displayOrder(discovered) {
+            // 已保存的 host:port 不重复出现（保存行才是正主）。
+            if !store.hosts.contains(where: { $0.host == d.host && $0.port == d.port }) {
+                r.append((saved: nil, nearby: d))
+            }
+        }
+        rows = r
+    }
 
     private func buildUI() {
         guard let content = window?.contentView else { return }
@@ -101,8 +153,9 @@ final class HostListController: NSWindowController, NSTableViewDataSource, NSTab
         let preferred = Prefs.lastSelectedHostID.flatMap(UUID.init(uuidString:))
         restoringSelection = true
         defer { restoringSelection = false }
+        rebuildRows()
         table.reloadData()
-        emptyLabel.isHidden = !store.hosts.isEmpty
+        emptyLabel.isHidden = !rows.isEmpty
         if let preferred, let row = store.hosts.firstIndex(where: { $0.id == preferred }) {
             // A relaunch or a return from a session puts the highlight back on
             // the last selected host, so 连接 is one Return away from the
@@ -119,15 +172,29 @@ final class HostListController: NSWindowController, NSTableViewDataSource, NSTab
 
     // MARK: - Table
 
-    func numberOfRows(in tableView: NSTableView) -> Int { store.hosts.count }
+    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        let host = store.hosts[row]
+        let entry = rows[row]
         let view = NSTableCellView()
-        let name = NSTextField(labelWithString: host.name)
-        name.font = .systemFont(ofSize: 13, weight: .medium)
-        let size = host.width.flatMap { w in host.height.map { "\(w)×\($0)" } } ?? "—"
-        let detail = NSTextField(labelWithString: "\(host.host):\(host.port) · \(size)")
+        let name: NSTextField
+        let detail: NSTextField
+        if let host = entry.saved {
+            name = NSTextField(labelWithString: host.name)
+            name.font = .systemFont(ofSize: 13, weight: .medium)
+            let size = host.width.flatMap { w in host.height.map { "\(w)×\($0)" } } ?? "—"
+            detail = NSTextField(labelWithString: "\(host.host):\(host.port) · \(size)")
+        } else if let d = entry.nearby {
+            // 发现行：名字带（附近）标记，链路类型 + QUIC 能力随行展示。
+            // Wi-Fi/未知链路不参与自动直连，列表里照样显示（用户自己判断）。
+            name = NSTextField(labelWithString: "（附近）\(d.name)")
+            name.font = .systemFont(ofSize: 13, weight: .regular)
+            let auto = d.link.autoSelectRank != nil ? "" : "（不自动直连）"
+            let quicMark = d.quic ? " · QUIC" : ""
+            detail = NSTextField(labelWithString: "\(d.host.isEmpty ? "地址待解析" : "\(d.host):\(d.port)") · \(d.link.displayName)\(quicMark)\(auto) · 指纹 \(d.fingerprintPrefix)")
+        } else {
+            return nil
+        }
         detail.font = .systemFont(ofSize: 11)
         detail.textColor = .secondaryLabelColor
         let stack = NSStackView(views: [name, detail])
@@ -144,10 +211,18 @@ final class HostListController: NSWindowController, NSTableViewDataSource, NSTab
         return view
     }
 
+    /// 选中行对应的保存主机（附近行没有）。
     private var selectedHost: SavedHost? {
         let row = table.selectedRow
-        guard row >= 0, row < store.hosts.count else { return nil }
-        return store.hosts[row]
+        guard row >= 0, row < rows.count, let host = rows[row].saved else { return nil }
+        return host
+    }
+
+    /// 选中行对应的发现主机（保存行没有）。
+    private var selectedNearby: DiscoveredHost? {
+        let row = table.selectedRow
+        guard row >= 0, row < rows.count else { return nil }
+        return rows[row].nearby
     }
 
     /// User-driven changes (click, keyboard, ⌘-click deselection) update the
@@ -160,6 +235,19 @@ final class HostListController: NSWindowController, NSTableViewDataSource, NSTab
     // MARK: - Actions
 
     @objc private func connectSelected() {
+        // 附近行双击 = 直连：把发现到的 host/port 包成临时 SavedHost 走既有
+        // 连接流程（密钥按 host:port 账户取；没有存过钥匙的会在认证时被拒，
+        // 与手动填 IP 的行为一致）。
+        if let d = selectedNearby {
+            guard !d.host.isEmpty else { return }
+            let account = "\(d.host):\(d.port)"
+            let transient = SavedHost(name: d.name, host: d.host, port: d.port,
+                                      pskAccount: HostSecrets.get(account: account) != nil ? account : nil,
+                                      width: nil, height: nil)
+            Prefs.lastSelectedHostID = nil
+            onConnect?(transient)
+            return
+        }
         guard let host = selectedHost ?? store.hosts.first else { return }
         // The keyboard path (Return with no selection) connects to the first
         // host without a visible selection; remember it too, so the reopened
@@ -169,6 +257,15 @@ final class HostListController: NSWindowController, NSTableViewDataSource, NSTab
     }
 
     @objc private func addHost() {
+        // 选中的是附近行：+ 把它存成正式主机（预填 host/port/名字）。
+        if let d = selectedNearby, !d.host.isEmpty {
+            let account = "\(d.host):\(d.port)"
+            let added = store.add(SavedHost(name: d.name, host: d.host, port: d.port,
+                                            pskAccount: HostSecrets.get(account: account) != nil ? account : nil))
+            Prefs.lastSelectedHostID = added.id.uuidString
+            reload()
+            return
+        }
         presentEditor(host: nil)
     }
 
@@ -366,6 +463,9 @@ final class HostListController: NSWindowController, NSTableViewDataSource, NSTab
 
 extension HostListController: NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
+        // 停浏览/链路监视，别让它们挂在已关闭的窗口后面。
+        browser.stop()
+        linkMonitor.stop()
         onClosed?()
     }
 }

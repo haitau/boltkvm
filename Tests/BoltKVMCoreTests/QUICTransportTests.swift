@@ -1,0 +1,646 @@
+import XCTest
+@testable import BoltKVMCore
+import CryptoKit
+import Darwin
+
+/// T10 QUIC 多流传输与本机回环验证。
+///
+/// 安全红线：全部测试只跑本机 loopback（bindSpec "127.0.0.1"），零显示操作、
+/// 零虚拟屏操作（2026-12-07 panic 事故的对应约束）；单测不真实注册 Bonjour
+/// 服务——发现层的解析/排序/过滤只测纯逻辑。
+///
+/// 对照口径：docs/reports/2026-12-07-m3-spikes.md（T8 探针：Bulk 打满下
+/// Control P95 1.34–1.46 ms）与任务书门禁（Bulk 打满时 Control P95 < 5 ms）。
+
+/// 测试线程间的停止旗标（flood/读者循环用）。
+final class AtomicFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var isSet: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return value
+    }
+    func set() {
+        lock.lock(); value = true; lock.unlock()
+    }
+}
+
+/// 测试载荷：8 字节 LE 序号（+ 可选填充）。
+private func sequencedPayload(_ seq: Int64, extra: Int = 0) -> Data {
+    var body = Data()
+    body.appendInt64BE(seq)
+    if extra > 0 { body.append(Data(repeating: 0xA5, count: extra)) }
+    return body
+}
+
+final class QUICTransportTests: XCTestCase {
+    private let testSecret = "t10-quic-loopback-key"
+
+    // MARK: - StreamClass 路由（纯函数）
+
+    /// 路由表是两端的线序契约：format/frame/tileFrame 必须同路（T9 tiles
+    /// 线序在 QUIC 上的前提），认证全在 control，剪贴板/文件在 bulk。
+    func testStreamClassRoutingPinned() {
+        XCTAssertEqual(StreamClass.streamClass(for: .heartbeat), .control)
+        XCTAssertEqual(StreamClass.streamClass(for: .timeSync), .control)
+        XCTAssertEqual(StreamClass.streamClass(for: .input), .control)
+        XCTAssertEqual(StreamClass.streamClass(for: .command), .control)
+        XCTAssertEqual(StreamClass.streamClass(for: .authChallenge), .control)
+        XCTAssertEqual(StreamClass.streamClass(for: .authOk), .control)
+        XCTAssertEqual(StreamClass.streamClass(for: .config), .control)
+        XCTAssertEqual(StreamClass.streamClass(for: .notice), .control)
+        XCTAssertEqual(StreamClass.streamClass(for: .cursor), .control)
+        XCTAssertEqual(StreamClass.streamClass(for: .audio), .audio)
+        XCTAssertEqual(StreamClass.streamClass(for: .format), .video)
+        XCTAssertEqual(StreamClass.streamClass(for: .frame), .video)
+        XCTAssertEqual(StreamClass.streamClass(for: .tileFrame), .video)
+        XCTAssertEqual(StreamClass.streamClass(for: .clipboard), .bulk)
+        XCTAssertEqual(StreamClass.streamClass(for: .fileTransfer), .bulk)
+        XCTAssertEqual(StreamClass.streamClass(for: .unknown), .control)
+        // 标签字节与 T8 探针同族（'C'/'A'/'V'/'B'），四条流各占一个。
+        XCTAssertEqual(StreamClass.allCases.map(\.tag).count, 4)
+        XCTAssertEqual(StreamClass.fromTag(StreamClass.bulk.tag), .bulk)
+        XCTAssertNil(StreamClass.fromTag(0x00))
+    }
+
+    /// 每流子密钥：同输入同输出、不同流/方向互不相同——nonce 空间隔离的
+    /// 根基（同密钥同 nonce 复用对 ChaCha20-Poly1305 是致命的）。
+    func testStreamKeyDerivationDeterministicAndSeparated() {
+        let key = SymmetricKey(size: .bits256)
+        let a = deriveStreamKeys(sessionKey: key, streamClass: .control, infoSuffix: "c2s")
+        let b = deriveStreamKeys(sessionKey: key, streamClass: .control, infoSuffix: "c2s")
+        XCTAssertEqual(a.withUnsafeBytes { Data($0) }, b.withUnsafeBytes { Data($0) })
+        var seen = Set<Data>()
+        for cls in StreamClass.allCases {
+            for suffix in ["c2s", "s2c"] {
+                let k = deriveStreamKeys(sessionKey: key, streamClass: cls, infoSuffix: suffix)
+                let raw = k.withUnsafeBytes { Data($0) }
+                XCTAssertEqual(raw.count, 32)
+                XCTAssertFalse(seen.contains(raw), "\(cls) \(suffix) key collides with another lane")
+                seen.insert(raw)
+            }
+        }
+    }
+
+    // MARK: - QUIC 回环
+
+    /// 在 loopback 上拉起一对完成应用层认证的 QUIC 传输。server 在队列线程
+    /// 跑 authenticateServer（与生产同一份握手代码），客户端用
+    /// respondToAuthChallenge + enableClientEncryption（同一份客户端握手）。
+    @discardableResult
+    private func makeAuthenticatedQUICPair() throws -> (server: QUICTransport, client: QUICTransport, handle: QUICTransport.Handle) {
+        guard quicTransportAvailable else {
+            throw XCTSkip("QUIC transport needs macOS 26+ (this host reports otherwise)")
+        }
+        let handle = try QUICTransport.prepareListener(port: 0, bindSpec: "127.0.0.1", txtRecord: nil)
+        let port = try XCTUnwrap(handle.boundPort, "listener did not report a bound port")
+
+        let serverSem = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var serverTransport: QUICTransport?
+        nonisolated(unsafe) var serverError: Error?
+        DispatchQueue.global().async {
+            do {
+                guard let t = try handle.waitConnection(timeoutSeconds: 10) else {
+                    serverError = POSIXError(.ETIMEDOUT)
+                    serverSem.signal()
+                    return
+                }
+                serverTransport = t
+                // 服务端走生产握手代码（与 TCP 路径同一份 authenticateServer）。
+                _ = try authenticateServer(conn: t, secret: self.testSecret, timeoutSeconds: 5)
+            } catch {
+                serverError = error
+            }
+            serverSem.signal()
+        }
+
+        let client = try QUICTransport.connect(host: "127.0.0.1", port: port)
+        let (_, challengePayload) = try client.recvFrame()
+        let derived = try respondToAuthChallenge(conn: client, payload: challengePayload, secret: testSecret)
+        let (okHeader, okPayload) = try client.recvFrame()
+        XCTAssertEqual(okHeader.type, .authOk, "client handshake must reach authOk")
+        try enableClientEncryption(conn: client, nonce: derived.transportSalt, key: derived.key,
+                                   forwardSecrecy: authOkFlags(okPayload) & FLAG_SUPPORTS_KEY_EXCHANGE != 0)
+        XCTAssertTrue(client.hasSessionCipher)
+        XCTAssertEqual(serverSem.wait(timeout: .now() + 10), .success)
+        XCTAssertNil(serverError, "server handshake failed: \(String(describing: serverError))")
+        guard let server = serverTransport else {
+            handle.close()
+            throw POSIXError(.ECONNRESET)
+        }
+        XCTAssertTrue(server.hasSessionCipher)
+        // QUIC 路径必须真的跑 TLS 1.3（0x0304）。
+        XCTAssertEqual(client.negotiatedTLSVersion, 0x0304, "QUIC transport must negotiate TLS 1.3")
+        return (server, client, handle)
+    }
+
+
+    /// 回环 4 流并发收发：四条流同时各跑一路，内容逐字节对上、每条流内部
+    /// 顺序保持、control 双向都能走（服务端回显）。服务端按等级读取的骨架
+    /// 就是 SessionPump 多流模式的等价物。
+    func testQUICLoopbackFourStreamsConcurrent() throws {
+        let (server, client, handle) = try makeAuthenticatedQUICPair()
+
+        let framesPerStream = 40
+        let lock = NSLock()
+        nonisolated(unsafe) var serverFailures: [String] = []
+        nonisolated(unsafe) var echoes = 0
+        let serverGroup = DispatchGroup()
+
+        // 服务端：四路各一个读取线程。control 回显（双向校验），其余收集。
+        for cls in StreamClass.allCases {
+            serverGroup.enter()
+            DispatchQueue.global().async { [weak server] in
+                defer { serverGroup.leave() }
+                guard let server else { return }
+                var lastSeq: Int64 = -1
+                var seen = Set<Int64>()
+                var laneCount = 0
+                do {
+                    while true {
+                        let (header, payload) = try server.recvFrame(from: cls)
+                        laneCount += 1
+                        if payload.count >= 8 {
+                            let seq = payload.readInt64BE(payload.startIndex)
+                            if seen.contains(seq) {
+                                lock.lock()
+                                serverFailures.append("\(cls) duplicate seq \(seq) (frame #\(laneCount), payload \(payload.count)B)")
+                                lock.unlock()
+                            }
+                            seen.insert(seq)
+                            if seq <= lastSeq {
+                                lock.lock()
+                                serverFailures.append("\(cls) out of order: \(seq) after \(lastSeq)")
+                                lock.unlock()
+                            }
+                            lastSeq = seq
+                        }
+                        if cls == .control {
+                            try server.send(packet(type: .heartbeat, ptsMicros: header.ptsMicros,
+                                                   payload: payload))
+                        }
+                    }
+                } catch {
+                    // 传输关闭后读者以 ECONNRESET 收场。
+                }
+            }
+        }
+
+        // 客户端：四路并发发送。
+        let clientSendGroup = DispatchGroup()
+        for cls in StreamClass.allCases {
+            clientSendGroup.enter()
+            DispatchQueue.global().async { [weak client] in
+                defer { clientSendGroup.leave() }
+                guard let client else { return }
+                for i in 0..<framesPerStream {
+                    let type: PacketType
+                    switch cls {
+                    case .control: type = .command
+                    case .audio: type = .audio
+                    case .video: type = .frame
+                    case .bulk: type = .clipboard
+                    }
+                    let extra = cls == .bulk ? 64 * 1024 : 0
+                    try? client.send(packet(type: type, ptsMicros: Int64(i),
+                                            payload: sequencedPayload(Int64(i), extra: extra)))
+                }
+            }
+        }
+        // 客户端 control 回显收集。
+        clientSendGroup.enter()
+        DispatchQueue.global().async { [weak client] in
+            defer { clientSendGroup.leave() }
+            guard let client else { return }
+            do {
+                for _ in 0..<framesPerStream {
+                    let (_, payload) = try client.recvFrame(from: .control)
+                    if payload.count >= 8 {
+                        lock.lock()
+                        echoes += 1
+                        lock.unlock()
+                    }
+                }
+            } catch {
+                lock.lock()
+                serverFailures.append("control echo reader failed: \(error)")
+                lock.unlock()
+            }
+        }
+
+        XCTAssertEqual(clientSendGroup.wait(timeout: .now() + 20), .success,
+                       "client four-stream send must finish promptly")
+        lock.lock()
+        let echoCount = echoes
+        lock.unlock()
+        XCTAssertEqual(echoCount, framesPerStream, "control 双向回显必须全部到达")
+        lock.lock()
+        let failures = serverFailures
+        lock.unlock()
+        XCTAssertTrue(failures.isEmpty, "server lane failures: \(failures.prefix(5))")
+        // 收场：close 让服务端读者退出，再等它们归组。
+        client.close()
+        server.close()
+        handle.close()
+        _ = serverGroup.wait(timeout: .now() + 5)
+    }
+
+    /// T8 口径的队头阻塞检查：Bulk 流打满（连续 64 KiB 帧 flood）时，
+    /// Control 流的 ping/pong P95 必须保持在门禁线内（< 5 ms；T8 实测
+    /// 回环 P95 1.34–1.46 ms，这里留出 CI 噪声余量）。多流隔离是 QUIC
+    /// 路径的核心价值，也是 auto 模式存在的意义。
+    func testBulkFloodDoesNotHeadOfLineBlockControl() throws {
+        let (server, client, handle) = try makeAuthenticatedQUICPair()
+
+        let stop = AtomicFlag()
+        // 服务端：control 回显 + bulk 计数，两个独立读者。
+        let serverGroup = DispatchGroup()
+        serverGroup.enter()
+        DispatchQueue.global().async { [weak server] in
+            defer { serverGroup.leave() }
+            guard let server else { return }
+            do {
+                while !stop.isSet {
+                    let (header, payload) = try server.recvFrame(from: .control)
+                    try server.send(packet(type: .heartbeat, ptsMicros: header.ptsMicros,
+                                           payload: payload))
+                }
+            } catch {}
+        }
+        serverGroup.enter()
+        DispatchQueue.global(qos: .utility).async { [weak server] in
+            defer { serverGroup.leave() }
+            guard let server else { return }
+            do {
+                while !stop.isSet {
+                    _ = try server.recvFrame(from: .bulk)
+                }
+            } catch {}
+        }
+
+        let pings = 200
+        let rttsLock = NSLock()
+        nonisolated(unsafe) var rtts: [Double] = []
+        let floodStarted = DispatchSemaphore(value: 0)
+
+        // Bulk flood 线程：跑满整个测量窗口。
+        let flood = DispatchQueue.global(qos: .userInitiated)
+        flood.async { [weak client] in
+            guard let client else { return }
+            floodStarted.signal()
+            var seq: Int64 = 0
+            while !stop.isSet {
+                var payload = Data(count: 8)
+                payload.appendInt64BE(seq)
+                payload.append(Data(repeating: 0x5A, count: 64 * 1024 - 8))
+                try? client.send(packet(type: .clipboard, ptsMicros: Int64(seq), payload: payload))
+                seq += 1
+            }
+        }
+
+        // Control pings：4 ms 一发，等回显测 RTT。
+        DispatchQueue.global(qos: .userInitiated).async { [weak client] in
+            guard let client else { return }
+            _ = floodStarted.wait(timeout: .now() + 5)
+            for _ in 0..<pings {
+                if stop.isSet { break }
+                let body = sequencedPayload(0)
+                let sent = DispatchTime.now().uptimeNanoseconds
+                try? client.send(packet(type: .command, ptsMicros: 0, payload: body))
+                if let (_, echo) = try? client.recvFrame(from: .control), echo.count >= 8 {
+                    let rtt = Double(DispatchTime.now().uptimeNanoseconds - sent) / 1e6
+                    rttsLock.lock()
+                    rtts.append(rtt)
+                    rttsLock.unlock()
+                }
+                usleep(4_000)
+            }
+            stop.set()
+        }
+
+        let deadline = DispatchTime.now().uptimeNanoseconds + 30_000_000_000
+        while rtts.count < pings, DispatchTime.now().uptimeNanoseconds < deadline {
+            usleep(50_000)
+        }
+        stop.set()
+        rttsLock.lock()
+        let samples = rtts
+        rttsLock.unlock()
+        XCTAssertGreaterThanOrEqual(samples.count, pings * 9 / 10,
+                                    "control pings must survive a bulk flood (got \(samples.count)/\(pings))")
+        let sorted = samples.sorted()
+        let p50 = sorted[max(0, sorted.count / 2 - 1)]
+        let p95 = sorted[Int(Double(sorted.count - 1) * 0.95)]
+        let maxRTT = sorted.last ?? 0
+        // 门禁：Bulk 打满下 Control P95 < 5 ms（T8 探针回环 1.34–1.46 ms）。
+        XCTAssertLessThan(p95, 5.0,
+                          "bulk flood must not head-of-line block control (p95=\(p95)ms max=\(maxRTT)ms n=\(samples.count))")
+        XCTAssertLessThan(maxRTT, 250.0, "sanity: no multi-hundred-ms control stall (max=\(maxRTT)ms)")
+        XCTAssertLessThan(p50, 2.5)
+        client.close()
+        server.close()
+        handle.close()
+        _ = serverGroup.wait(timeout: .now() + 5)
+    }
+
+    /// 错密钥必须在应用层握手被拒（加密层换 QUIC ≠ 免认证）。服务端用
+    /// authenticateServer（生产代码），客户端拿错密钥应答；钉住两端都看到拒绝。
+    func testWrongKeyHandshakeRejectedOverQUIC() throws {
+        guard quicTransportAvailable else {
+            throw XCTSkip("QUIC transport needs macOS 26+")
+        }
+        let handle = try QUICTransport.prepareListener(port: 0, bindSpec: "127.0.0.1", txtRecord: nil)
+        defer { handle.close() }
+        let port = try XCTUnwrap(handle.boundPort)
+
+        let serverSem = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var serverRejected = false
+        nonisolated(unsafe) var serverOtherError: Error?
+        DispatchQueue.global().async {
+            do {
+                guard let t = try handle.waitConnection(timeoutSeconds: 10) else { return }
+                do {
+                    _ = try authenticateServer(conn: t, secret: self.testSecret, timeoutSeconds: 3)
+                } catch let e as POSIXError where e.code == .EACCES {
+                    serverRejected = true
+                    t.close()
+                } catch {
+                    serverOtherError = error
+                }
+            } catch {
+                serverOtherError = error
+            }
+            serverSem.signal()
+        }
+
+        let client = try QUICTransport.connect(host: "127.0.0.1", port: port)
+        defer { client.close() }
+        let (header, payload) = try client.recvFrame()
+        XCTAssertEqual(header.type, .authChallenge)
+        // 错密钥应答（与 TCP 路径同一套握手助手）。
+        _ = try respondToAuthChallenge(conn: client, payload: payload, secret: "wrong-key-entirely")
+        XCTAssertEqual(serverSem.wait(timeout: .now() + 10), .success)
+        XCTAssertTrue(serverRejected, "server must reject the wrong key with EACCES")
+        XCTAssertNil(serverOtherError, "unexpected server error: \(String(describing: serverOtherError))")
+        // 客户端后续任何读取都以断线收场：连接已被服务端关掉。
+        XCTAssertThrowsError(try client.recvFrame()) { error in
+            let code = (error as? POSIXError)?.code
+            XCTAssertEqual(code, .ECONNRESET, "rejected client must see the connection torn, got \(String(describing: error))")
+        }
+    }
+
+    /// macOS 15 部署目标下的门控语义：可用性谓词与运行时检查一致。
+    /// （本机 macOS 27.2 实跑 QUIC 用例；这条只是把谓词本身钉住。）
+    func testQuicAvailabilityPredicateMatchesRuntime() {
+        if #available(macOS 26.0, *) {
+            XCTAssertTrue(quicTransportAvailable)
+        } else {
+            XCTAssertFalse(quicTransportAvailable)
+        }
+    }
+
+    // MARK: - LegacyTCPTransport 行为等价回归
+
+    /// 抽象层没有改变 TCP 行为：socketpair 两端都包 LegacyTCPTransport，
+    /// 走完整握手（Support.swift 的助手签名已是 SessionTransport），
+    /// 帧往返、发送快速路径、幂等 close 全部与直接用 TCPConnection 一致。
+    func testLegacyTCPTransportHandshakeAndFrameRoundTrip() throws {
+        var fds: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        let serverTransport = LegacyTCPTransport(TCPConnection(fd: fds[0]))
+        let clientTransport = LegacyTCPTransport(TCPConnection(fd: fds[1]))
+        defer { serverTransport.close(); clientTransport.close() }
+
+        // 服务端握手（队列线程）+ 客户端握手：与生产完全相同的两条路径。
+        let sem = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var serverConfig: SessionConfig?
+        nonisolated(unsafe) var serverError: Error?
+        DispatchQueue.global().async {
+            do {
+                serverConfig = try authenticateServer(conn: serverTransport, secret: self.testSecret, timeoutSeconds: 3)
+            } catch { serverError = error }
+            sem.signal()
+        }
+        let (_, challenge) = try clientTransport.recvFrame()
+        let derived = try respondToAuthChallenge(conn: clientTransport, payload: challenge, secret: testSecret)
+        let (okHeader, okPayload) = try clientTransport.recvFrame()
+        XCTAssertEqual(okHeader.type, .authOk)
+        try enableClientEncryption(conn: clientTransport, nonce: derived.transportSalt,
+                                   key: derived.key,
+                                   forwardSecrecy: authOkFlags(okPayload) & FLAG_SUPPORTS_KEY_EXCHANGE != 0)
+        XCTAssertEqual(sem.wait(timeout: .now() + 10), .success)
+        XCTAssertNil(serverError, "server handshake failed: \(String(describing: serverError))")
+        XCTAssertTrue(serverTransport.hasSessionCipher)
+        XCTAssertTrue(clientTransport.hasSessionCipher)
+
+        // 帧快速路径往返（T4 语义经传输层原样可用）。
+        let payload = Data((0..<1000).map { UInt8($0 & 0xff) })
+        try clientTransport.send(header: PacketHeader(type: .frame, flags: 1, ptsMicros: 77,
+                                                      payloadLength: UInt32(payload.count)),
+                                 payload: payload)
+        let (frameHeader, frameBody) = try serverTransport.recvFrame()
+        XCTAssertEqual(frameHeader.type, .frame)
+        XCTAssertEqual(frameHeader.flags, 1 | FLAG_ENCRYPTED)
+        XCTAssertEqual(frameHeader.ptsMicros, 77)
+        XCTAssertEqual(frameBody, payload)
+
+        // 整帧路径往返 + recvFrame(from:) 在单流传输上等价于 recvFrame。
+        try clientTransport.send(packet(type: .command, payload: Data([RemoteAction.requestKeyframe.rawValue])))
+        let (fromLaneHeader, fromLaneBody) = try serverTransport.recvFrame(from: .bulk)
+        XCTAssertEqual(fromLaneHeader.type, .command)
+        XCTAssertEqual(fromLaneBody, Data([RemoteAction.requestKeyframe.rawValue]))
+    }
+
+    /// 并发发送经 LegacyTCPTransport 仍保持 nonce 顺序 == 线序（抽象层
+    /// 不能引入重排——这是 TransportSafetyTests 同款保证的传输层版本）。
+    func testLegacyTCPTransportConcurrentSendersKeepNonceOrder() throws {
+        var fds: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        let sender = LegacyTCPTransport(TCPConnection(fd: fds[0]))
+        let receiver = LegacyTCPTransport(TCPConnection(fd: fds[1]))
+        defer { sender.close(); receiver.close() }
+        let key = SymmetricKey(size: .bits256)
+        sender.setSessionCiphers(send: SessionCipher(key: key), recv: nil)
+        receiver.setSessionCiphers(send: nil, recv: SessionCipher(key: key))
+
+        let threads = 6
+        let perThread = 30
+        let total = threads * perThread
+        let finished = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var payloads = Set<Data>()
+        nonisolated(unsafe) var readError: Error?
+
+        DispatchQueue.global().async {
+            for _ in 0..<total {
+                do {
+                    let (head, body) = try receiver.recvFrame()
+                    if head.type != .input || body.count != 4 {
+                        readError = POSIXError(.EBADMSG)
+                        break
+                    }
+                    payloads.insert(body)
+                } catch {
+                    readError = error
+                    break
+                }
+            }
+            finished.signal()
+        }
+        DispatchQueue.concurrentPerform(iterations: threads) { t in
+            for i in 0..<perThread {
+                let n = t * perThread + i
+                let body = Data([UInt8((n >> 24) & 0xff), UInt8((n >> 16) & 0xff),
+                                 UInt8((n >> 8) & 0xff), UInt8(n & 0xff)])
+                try? sender.send(packet(type: .input, flags: 0, ptsMicros: 0, payload: body))
+            }
+        }
+        XCTAssertEqual(finished.wait(timeout: .now() + 30), .success)
+        XCTAssertNil(readError, "reader failed: \(String(describing: readError))")
+        XCTAssertEqual(payloads.count, total, "duplicate payloads: a nonce was reused through the transport")
+    }
+
+    /// TCPConnection 本体满足 SessionTransport（witness 全部落在既有实现
+    /// 上，这是「解耦而非重写」的钉子）。
+    func testTCPConnectionISATransport() throws {
+        var fds: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        let conn = TCPConnection(fd: fds[0])
+        defer { conn.close() }
+        let transport: SessionTransport = conn
+        XCTAssertTrue(transport.tcpConnection === conn)
+        XCTAssertTrue(transport is LegacyTCPTransport == false)
+        XCTAssertFalse(transport.hasSessionCipher)
+    }
+
+    // MARK: - 发现层（纯逻辑；不真实注册服务）
+
+    private func addr(_ s: String) -> in_addr {
+        var a = in_addr()
+        XCTAssertEqual(inet_pton(AF_INET, s, &a), 1, "bad test address \(s)")
+        return a
+    }
+
+    private func iface(_ name: String, media: UInt32?, ifi: UInt64? = 0x06,
+                       up: Bool = true, running: Bool = true,
+                       baud: UInt64? = nil, addrs: [String]) -> InterfaceSnapshot {
+        InterfaceSnapshot(name: name, ifType: ifi, mediaType: media, up: up,
+                          running: running, baudBps: baud, addresses: addrs.map(addr))
+    }
+
+    func testDiscoveryTXTRoundTripAndTolerantDecode() {
+        let txt = DiscoveryTXT.encode(name: "mini", port: 7474, quic: true,
+                                      fingerprintPrefix: "AB12CD34", link: .thunderboltBridge)
+        XCTAssertEqual(txt[DiscoveryConstants.txtLink], "thunderboltBridge")
+        let parsed = DiscoveryTXT.decode(txt)
+        XCTAssertEqual(parsed.name, "mini")
+        XCTAssertTrue(parsed.quic)
+        XCTAssertEqual(parsed.fingerprintPrefix, "AB12CD34")
+        XCTAssertEqual(parsed.link, .thunderboltBridge)
+        // 容忍解码：空记录/坏值落默认，不丢主机。
+        let empty = DiscoveryTXT.decode([:])
+        XCTAssertFalse(empty.quic)
+        XCTAssertEqual(empty.link, .unknown)
+        XCTAssertNil(empty.name)
+        let bad = DiscoveryTXT.decode(["link": "carrier-pigeon", "quic": "yes"])
+        XCTAssertEqual(bad.link, .unknown)
+        XCTAssertFalse(bad.quic)
+    }
+
+    func testLinkClassificationMatchesBindKindsAndWiFi() {
+        let wired = iface("en0", media: 0x20, addrs: ["192.0.2.10"])
+        let bridge = iface("bridge0", media: nil, ifi: 0xd1, addrs: ["10.0.0.2"])
+        let wifi = iface("en1", media: 0x80, ifi: 0x06, addrs: ["198.51.100.40"])
+
+        func addr(_ s: String) -> in_addr {
+            var a = in_addr()
+            inet_pton(AF_INET, s, &a)
+            return a
+        }
+        XCTAssertEqual(classifyLink(bindKind: .bridge, address: addr("10.0.0.2"),
+                                    interfaces: [bridge]), .thunderboltBridge)
+        XCTAssertEqual(classifyLink(bindKind: .wiredLAN, address: addr("192.0.2.10"),
+                                    interfaces: [wired]), .wiredEthernet)
+        XCTAssertEqual(classifyLink(bindKind: .explicit, address: addr("198.51.100.40"),
+                                    interfaces: [wifi]), .wifi)
+        XCTAssertEqual(classifyLink(bindKind: .explicit, address: addr("127.0.0.1"),
+                                    interfaces: []), .loopback)
+        // 未知 media 的显式 bind → unknown（最保守）。
+        let mystery = iface("en9", media: nil, addrs: ["192.0.2.99"])
+        XCTAssertEqual(classifyLink(bindKind: .explicit, address: addr("192.0.2.99"),
+                                    interfaces: [mystery]), .unknown)
+    }
+
+    /// 永不广播 Wi-Fi / 未知链路；桥与有线可以广播。
+    func testAdvertisementDecisionRefusesWiFi() {
+        XCTAssertFalse(advertisementDecision(link: .wifi).allowed)
+        XCTAssertFalse(advertisementDecision(link: .unknown).allowed)
+        XCTAssertTrue(advertisementDecision(link: .thunderboltBridge).allowed)
+        XCTAssertTrue(advertisementDecision(link: .wiredEthernet).allowed)
+        XCTAssertTrue(advertisementDecision(link: .loopback).allowed)
+    }
+
+    /// 排序与过滤：桥 > 有线 > loopback；Wi-Fi/未知不进自动连接候选，
+    /// 但仍在展示序里（沉底）。
+    func testDiscoveredHostSortingAndWiFiFiltering() {
+        func host(_ name: String, ip: String, link: LinkKind, quic: Bool = true) -> DiscoveredHost {
+            DiscoveredHost(name: name, host: ip, port: 7474,
+                           fingerprintPrefix: "DEADBEEF", link: link, quic: quic)
+        }
+        let wifi = host("wifi-mac", ip: "198.51.100.40", link: .wifi)
+        let bridge = host("bridge-mac", ip: "10.0.0.2", link: .thunderboltBridge)
+        let wired = host("wired-mac", ip: "192.0.2.10", link: .wiredEthernet)
+        let unknown = host("mystery", ip: "192.0.2.99", link: .unknown)
+        let loopback = host("self", ip: "127.0.0.1", link: .loopback)
+
+        let candidates = DiscoveredHost.autoConnectCandidates([wifi, bridge, unknown, wired, loopback])
+        XCTAssertEqual(candidates.map(\.name), ["bridge-mac", "wired-mac", "self"],
+                       "Wi-Fi and unknown links must never be auto-selected")
+        XCTAssertFalse(candidates.contains(where: { $0.link == .wifi }))
+
+        let display = DiscoveredHost.displayOrder([wifi, bridge, unknown, wired, loopback])
+        XCTAssertEqual(display.count, 5, "display keeps every discovered host")
+        XCTAssertEqual(display.first?.name, "bridge-mac")
+        // Wi-Fi 与未知链路同为沉底档（rank 99），按名字稳定排序。
+        XCTAssertEqual([display[3].link, display[4].link].sorted { $0.rawValue < $1.rawValue },
+                       [.unknown, .wifi], "Wi-Fi/unknown sink to the bottom, ordered by name")
+        XCTAssertEqual(Set([display[3].name, display[4].name]), Set(["mystery", "wifi-mac"]))
+        XCTAssertTrue(display.contains(wifi), "Wi-Fi stays visible (marked, not auto)")
+    }
+
+    /// makeAdvertisedTXT 的装配：指纹前缀来自 PSK 指纹前 8 hex；Wi-Fi
+    /// 返回 nil（不广播）。
+    func testMakeAdvertisedTXTUsesFingerprintPrefixAndRefusesWiFi() throws {
+        let key = Data(repeating: 7, count: 32)
+        let wired = iface("en0", media: 0x20, addrs: ["192.0.2.10"])
+        var a = in_addr()
+        inet_pton(AF_INET, "192.0.2.10", &a)
+        let made = try XCTUnwrap(makeAdvertisedTXT(bindKind: .wiredLAN, address: a, port: 7474,
+                                                   quic: true, authKey: key,
+                                                   interfaces: [wired], hostName: "mini"))
+        let parsed = DiscoveryTXT.decode(made.txt)
+        XCTAssertEqual(parsed.name, "mini")
+        XCTAssertTrue(parsed.quic)
+        XCTAssertEqual(parsed.link, .wiredEthernet)
+        XCTAssertEqual(parsed.fingerprintPrefix, String(PSK.fingerprint(key).prefix(8)))
+        XCTAssertEqual(made.link, .wiredEthernet)
+
+        let wifiIP = iface("en1", media: 0x80, ifi: 0x06, addrs: ["198.51.100.40"])
+        var w = in_addr()
+        inet_pton(AF_INET, "198.51.100.40", &w)
+        XCTAssertNil(makeAdvertisedTXT(bindKind: .explicit, address: w, port: 7474,
+                                       quic: true, authKey: key,
+                                       interfaces: [wifiIP], hostName: "mini"),
+                     "Wi-Fi 链路必须拒绝广播")
+    }
+
+    /// BonjourBrowser.resolveIPv4 的纯文本扫描：抽 IPv4；纯数字端口/垃圾串
+    /// 不能误报。
+    func testResolveIPv4Scanning() {
+        XCTAssertEqual(BonjourBrowser.resolveIPv4(fromText: "10.0.0.2._boltkvm._udp"), "10.0.0.2")
+        XCTAssertEqual(BonjourBrowser.resolveIPv4(fromText: "host mini [fe80::1]:7474"), "")
+        XCTAssertEqual(BonjourBrowser.resolveIPv4(fromText: "192.168.1.7"), "192.168.1.7")
+        XCTAssertEqual(BonjourBrowser.resolveIPv4(fromText: "999.999.999.999 x"), "")
+        XCTAssertEqual(BonjourBrowser.resolveIPv4(fromText: "port 7474 only"), "")
+        XCTAssertEqual(BonjourBrowser.resolveIPv4(fromText: "a1.2.3.4"), "1.2.3.4")
+    }
+}

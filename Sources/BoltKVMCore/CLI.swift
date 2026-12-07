@@ -85,6 +85,21 @@ private func installPauseOnRouteChange(_ audio: AudioPlayer?, conn: TCPConnectio
     audio?.onOutputRouteChange = { sendPause("output route changed") }
 }
 
+/// T10：同一暂停钩子的 SessionTransport 版（QUIC 会话的 CLI 客户端用）。
+private func installPauseOnRouteChange(_ audio: AudioPlayer?, transport: SessionTransport) {
+    guard audio != nil else { return }
+    func sendPause(_ reason: String) {
+        do {
+            try transport.send(packet(type: .command,
+                                      payload: Data([RemoteAction.pauseMedia.rawValue])))
+            log("audio: \(reason); asked server to pause media")
+        } catch {
+            log("audio: could not send pause request: \(error)")
+        }
+    }
+    audio?.onOutputRouteChange = { sendPause("output route changed") }
+}
+
 // MARK: - T6b control plane (helper half of the T6 helper IPC)
 
 /// One display change requested over the control plane (`updateDisplay`).
@@ -199,12 +214,279 @@ final class HelperDisplayRequestSerializer {
     }
 }
 
+/// T10：一次只允许一个活动会话（TCP 与 QUIC 接受路径共用的互斥槽）。
+/// async 代码里不能用 NSLock 跨 await——用自旋轮询 + 200 ms 睡眠，带
+/// deadline 时可被打断。
+final class SessionSlot {
+    private let lock = NSLock()
+    private var busy = false
+
+    func tryAcquire() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if busy { return false }
+        busy = true
+        return true
+    }
+
+    func release() {
+        lock.lock(); busy = false; lock.unlock()
+    }
+}
+
+/// 服务端/客户端的 `--transport` 选项。tcp 是默认（既有部署的线序基线）。
+enum ServerTransportChoice: Equatable {
+    case tcp
+    case quic
+    case auto
+}
+
 public enum CLI {
+
+    /// `--transport` 解码。未知值落回 tcp（协议一层的容错哲学），并打日志。
+    static func parseTransportChoice(_ raw: String) -> ServerTransportChoice {
+        switch raw {
+        case "quic": return .quic
+        case "auto": return .auto
+        case "tcp": return .tcp
+        default:
+            if !raw.isEmpty {
+                log("unknown --transport '\(raw)'; using tcp")
+            }
+            return .tcp
+        }
+    }
 
     /// Fired on the main queue right after the builtin virtual display has
     /// been created. The app entry point uses it to start its NSApplication
     /// event loop only after the display's HiDPI negotiation has finished.
     public static var onVirtualDisplayReady: (() -> Void)?
+
+        /// T10：一次已接受连接上的完整会话（认证 → 分辨率协商 → 采集推流 →
+    /// 收场）。从 runServer 的 TCP 接受循环原样抽出，TCP 之外 QUIC 接受路径
+    /// 走同一份代码——单一会话语义由 SessionSlot 串行化（auto 模式下两个
+    /// 监听竞争同一块虚拟显示）。
+    /// Returns false when the deadline passed while waiting for the slot.
+    static func serveAcceptedSession(on transport: SessionTransport,
+                                     ctx: HelperServerControlContext,
+                                     control controlServer: HelperControlServer?,
+                                     authSecret: String?, args: [String],
+                                     width: Int, height: Int, codec: VideoCodec,
+                                     dumpPath: String?, deadline: UInt64?,
+                                     slot: SessionSlot) async -> Bool {
+        // 单会话互斥：TCP 与 QUIC（auto 模式）都可能拿到连接；先到先得，
+        // 后到者等当前会话结束（轮询 + 200ms 睡眠，deadline 到点放弃）。
+        while !slot.tryAcquire() {
+            if let d = deadline, DispatchTime.now().uptimeNanoseconds >= d {
+                transport.close()
+                return false
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        let virtualDisplayHotSwitchEnabled = ProcessInfo.processInfo.environment["BOLTKVM_VD_HOT_SWITCH"] == "1"
+        defer { slot.release() }
+
+    log("client connected")
+    controlServer?.send(.clientConnected)
+    var requested: SessionConfig?
+    if let secret = authSecret {
+        do {
+            requested = try authenticateServer(conn: transport, secret: secret)
+            log("auth ok")
+        } catch {
+            log("auth failed: \(error); closing")
+            transport.close()
+            // 8 characters from a 31-symbol alphabet is ~40 bits, so guessing is already out of
+            // reach; the pause just keeps a stuck client from spinning
+            // the CPU and slows anyone who tries anyway.
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            return false
+        }
+    }
+    let audio = args.contains("--audio")
+    // A new client says explicitly whether it selected audio. Do
+    // not capture/send audio for an unchecked host; old clients
+    // send 0 (unspecified) and keep the legacy server-decides path.
+    let audioRequested = requested?.audioRequest != .unselected
+
+    var captureW = width
+    var captureH = height
+    // The streaming size follows the client's quality choice even
+    // when the logical resolution is unchanged: it is computed
+    // BEFORE and OUTSIDE the recreation branch below, so a client
+    // flipping quality=0/1 at one resolution gets the new backing
+    // without needing a display rebuild (T1: the old code only
+    // resized when the resolution changed, silently ignoring the
+    // quality switch).
+    if let req = requested, req.width > 0, req.height > 0, ctx.virtualDisplay != nil {
+        let size = Self.captureSize(logicalWidth: req.width,
+                                    logicalHeight: req.height,
+                                    quality: req.quality)
+        captureW = size.width
+        captureH = size.height
+    }
+    if let req = requested, req.width > 0, req.height > 0,
+       let current = ctx.virtualDisplay,
+       current.logicalWidth != req.width || current.logicalHeight != req.height {
+        // T5: the in-place mode switch is EXPERIMENTAL and off by
+        // default. During the 2026-12-07 spike, automated mode
+        // switching on macOS 27.2.1 wedged WindowServer twice and
+        // tripped the userspace watchdog into a kernel panic (see
+        // docs/reports/2026-12-07-vd-modeswitch-panic.md), so the
+        // DEFAULT path stays the proven destroy-and-recreate flow
+        // below, with its T1 privacy gates intact. Setting
+        // BOLTKVM_VD_HOT_SWITCH=1 opts into single hot switches
+        // (never a loop); even then only the sizes recorded in
+        // BKVHotSwitchablePreset are attempted — 1920x1080 and
+        // custom sizes always take the rebuild path.
+        var switched = false
+        if virtualDisplayHotSwitchEnabled {
+            switched = await MainActor.run {
+                current.switchMode(width: req.width, height: req.height, hiDPI: true)
+            }
+        }
+        if switched {
+            log("virtual display: hot-switched to \(req.width)x\(req.height) (quality \(req.quality)); streaming \(captureW)x\(captureH)")
+            // Same reason as at startup: a mode flip without user
+            // activity can leave the display throttled.
+            await MainActor.run { wakeDisplay() }
+            // Let WindowServer settle before ScreenCaptureKit looks
+            // at the display again. Shorter than the rebuild path's
+            // 1.2 s because the display never left the screen.
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            // T6b: the mode flip changed logical/backing — republish.
+            CLI.emitVirtualDisplayEvent(current, to: controlServer)
+        } else {
+            log("client requested \(req.width)x\(req.height) (quality \(req.quality)); recreating virtual display")
+            let previous = ctx.virtualDisplay
+            await MainActor.run { previous?.stop() }
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            let made = await MainActor.run {
+                BuiltinVirtualDisplay(name: "boltKVM-\(req.width)x\(req.height)",
+                                      width: req.width, height: req.height, hiDPI: true)
+            }
+            if let made {
+                ctx.virtualDisplay = made
+                installDisplayCleanup(made)
+                made.onLost = {
+                    log("virtual display: removed by the system; exiting so the supervisor can recreate it")
+                    exit(3)
+                }
+                log("virtual display recreated: logical \(req.width)x\(req.height), streaming \(captureW)x\(captureH)")
+                // T6b: republish the display event — a newer app
+                // shows it, an older one keeps scraping the line.
+                CLI.emitVirtualDisplayEvent(made, to: controlServer)
+                // Same reason as at startup: a fresh display without user
+                // activity is throttled to ~27 fps.
+                await MainActor.run { wakeDisplay() }
+                // Let WindowServer settle before ScreenCaptureKit looks
+                // for the new display, otherwise it enumerates none.
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+            } else {
+                // previous?.stop() above already destroyed the old
+                // display and the rebuild failed, so there is no display
+                // left to capture. Pushing the dead handle into
+                // Server.start() would fail every session — or, worse,
+                // invite a fallback onto the operator's physical screen.
+                // Release the cleanup reference and exit: the host
+                // watchdog restarts the helper, which rebuilds display,
+                // port and session from scratch.
+                log("virtual display: rebuild for \(req.width)x\(req.height) failed; exiting so the supervisor can recreate the helper")
+                displayToRelease?.stop()
+                displayToRelease = nil
+                exit(3)
+            }
+        }
+    }
+
+    let desiredColor = requested.flatMap { $0.width > 0 ? $0.color : nil } ?? .standard
+    let preferredDisplayID: CGDirectDisplayID? = argInt(args, "--display-id", 0) != 0
+        ? CGDirectDisplayID(argInt(args, "--display-id", 0))
+        : ctx.virtualDisplay?.displayID
+    let server = Server(width: captureW, height: captureH, codec: codec, connection: transport,
+                dumpPath: (dumpPath?.isEmpty ?? true) ? nil : dumpPath,
+                audioEnabled: audio && audioRequested,
+                audioFormat: requested?.audio ?? .int16,
+                preferredDisplayID: preferredDisplayID,
+                allowFallbackDisplay: Self.allowsFallbackDisplay(
+                    isBuiltinVirtualDisplay: ctx.virtualDisplay != nil,
+                    preferredDisplayID: preferredDisplayID),
+                colorMode: desiredColor,
+                clipboardEnabled: !args.contains("--no-clipboard"),
+                muteLocalOutput: args.contains("--local-mute")
+                    && !args.contains("--no-local-mute"),
+                clipboardMaxItemBytes: clipboardMaxItemBytes(args),
+                clipboardMaxTransferBytes: clipboardMaxTransferBytes(args))
+    ctx.server = server
+    // T6b: mirror the stats line and the input-permission warnings
+    // onto the control plane, from the same points that log them.
+    server.onStats = { fps, mbps, encLatMs in
+        controlServer?.send(.stats(fps: fps, mbps: mbps, encLatMs: encLatMs))
+    }
+    server.onPermissionWarning = { message in
+        controlServer?.send(.permissionWarning(message: message))
+    }
+    // T5: with the display owned by this process, a mid-session
+    // `.config` from the client can hot-switch capture instead of
+    // needing a reconnect — but only with the experimental flag on
+    // (see the panic report); without it no handler is installed
+    // and mid-session config frames are ignored, exactly as before.
+    if virtualDisplayHotSwitchEnabled, let vd = ctx.virtualDisplay {
+        server.sessionConfigHandler = { cfg in
+            let size = Self.captureSize(logicalWidth: cfg.width,
+                                        logicalHeight: cfg.height,
+                                        quality: cfg.quality)
+            if cfg.width == vd.logicalWidth && cfg.height == vd.logicalHeight {
+                // Same logical size: quality/colour flip only, no
+                // display mode change involved.
+                return (size.width, size.height, cfg.color)
+            }
+            let switched = await MainActor.run {
+                vd.switchMode(width: cfg.width, height: cfg.height, hiDPI: true)
+            }
+            guard switched else {
+                log("config: hot switch to \(cfg.width)x\(cfg.height) unavailable (outside the spike-verified presets)")
+                return nil
+            }
+            log("config: display hot-switched to \(cfg.width)x\(cfg.height); streaming \(size.width)x\(size.height)")
+            await MainActor.run { wakeDisplay() }
+            // Let WindowServer settle before the next captured frame
+            // is expected at the new shape.
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            return (size.width, size.height, cfg.color)
+        }
+    }
+    do {
+        try await server.start()
+    } catch {
+        log("session start failed: \(error)")
+        // T6b: the screen-recording refusal (boltkvm 1001) is the
+        // helper's third permission warning point.
+        let ns = error as NSError
+        if ns.domain == "boltkvm", ns.code == 1001 {
+            controlServer?.send(.permissionWarning(message: "Screen Recording permission missing; grant it to the helper app, then restart the controlled Mac's BoltKVM"))
+        }
+        // start() may have created the clipboard timer or muted the
+        // output before the capture failed; unwind both.
+        transport.close()
+        await server.stop()
+        return false
+    }
+    while !server.isDisconnected {
+        if let d = deadline, DispatchTime.now().uptimeNanoseconds >= d { break }
+        try? await Task.sleep(nanoseconds: 500_000_000)
+    }
+    // Closing the socket first stops the reader, so a mute command
+    // already queued cannot be processed after stop() restores the
+    // output.
+    transport.close()
+    await server.stop()
+    ctx.server = nil
+    server.reportLine()
+    log("session ended; accepting next client")
+    controlServer?.send(.sessionEnded)
+
+        return true
+    }
 
     public static func runServer(_ args: [String]) async {
         // A previous helper may have been killed while it had muted the local
@@ -305,6 +587,10 @@ public enum CLI {
         let codecName = argValue(args, "--codec", "prores")
         let codec: VideoCodec = codecName == "prores" ? .prores422 : (codecName == "hybrid" ? .hybrid444 : .hevc)
         let bindSpec = argValue(args, "--bind", "auto")
+        // T10：传输选择。默认 tcp（与既有部署逐字节一致，双端实测完成前
+        // QUIC 不做默认）；quic 仅 macOS 26+；auto = QUIC 可用才与 TCP 并存。
+        let transportChoice = CLI.parseTransportChoice(argValue(args, "--transport", "tcp"))
+        let advertise = args.contains("--advertise")
         let insecure = args.contains("--insecure")
         // The raw stored secret: the auth key is derived at challenge time with
         // the per-deployment salt this server offers (R-4).
@@ -336,7 +622,83 @@ public enum CLI {
                 exit(3)
             }
         }
+        // T10：广告 TXT 只装配一次（--advertise 显式开启才广播；Wi-Fi/
+        // 未知链路拒绝广播——makeAdvertisedTXT 里有裁定与日志）。广播挂在
+        // QUIC 监听上：TCP-only（默认）没有可广播的 QUIC 端点，保持现状。
+        var advertiseTXT: [String: String]?
+        if advertise {
+            if !quicTransportAvailable {
+                log("advertise: --advertise 需要 QUIC（macOS 26+）；当前传输只有 TCP，保持手动填 IP")
+            } else {
+                do {
+                    let target = try resolveBindAddress(bindSpec)
+                    if let made = makeAdvertisedTXT(bindKind: target.kind, address: target.addr,
+                                                    port: port, quic: true,
+                                                    authKey: resolveAuthKey(args),
+                                                    interfaces: gatherInterfaceSnapshots(),
+                                                    hostName: Host.current().localizedName ?? "boltkvm") {
+                        advertiseTXT = made.txt
+                        log("advertise: _boltkvm._udp 就绪（link=\(made.link.rawValue), quic=1）")
+                    }
+                } catch {
+                    log("advertise: bind 地址未就绪（\(error.localizedDescription)）；不广播")
+                }
+            }
+        }
+        let sessionSlot = SessionSlot()
         do {
+            // T10：--transport quic 走纯 QUIC 监听（不绑 TCP）。监听准备
+            //（证书/端口）沿用 TCP 的「网络没就绪就等」语义：虚拟显示保着，
+            // 每 2 s 重试。
+            if transportChoice == .quic {
+                var handle: QUICTransport.Handle?
+                var waitedForNetwork = false
+                while handle == nil {
+                    do {
+                        handle = try QUICTransport.prepareListener(port: port, bindSpec: bindSpec,
+                                                                   txtRecord: advertiseTXT)
+                    } catch {
+                        guard isTransientBindError(error) else { throw error }
+                        if !waitedForNetwork {
+                            log("network: QUIC 监听未就绪（\(error.localizedDescription)）；保留虚拟显示，每 2 s 重试")
+                            controlServer?.send(.displayOnly)
+                            waitedForNetwork = true
+                        }
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    }
+                }
+                let quicHandle = handle!
+                if waitedForNetwork { log("network: network is available again; starting to listen (QUIC)") }
+                log("listening (QUIC) on \(bindSpec):\(port) (\(seconds > 0 ? "\(Int(seconds))s total" : "forever")), auth=\(authSecret == nil ? "OFF" : "psk"); waiting for client")
+                controlServer?.send(.listening(label: "QUIC \(bindSpec)", port: Int(port), bindKind: "explicit"))
+                let deadline: UInt64? = seconds > 0
+                    ? DispatchTime.now().uptimeNanoseconds + UInt64(seconds * 1_000_000_000)
+                    : nil
+                while true {
+                    while let pending = ctx.pendingDisplay {
+                        ctx.pendingDisplay = nil
+                        await displayWorker.applyNow(pending)
+                    }
+                    if let d = deadline, DispatchTime.now().uptimeNanoseconds >= d { break }
+                    let remaining: Double = deadline.map {
+                        Double($0 - DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+                    } ?? 3600
+                    guard let qconn = try quicHandle.waitConnection(timeoutSeconds: min(1, remaining)) else {
+                        continue
+                    }
+                    log("client connected (QUIC)")
+                    controlServer?.send(.clientConnected)
+                    _ = await CLI.serveAcceptedSession(
+                        on: qconn, ctx: ctx, control: controlServer,
+                        authSecret: authSecret, args: args,
+                        width: width, height: height, codec: codec,
+                        dumpPath: dump, deadline: deadline, slot: sessionSlot)
+                    if let d = deadline, DispatchTime.now().uptimeNanoseconds >= d { break }
+                }
+                quicHandle.close()
+                controlServer?.stop()
+                exit(0)
+            }
             // The virtual display is already on screen at this point, and it is
             // owned by this process. Exiting because the port cannot be bound
             // (no Thunderbolt bridge on a headless Mac reached through UU/ARD,
@@ -391,6 +753,57 @@ public enum CLI {
                     log("bind: hybrid444 (dirty-rect LZ4 + HEVC LL) selected; dual-machine validation pending, --codec hevc/prores stays the fallback (docs/reports/2026-12-07-m3-spikes.md)")
                 }
             }
+            // T10：--transport auto = TCP（主，行为不变）+ QUIC（可用才起，
+            // 显式选项）。两个监听竞争同一个 SessionSlot：同一时刻仍只有一条
+            // 活动会话（共用一块虚拟显示），后到者等当前会话结束。
+            if transportChoice == .auto {
+                if quicTransportAvailable {
+                    if let target = try? resolveBindAddress(bindSpec) {
+                        let bindKindName = CLI.bindKindName(target.kind)
+                        log("transport: QUIC 可用（macOS 26+），auto 模式与 TCP 并存（bind kind \(bindKindName)）；--transport tcp 保持原行为")
+                    }
+                    Task { [ctx, controlServer, authSecret, args, width, height, codec, dump,
+                            deadline, sessionSlot, port, bindSpec, advertiseTXT] in
+                        // 监听准备沿用「网络没就绪就等」语义；会话串行化由
+                        // serveAcceptedSession 内的 SessionSlot 完成。
+                        var handle: QUICTransport.Handle?
+                        while handle == nil {
+                            do {
+                                handle = try QUICTransport.prepareListener(
+                                    port: port, bindSpec: bindSpec, txtRecord: advertiseTXT)
+                            } catch {
+                                guard isTransientBindError(error) else {
+                                    log("transport: QUIC 监听失败（\(error)）；auto 模式继续只提供 TCP")
+                                    return
+                                }
+                                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                            }
+                        }
+                        let h = handle!
+                        defer { h.close() }
+                        while true {
+                            let qconn: QUICTransport?
+                            do {
+                                qconn = try h.waitConnection(timeoutSeconds: 1)
+                            } catch {
+                                log("transport: QUIC accept failed (\(error)); continuing on TCP")
+                                break
+                            }
+                            if let qconn {
+                                log("client connected (QUIC, auto)")
+                                controlServer?.send(.clientConnected)
+                                _ = await CLI.serveAcceptedSession(
+                                    on: qconn, ctx: ctx, control: controlServer,
+                                    authSecret: authSecret, args: args,
+                                    width: width, height: height, codec: codec,
+                                    dumpPath: dump, deadline: deadline, slot: sessionSlot)
+                            }
+                        }
+                    }
+                } else {
+                    log("transport: QUIC 不可用（需要 macOS 26+）；auto 模式只提供 TCP")
+                }
+            }
             while true {
                 // T6b: an updateDisplay that arrived mid-session applies here,
                 // once the wire is idle again — the same place a helper
@@ -413,206 +826,11 @@ public enum CLI {
                 } else {
                     conn = try await acceptAsync(listener)
                 }
-                log("client connected")
-                controlServer?.send(.clientConnected)
-                var requested: SessionConfig?
-                if let secret = authSecret {
-                    do {
-                        requested = try authenticateServer(conn: conn, secret: secret)
-                        log("auth ok")
-                    } catch {
-                        log("auth failed: \(error); closing")
-                        conn.close()
-                        // 8 characters from a 31-symbol alphabet is ~40 bits, so guessing is already out of
-                        // reach; the pause just keeps a stuck client from spinning
-                        // the CPU and slows anyone who tries anyway.
-                        try? await Task.sleep(nanoseconds: 1_000_000_000)
-                        continue
-                    }
-                }
-                let audio = args.contains("--audio")
-                // A new client says explicitly whether it selected audio. Do
-                // not capture/send audio for an unchecked host; old clients
-                // send 0 (unspecified) and keep the legacy server-decides path.
-                let audioRequested = requested?.audioRequest != .unselected
-
-                var captureW = width
-                var captureH = height
-                // The streaming size follows the client's quality choice even
-                // when the logical resolution is unchanged: it is computed
-                // BEFORE and OUTSIDE the recreation branch below, so a client
-                // flipping quality=0/1 at one resolution gets the new backing
-                // without needing a display rebuild (T1: the old code only
-                // resized when the resolution changed, silently ignoring the
-                // quality switch).
-                if let req = requested, req.width > 0, req.height > 0, virtualDisplay != nil {
-                    let size = Self.captureSize(logicalWidth: req.width,
-                                                logicalHeight: req.height,
-                                                quality: req.quality)
-                    captureW = size.width
-                    captureH = size.height
-                }
-                if let req = requested, req.width > 0, req.height > 0,
-                   let current = virtualDisplay,
-                   current.logicalWidth != req.width || current.logicalHeight != req.height {
-                    // T5: the in-place mode switch is EXPERIMENTAL and off by
-                    // default. During the 2026-12-07 spike, automated mode
-                    // switching on macOS 27.2.1 wedged WindowServer twice and
-                    // tripped the userspace watchdog into a kernel panic (see
-                    // docs/reports/2026-12-07-vd-modeswitch-panic.md), so the
-                    // DEFAULT path stays the proven destroy-and-recreate flow
-                    // below, with its T1 privacy gates intact. Setting
-                    // BOLTKVM_VD_HOT_SWITCH=1 opts into single hot switches
-                    // (never a loop); even then only the sizes recorded in
-                    // BKVHotSwitchablePreset are attempted — 1920x1080 and
-                    // custom sizes always take the rebuild path.
-                    var switched = false
-                    if virtualDisplayHotSwitchEnabled {
-                        switched = await MainActor.run {
-                            current.switchMode(width: req.width, height: req.height, hiDPI: true)
-                        }
-                    }
-                    if switched {
-                        log("virtual display: hot-switched to \(req.width)x\(req.height) (quality \(req.quality)); streaming \(captureW)x\(captureH)")
-                        // Same reason as at startup: a mode flip without user
-                        // activity can leave the display throttled.
-                        await MainActor.run { wakeDisplay() }
-                        // Let WindowServer settle before ScreenCaptureKit looks
-                        // at the display again. Shorter than the rebuild path's
-                        // 1.2 s because the display never left the screen.
-                        try? await Task.sleep(nanoseconds: 400_000_000)
-                        // T6b: the mode flip changed logical/backing — republish.
-                        CLI.emitVirtualDisplayEvent(current, to: controlServer)
-                    } else {
-                        log("client requested \(req.width)x\(req.height) (quality \(req.quality)); recreating virtual display")
-                        let previous = virtualDisplay
-                        await MainActor.run { previous?.stop() }
-                        try? await Task.sleep(nanoseconds: 400_000_000)
-                        let made = await MainActor.run {
-                            BuiltinVirtualDisplay(name: "boltKVM-\(req.width)x\(req.height)",
-                                                  width: req.width, height: req.height, hiDPI: true)
-                        }
-                        if let made {
-                            virtualDisplay = made
-                            ctx.virtualDisplay = made
-                            installDisplayCleanup(made)
-                            made.onLost = {
-                                log("virtual display: removed by the system; exiting so the supervisor can recreate it")
-                                exit(3)
-                            }
-                            log("virtual display recreated: logical \(req.width)x\(req.height), streaming \(captureW)x\(captureH)")
-                            // T6b: republish the display event — a newer app
-                            // shows it, an older one keeps scraping the line.
-                            CLI.emitVirtualDisplayEvent(made, to: controlServer)
-                            // Same reason as at startup: a fresh display without user
-                            // activity is throttled to ~27 fps.
-                            await MainActor.run { wakeDisplay() }
-                            // Let WindowServer settle before ScreenCaptureKit looks
-                            // for the new display, otherwise it enumerates none.
-                            try? await Task.sleep(nanoseconds: 1_200_000_000)
-                        } else {
-                            // previous?.stop() above already destroyed the old
-                            // display and the rebuild failed, so there is no display
-                            // left to capture. Pushing the dead handle into
-                            // Server.start() would fail every session — or, worse,
-                            // invite a fallback onto the operator's physical screen.
-                            // Release the cleanup reference and exit: the host
-                            // watchdog restarts the helper, which rebuilds display,
-                            // port and session from scratch.
-                            log("virtual display: rebuild for \(req.width)x\(req.height) failed; exiting so the supervisor can recreate the helper")
-                            displayToRelease?.stop()
-                            displayToRelease = nil
-                            exit(3)
-                        }
-                    }
-                }
-
-                let desiredColor = requested.flatMap { $0.width > 0 ? $0.color : nil } ?? .standard
-                let preferredDisplayID: CGDirectDisplayID? = argInt(args, "--display-id", 0) != 0
-                    ? CGDirectDisplayID(argInt(args, "--display-id", 0))
-                    : virtualDisplay?.displayID
-                let server = Server(width: captureW, height: captureH, codec: codec, connection: conn,
-                            dumpPath: dump.isEmpty ? nil : dump,
-                            audioEnabled: audio && audioRequested,
-                            audioFormat: requested?.audio ?? .int16,
-                            preferredDisplayID: preferredDisplayID,
-                            allowFallbackDisplay: Self.allowsFallbackDisplay(
-                                isBuiltinVirtualDisplay: virtualDisplay != nil,
-                                preferredDisplayID: preferredDisplayID),
-                            colorMode: desiredColor,
-                            clipboardEnabled: !args.contains("--no-clipboard"),
-                            muteLocalOutput: args.contains("--local-mute")
-                                && !args.contains("--no-local-mute"),
-                            clipboardMaxItemBytes: clipboardMaxItemBytes(args),
-                            clipboardMaxTransferBytes: clipboardMaxTransferBytes(args))
-                ctx.server = server
-                // T6b: mirror the stats line and the input-permission warnings
-                // onto the control plane, from the same points that log them.
-                server.onStats = { fps, mbps, encLatMs in
-                    controlServer?.send(.stats(fps: fps, mbps: mbps, encLatMs: encLatMs))
-                }
-                server.onPermissionWarning = { message in
-                    controlServer?.send(.permissionWarning(message: message))
-                }
-                // T5: with the display owned by this process, a mid-session
-                // `.config` from the client can hot-switch capture instead of
-                // needing a reconnect — but only with the experimental flag on
-                // (see the panic report); without it no handler is installed
-                // and mid-session config frames are ignored, exactly as before.
-                if virtualDisplayHotSwitchEnabled, let vd = virtualDisplay {
-                    server.sessionConfigHandler = { cfg in
-                        let size = Self.captureSize(logicalWidth: cfg.width,
-                                                    logicalHeight: cfg.height,
-                                                    quality: cfg.quality)
-                        if cfg.width == vd.logicalWidth && cfg.height == vd.logicalHeight {
-                            // Same logical size: quality/colour flip only, no
-                            // display mode change involved.
-                            return (size.width, size.height, cfg.color)
-                        }
-                        let switched = await MainActor.run {
-                            vd.switchMode(width: cfg.width, height: cfg.height, hiDPI: true)
-                        }
-                        guard switched else {
-                            log("config: hot switch to \(cfg.width)x\(cfg.height) unavailable (outside the spike-verified presets)")
-                            return nil
-                        }
-                        log("config: display hot-switched to \(cfg.width)x\(cfg.height); streaming \(size.width)x\(size.height)")
-                        await MainActor.run { wakeDisplay() }
-                        // Let WindowServer settle before the next captured frame
-                        // is expected at the new shape.
-                        try? await Task.sleep(nanoseconds: 300_000_000)
-                        return (size.width, size.height, cfg.color)
-                    }
-                }
-                do {
-                    try await server.start()
-                } catch {
-                    log("session start failed: \(error)")
-                    // T6b: the screen-recording refusal (boltkvm 1001) is the
-                    // helper's third permission warning point.
-                    let ns = error as NSError
-                    if ns.domain == "boltkvm", ns.code == 1001 {
-                        controlServer?.send(.permissionWarning(message: "Screen Recording permission missing; grant it to the helper app, then restart the controlled Mac's BoltKVM"))
-                    }
-                    // start() may have created the clipboard timer or muted the
-                    // output before the capture failed; unwind both.
-                    conn.close()
-                    await server.stop()
-                    continue
-                }
-                while !server.isDisconnected {
-                    if let d = deadline, DispatchTime.now().uptimeNanoseconds >= d { break }
-                    try await Task.sleep(nanoseconds: 500_000_000)
-                }
-                // Closing the socket first stops the reader, so a mute command
-                // already queued cannot be processed after stop() restores the
-                // output.
-                conn.close()
-                await server.stop()
-                ctx.server = nil
-                server.reportLine()
-                log("session ended; accepting next client")
-                controlServer?.send(.sessionEnded)
+                _ = await CLI.serveAcceptedSession(
+                    on: conn, ctx: ctx, control: controlServer,
+                    authSecret: authSecret, args: args,
+                    width: width, height: height, codec: codec,
+                    dumpPath: dump, deadline: deadline, slot: sessionSlot)
                 if let d = deadline, DispatchTime.now().uptimeNanoseconds >= d { break }
             }
             listener.close()
@@ -1320,6 +1538,9 @@ public enum CLI {
     public static func runClient(_ args: [String]) async {
         let host = argValue(args, "--host", "127.0.0.1")
         let port = UInt16(argInt(args, "--port", 7474))
+        // T10：--transport tcp|quic|auto（默认 tcp）。auto 先试 QUIC，
+        // 起不来（对端不是 QUIC / 端口不通 / 非 macOS 26+）再回 TCP。
+        let transportChoice = CLI.parseTransportChoice(argValue(args, "--transport", "tcp"))
         let requested = parseRequestSize(args)
         let switchTarget = parseSwitchTarget(args)
         let switchAfterSeconds = switchTarget?.afterSeconds ?? 0
@@ -1343,13 +1564,34 @@ public enum CLI {
         var audio: AudioPlayer?
         var askedInitialMute = false
         var sawAuthOk = false
+        func makeConnection() throws -> SessionTransport {
+            switch transportChoice {
+            case .tcp:
+                return LegacyTCPTransport(try tcpConnect(host: host, port: port))
+            case .quic:
+                let t = try QUICTransport.connect(host: host, port: port)
+                log("connected to \(host):\(port) (QUIC, TLS 1.3)")
+                return t
+            case .auto:
+                if quicTransportAvailable {
+                    do {
+                        let t = try QUICTransport.connect(host: host, port: port)
+                        log("connected to \(host):\(port) (QUIC, TLS 1.3)")
+                        return t
+                    } catch {
+                        log("transport: QUIC 不可用（\(error.localizedDescription)）；回退 TCP")
+                    }
+                }
+                return LegacyTCPTransport(try tcpConnect(host: host, port: port))
+            }
+        }
         do {
-            let conn = try tcpConnect(host: host, port: port)
-            log("connected to \(host):\(port)")
+            let conn: SessionTransport = try makeConnection()
+            if conn.tcpConnection != nil { log("connected to \(host):\(port)") }
             try conn.send(timeSyncRequest())
             let decoder = VideoDecoder()
             let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(seconds * 1_000_000_000)
-            let pump = SessionPump(conn: conn, decoder: decoder)
+            let pump = SessionPump(transport: conn, decoder: decoder)
             pump.requireAuthenticatedTransport = true
             var clipboardSync: ClipboardSync?
             pump.onClipboard = { clipboardSync?.handleClipboard($0) }
@@ -1407,14 +1649,20 @@ public enum CLI {
                     audio = AudioPlayer(play: playsAudio,
                                         recordPath: audioRecord.isEmpty ? nil : audioRecord,
                                         wireFormat: fmt)
-                    installPauseOnRouteChange(audio, conn: conn)
+                    installPauseOnRouteChange(audio, transport: conn)
                 }
                 if !args.contains("--no-clipboard") {
-                    let sync = ClipboardSync(conn: conn, enabled: true,
-                                             maxItemBytes: clipboardMaxItemBytes(args),
-                                             maxTransferBytes: clipboardMaxTransferBytes(args))
-                    sync.start()
-                    clipboardSync = sync
+                    // T10：剪贴板同步仍以 TCPConnection 为底座（T11 重写时接入
+                    // QUIC）；QUIC 会话上显式停用并说明。
+                    if let tcp = conn.tcpConnection {
+                        let sync = ClipboardSync(conn: tcp, enabled: true,
+                                                 maxItemBytes: clipboardMaxItemBytes(args),
+                                                 maxTransferBytes: clipboardMaxTransferBytes(args))
+                        sync.start()
+                        clipboardSync = sync
+                    } else {
+                        log("clipboard: 剪贴板同步暂不支持 QUIC 传输；本次会话已停用")
+                    }
                 }
                 if header.payloadLength >= 9, payload.first == 1, authSentAt > 0 {
                     let t2 = payload.readInt64BE(payload.startIndex + 1)

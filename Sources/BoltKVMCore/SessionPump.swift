@@ -4,6 +4,10 @@ import Foundation
 /// report counters. Everything UI- or CLI-specific — state changes, config
 /// requests, stats formatting — is a callback, so the wire behaviour lives in
 /// one place instead of two nearly identical loops (B8).
+///
+/// T10：传输无关。TCP 会话走原单循环路径（逐字节原行为）；QUICTransport
+/// 会话走多流并发收包——四条流各一个读取线程，一条打满的 bulk/视频流不再
+/// 队头阻塞 control（audio/clipboard 的消费与 T8 探针的多流隔离同构）。
 final class SessionPump {
     /// Traffic since the previous `onWindow` call (roughly one second).
     struct Window {
@@ -44,9 +48,12 @@ final class SessionPump {
     private var keepAliveAllowed = false
 
     let decoder: VideoDecoder
-    private let conn: TCPConnection
+    /// T10：SessionTransport 而非 TCPConnection。既有 `init(conn:decoder:)`
+    /// 原样保留（GUI/CLI/测试都还在传 TCPConnection）。
+    private let transport: SessionTransport
     private(set) var lastType: PacketType?
-    /// Lifetime totals, for the caller's final report.
+    /// Lifetime totals, for the caller's final report. 多流模式下由读者线程
+    /// 在锁内更新。
     private(set) var packets = 0
     private(set) var frames = 0
     /// R-2 measurement: when the client asked for a keyframe (HEVC drop path)
@@ -56,20 +63,32 @@ final class SessionPump {
     /// lock.
     private let keyframeRequestLock = NSLock()
     private var keyframeRequestSentAt: UInt64 = 0
+    /// 多流模式的共享计数锁（packets/frames/win*/lastType）。
+    private let counterLock = NSLock()
 
     init(conn: TCPConnection, decoder: VideoDecoder) {
-        self.conn = conn
+        self.transport = conn
         self.decoder = decoder
-        // A client-side HEVC drop (decode queue full / decode failure) leaves
-        // the reference chain broken until the next IDR (~1 s of artefacts).
-        // VideoDecoder rate-limits the decision; here we only forward it as a
-        // `requestKeyframe` command once the session is encrypted. Old servers
-        // ignore the unknown command byte, so this stays version-safe.
+        installDecoderKeyframeHook()
+    }
+
+    init(transport: SessionTransport, decoder: VideoDecoder) {
+        self.transport = transport
+        self.decoder = decoder
+        installDecoderKeyframeHook()
+    }
+
+    /// A client-side HEVC drop (decode queue full / decode failure) leaves
+    /// the reference chain broken until the next IDR (~1 s of artefacts).
+    /// VideoDecoder rate-limits the decision; here we only forward it as a
+    /// `requestKeyframe` command once the session is encrypted. Old servers
+    /// ignore the unknown command byte, so this stays version-safe.
+    private func installDecoderKeyframeHook() {
         decoder.onRequestKeyframe = { [weak self] in
-            guard let self, self.conn.hasSessionCipher else { return }
+            guard let self, self.transport.hasSessionCipher else { return }
             do {
-                try self.conn.send(packet(type: .command,
-                                          payload: Data([RemoteAction.requestKeyframe.rawValue])))
+                try self.transport.send(packet(type: .command,
+                                               payload: Data([RemoteAction.requestKeyframe.rawValue])))
                 self.keyframeRequestLock.lock()
                 self.keyframeRequestSentAt = DispatchTime.now().uptimeNanoseconds
                 self.keyframeRequestLock.unlock()
@@ -101,82 +120,31 @@ final class SessionPump {
         // session would look dead to a read timeout.
         let ping = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "boltkvm.clock.ping"))
         ping.schedule(deadline: .now() + 3, repeating: 3)
-        ping.setEventHandler { [weak self, conn] in
+        ping.setEventHandler { [weak self, transport] in
             // The handshake swaps ciphers; a ping sealed with the old key is
             // rejected by the peer and tears down a valid session.
             guard self?.allowsKeepAlive == true else { return }
-            _ = try? conn.send(timeSyncRequest())
+            _ = try? transport.send(timeSyncRequest())
         }
         ping.resume()
         defer { ping.cancel() }
+
+        // QUIC 会话（无 TCP 底座）走多流并发收包；TCP 会话保持原单循环，
+        // 行为与 T10 之前完全一致。
+        if transport.tcpConnection == nil {
+            return try runMultiStream(deadline: deadline)
+        }
 
         var winPackets = 0, winFrames = 0, winBytes = 0
         var last = DispatchTime.now().uptimeNanoseconds
         var lastLong = last
         while true {
             if let deadline, DispatchTime.now() >= deadline { return }
-            let (header, payload) = try conn.recvFrame()
-            lastType = header.type
-            packets += 1
-            winPackets += 1
-            winBytes += payload.count
-            switch header.type {
-            case .command, .input, .config, .authExchange, .authResponse, .heartbeat, .unknown:
-                break  // client never receives these, needs no action, or predates us
-            case .authChallenge:
-                try onChallenge?(payload)
-            case .authOk:
-                try onAuthOk?(header, payload)
-                authenticated = true
-            case .format:
-                try requireSession()
-                if let f = StreamFormat.decode(payload) {
-                    try decoder.configure(f)
-                    onFormat?(f)
-                }
-            case .frame:
-                try requireSession()
-                frames += 1
-                winFrames += 1
-                noteKeyframeArrival(header)
-                decoder.decode(payload, ptsMicros: header.ptsMicros)
-            case .tileFrame:
-                // T9 hybrid 4:4:4: lossless dirty-rect patches. The decoder
-                // drops them unless a hybrid444 format packet was configured
-                // (the wire contract: tiles only exist on negotiated
-                // sessions), so a non-hybrid session that somehow received
-                // type 17 cannot touch the screen. This case exists because
-                // PacketType gained an enum member and the switch must stay
-                // exhaustive — the pump adds no logic of its own beyond the
-                // session gate.
-                try requireSession()
-                decoder.handleTileFrame(payload: payload, ptsMicros: header.ptsMicros)
-            case .audio:
-                try requireSession()
-                onAudio?(payload)
-            case .clipboard:
-                try requireSession()
-                onClipboard?(payload)
-            case .fileTransfer:
-                try requireSession()
-                onFileTransfer?(payload)
-            case .notice:
-                if let text = String(data: payload, encoding: .utf8), !text.isEmpty {
-                    onNotice?(text)
-                }
-            case .cursor:
-                // T7: only after the session is sealed, like every other
-                // server→client content packet. A payload that fails the
-                // CursorPacket validation (oversized dimensions, length
-                // mismatch) is dropped silently — an old-style forged or
-                // corrupt frame must not disturb the session.
-                try requireSession()
-                if let cursorPacket = CursorPacket.decode(payload) {
-                    onCursor?(cursorPacket)
-                }
-            case .timeSync:
-                handleTimeSync(header, payload, decoder: decoder)
-            }
+            let (header, payload) = try transport.recvFrame()
+            // 计数（packets/lastType/窗口总量）统一在 handleFrame 的锁内做，
+            // TCP 与 QUIC 两条路径口径一致。
+            try handleFrame(header, payload,
+                            window: &winPackets, winFrames: &winFrames, winBytes: &winBytes)
             let now = DispatchTime.now().uptimeNanoseconds
             if now - last >= 1_000_000_000 {
                 onWindow?(Window(packets: winPackets, frames: winFrames,
@@ -191,11 +159,195 @@ final class SessionPump {
         }
     }
 
+    /// QUIC 多流并发收包。握手阶段（onChallenge/onAuthOk 的驱动）仍由本线程
+    /// 的归并读完成——认证帧全在 control 流上，握手路径与 TCP 逐字节一致；
+    /// authOk 处理完之后才放四路读者并行，之后按 StreamClass 过滤消费归并
+    /// 队列：bulk 打满不再拖住 audio/control 的处理（T8 多流隔离的意义所在）。
+    private func runMultiStream(deadline: DispatchTime?) throws {
+        var firstError: Error?
+        // 阶段一：握手（归并读；此刻线上只有 control 帧）。测试驱动的裸
+        // pump（requireAuthenticatedTransport == false）没有握手，直接进
+        // 阶段二，避免等一个不会来的 authOk。
+        if requireAuthenticatedTransport {
+            while !isAuthenticated {
+                if let deadline, DispatchTime.now() >= deadline { return }
+                let (header, payload) = try transport.recvFrame()
+                var w = 0; var f = 0; var b = 0
+                try handleFrame(header, payload, window: &w, winFrames: &f, winBytes: &b)
+            }
+            // allowKeepAlive 在 onAuthOk 回调里被调用；这里再兜底一次，保证
+            // 认证完成时间同步 ping 一定放行。
+            allowKeepAlive()
+        }
+
+        // 阶段二：四路读者并行。
+        let group = DispatchGroup()
+        let errorLock = NSLock()
+        let classes = StreamClass.allCases
+        for cls in classes {
+            group.enter()
+            DispatchQueue.global(qos: cls == .video || cls == .control ? .userInitiated : .utility).async {
+                [weak self] in
+                defer { group.leave() }
+                guard let self else { return }
+                while true {
+                    do {
+                        let (header, payload) = try self.transport.recvFrame(from: cls)
+                        var w = 0; var f = 0; var b = 0
+                        try self.handleFrame(header, payload,
+                                             window: &w, winFrames: &f, winBytes: &b)
+                    } catch {
+                        // 断线（对端关闭/close/超时）结束这条读者；记住第一个
+                        // 错误作为 run() 的抛出值。deadline 到点走的是上面的
+                        // close-then-return，不经过这里。
+                        errorLock.lock()
+                        if firstError == nil { firstError = error }
+                        errorLock.unlock()
+                        return
+                    }
+                }
+            }
+        }
+
+        // 窗口统计从循环搬到这里：多流模式下 1 s 定时器汇总共享计数。
+        var last = DispatchTime.now().uptimeNanoseconds
+        var lastLong = last
+        while true {
+            if let deadline, DispatchTime.now() >= deadline {
+                // 与 TCP 路径同语义：到点正常返回，先关传输好让读者收场。
+                transport.close()
+                _ = group.wait(timeout: .now() + 5)
+                return
+            }
+            let waitResult = group.wait(timeout: .now() + 0.2)
+            if waitResult == .success { break }
+            let now = DispatchTime.now().uptimeNanoseconds
+            if now - last >= 1_000_000_000 {
+                let (wp, wf, wb) = takeWindowCounters()
+                onWindow?(Window(packets: wp, frames: wf, bytes: wb, seconds: Double(now - last) / 1e9))
+                last = now
+            }
+            if now - lastLong >= 60_000_000_000 {
+                lastLong = now
+                counterLock.lock()
+                let (p, f) = (packets, frames)
+                counterLock.unlock()
+                onLongWindow?(p, f)
+            }
+        }
+        errorLock.lock()
+        let err = firstError
+        errorLock.unlock()
+        if let err {
+            // ECONNRESET（对端正常关闭/close）与 TCP 单循环的收场一致：抛出，
+            // 由调用方判型。
+            throw err
+        }
+    }
+
+    private func takeWindowCounters() -> (packets: Int, frames: Int, bytes: Int) {
+        counterLock.lock()
+        defer { counterLock.unlock() }
+        let p = winPacketsTotal
+        let f = winFramesTotal
+        let b = winBytesTotal
+        winPacketsTotal = 0
+        winFramesTotal = 0
+        winBytesTotal = 0
+        return (p, f, b)
+    }
+    private var winPacketsTotal = 0
+    private var winFramesTotal = 0
+    private var winBytesTotal = 0
+
+    /// 包类型分派：TCP 单循环与 QUIC 多流读者共用。流的等级由发送端路由
+    /// 决定（format/frame/tileFrame 同在 video 流上保持 T9 线序），这里不再
+    /// 校验等级——等级错了也只是语义错序，帧本身仍被完整校验/解密。
+    private func handleFrame(_ header: PacketHeader, _ payload: Data,
+                             window: inout Int, winFrames: inout Int, winBytes: inout Int) throws {
+        counterLock.lock()
+        lastType = header.type
+        packets += 1
+        winPacketsTotal += 1
+        winBytesTotal += payload.count
+        counterLock.unlock()
+        window += 1
+        winBytes += payload.count
+        switch header.type {
+        case .command, .input, .config, .authExchange, .authResponse, .heartbeat, .unknown:
+            break  // client never receives these, needs no action, or predates us
+        case .authChallenge:
+            try onChallenge?(payload)
+        case .authOk:
+            try onAuthOk?(header, payload)
+            counterLock.lock()
+            authenticated = true
+            counterLock.unlock()
+        case .format:
+            try requireSession()
+            if let f = StreamFormat.decode(payload) {
+                try decoder.configure(f)
+                onFormat?(f)
+            }
+        case .frame:
+            try requireSession()
+            counterLock.lock()
+            frames += 1
+            winFramesTotal += 1
+            counterLock.unlock()
+            winFrames += 1
+            noteKeyframeArrival(header)
+            decoder.decode(payload, ptsMicros: header.ptsMicros)
+        case .tileFrame:
+            // T9 hybrid 4:4:4: lossless dirty-rect patches. The decoder
+            // drops them unless a hybrid444 format packet was configured
+            // (the wire contract: tiles only exist on negotiated
+            // sessions), so a non-hybrid session that somehow received
+            // type 17 cannot touch the screen. This case exists because
+            // PacketType gained an enum member and the switch must stay
+            // exhaustive — the pump adds no logic of its own beyond the
+            // session gate.
+            try requireSession()
+            decoder.handleTileFrame(payload: payload, ptsMicros: header.ptsMicros)
+        case .audio:
+            try requireSession()
+            onAudio?(payload)
+        case .clipboard:
+            try requireSession()
+            onClipboard?(payload)
+        case .fileTransfer:
+            try requireSession()
+            onFileTransfer?(payload)
+        case .notice:
+            if let text = String(data: payload, encoding: .utf8), !text.isEmpty {
+                onNotice?(text)
+            }
+        case .cursor:
+            // T7: only after the session is sealed, like every other
+            // server→client content packet. A payload that fails the
+            // CursorPacket validation (oversized dimensions, length
+            // mismatch) is dropped silently — an old-style forged or
+            // corrupt frame must not disturb the session.
+            try requireSession()
+            if let cursorPacket = CursorPacket.decode(payload) {
+                onCursor?(cursorPacket)
+            }
+        case .timeSync:
+            handleTimeSync(header, payload, decoder: decoder)
+        }
+    }
+
     /// Called after the client has installed its session ciphers.
     func allowKeepAlive() {
         keepAliveLock.lock()
         keepAliveAllowed = true
         keepAliveLock.unlock()
+    }
+
+    private var isAuthenticated: Bool {
+        counterLock.lock()
+        defer { counterLock.unlock() }
+        return authenticated
     }
 
     private var allowsKeepAlive: Bool {
@@ -206,6 +358,9 @@ final class SessionPump {
 
     private func requireSession() throws {
         guard requireAuthenticatedTransport else { return }
-        guard authenticated, conn.hasSessionCipher else { throw POSIXError(.EPROTO) }
+        counterLock.lock()
+        let ok = authenticated
+        counterLock.unlock()
+        guard ok, transport.hasSessionCipher else { throw POSIXError(.EPROTO) }
     }
 }

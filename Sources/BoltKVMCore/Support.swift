@@ -78,13 +78,19 @@ func usage() -> Never {
       boltkvm server [--width 3840] [--height 2160] [--port 7474] [--seconds 0]
                      [--virtual-display builtin|external] [--virtual-display-size WxH]
                      [--bind auto|<ipv4>] [--codec prores|hevc|hybrid] [--key <psk>|--insecure]
+                     [--transport tcp|quic|auto] [--advertise]
                      #   --bind auto：bridge* 雷雳优先，无桥回退有线以太网 en*（非 Wi-Fi）
+                     #   --transport 默认 tcp（与既有部署逐字节一致）；quic 仅 macOS 26+，
+                     #   auto = QUIC 可用且对端广播支持才用，否则回 TCP（双端实测前默认不变）
+                     #   --advertise：显式开启才经 Bonjour 广播（_boltkvm._udp，带链路类型；
+                     #   Wi-Fi/未知链路不广播；需要 QUIC 监听）
                      [--audio]   # 默认不传音频；加 --audio 才采集并转发
                      [--local-mute]  # 显式静音被控端输出（默认只暂停媒体）
 
     client:
       boltkvm client [--host <mini>] [--port 7474] [--seconds 20] [--render] [--switch-mode]
                      [--input] [--reconnect] [--key <psk>] [--request-size WxH] [--request-quality 0|1]
+                     [--transport tcp|quic|auto]   # 默认 tcp；auto 先试 QUIC 再回 TCP
                      [--audio] [--audio-record <path>]   # 播放 / 落盘被控端音频
                      [--lock-on-exit]   # 退出时让被控端锁屏（默认不发锁屏命令）
                      [--remote-action N]   # 握手后发一条 command（验证：4=切左空间 5=切右空间）
@@ -176,7 +182,7 @@ enum CachedServerAuth {
 /// cannot be persisted) keep the legacy shape — it is the only derivation both
 /// ends can agree on there, and no per-deployment salt exists to downgrade from.
 @discardableResult
-func authenticateServer(conn: TCPConnection, secret: String,
+func authenticateServer(conn: SessionTransport, secret: String,
                         timeoutSeconds: Int = 5,
                         allowLegacySalt: Bool = allowLegacySaltFromEnvironment) throws -> SessionConfig? {
     let nonce = try secureRandomNonce()
@@ -207,14 +213,10 @@ func authenticateServer(conn: TCPConnection, secret: String,
     defer { conn.setRecvTimeout(TCPConnection.sessionRecvTimeout) }
     let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeoutSeconds) * 1_000_000_000
     while DispatchTime.now().uptimeNanoseconds < deadline {
-        let hd = try conn.recvExact(HEADER_SIZE)
-        guard let h = PacketHeader.decode(hd) else { throw POSIXError(.EBADMSG) }
-        // This read is before authentication; do not let a 20-byte header make
-        // the server allocate gigabytes (the listener has a backlog of one).
-        guard h.payloadLength <= UInt32(TCPConnection.maxPayload) else {
-            throw POSIXError(.EBADMSG)
-        }
-        let payload = try conn.recvExact(Int(h.payloadLength))
+        // 握手帧都是明文帧，recvFrame 即等价的「读头 + 读体」；坏魔数与
+        // 超长 payload 在每个传输实现里都以 EBADMSG 拒绝（T10 前这两条
+        // 检查在这里手写，现在由 recvFrame 的共同语义覆盖）。
+        let (h, payload) = try conn.recvFrame()
         if h.type == .authResponse {
             var matched: (key: Data, label: String, transportSalt: Data)?
             for candidate in expected where authMACMatches(candidate.3, payload) {
@@ -252,7 +254,7 @@ func authenticateServer(conn: TCPConnection, secret: String,
 /// After `authOk` the client may immediately start an X25519 exchange (new
 /// clients do, old ones go straight to `config` or stay silent). Both paths are
 /// handled here so the caller only sees the resulting session.
-private func awaitClientUpgrade(conn: TCPConnection, key: Data, nonce: Data) throws -> SessionConfig? {
+private func awaitClientUpgrade(conn: SessionTransport, key: Data, nonce: Data) throws -> SessionConfig? {
     // Same 2 s budget as the client's wait for the reply: if we gave up earlier
     // we would start the session while the client still expects an authExchange
     // reply, and that packet would arrive as garbage mid-stream.
@@ -277,7 +279,7 @@ private func awaitClientUpgrade(conn: TCPConnection, key: Data, nonce: Data) thr
     return head.type == .config ? SessionConfig.decode(body) : nil
 }
 
-private extension TCPConnection {
+private extension SessionTransport {
     /// Reads at most one config frame, then restores the timeout.
     func nextConfig() throws -> SessionConfig? {
         guard waitReadable(seconds: 1) else { return nil }
@@ -292,7 +294,7 @@ private extension TCPConnection {
 /// Server half of the X25519 exchange: reply with our public key using the
 /// PSK-derived cipher, then switch both directions to keys that also depend on
 /// the shared secret.
-private func finishKeyExchange(conn: TCPConnection, key: Data, nonce: Data,
+private func finishKeyExchange(conn: SessionTransport, key: Data, nonce: Data,
                                peerPublic: Data) throws -> Bool {
     let pair = Curve25519.KeyAgreement.PrivateKey()
     let peer = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerPublic)
@@ -305,7 +307,7 @@ private func finishKeyExchange(conn: TCPConnection, key: Data, nonce: Data,
     return true
 }
 
-private func installSessionKeys(conn: TCPConnection, psk: Data, nonce: Data, extra: Data,
+private func installSessionKeys(conn: SessionTransport, psk: Data, nonce: Data, extra: Data,
                                 client: Bool) {
     let keys = deriveSessionKeys(psk: psk, nonce: nonce, extra: extra)
     // Both roles install at the same protocol point, but each direction has its
@@ -318,7 +320,7 @@ private func installSessionKeys(conn: TCPConnection, psk: Data, nonce: Data, ext
 /// Installs the session ciphers once the server confirms auth. Both sides set
 /// them at the same point (right after authOk), which keeps the nonce counters
 /// aligned in each direction. `nonce` is the same transport salt the MAC used.
-func enableClientEncryption(conn: TCPConnection, nonce: Data, key: Data,
+func enableClientEncryption(conn: SessionTransport, nonce: Data, key: Data,
                             forwardSecrecy: Bool = false) throws {
     let keys = deriveSessionKeys(psk: key, nonce: nonce)
     conn.setSessionCiphers(send: SessionCipher(key: keys.c2s),
@@ -350,7 +352,7 @@ func enableClientEncryption(conn: TCPConnection, nonce: Data, key: Data,
 /// legacy server (32-byte challenge) or when this client must mimic an old
 /// peer, the whole payload is what pre-0.17 code used, so both sides still
 /// agree. `secret == nil` resolves from the usual CLI sources.
-func respondToAuthChallenge(conn: TCPConnection, payload: Data,
+func respondToAuthChallenge(conn: SessionTransport, payload: Data,
                             secret: String?) throws -> (key: Data, transportSalt: Data) {
     guard let parsed = parseAuthChallenge(payload) else {
         throw POSIXError(.EPROTO)
