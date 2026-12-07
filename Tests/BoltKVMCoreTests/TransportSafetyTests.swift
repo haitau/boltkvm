@@ -262,4 +262,229 @@ final class TransportSafetyTests: XCTestCase {
         conn.close()
         peer.close()
     }
+
+    // MARK: - T4: fd-reuse-safe close + split-input frame send
+
+    /// T4: hammers close() against in-flight I/O. Every round builds a fresh
+    /// socketpair whose frames are tagged with the round number; several
+    /// senders write continuously (so at close time some are blocked or
+    /// mid-syscall inside `send`, through both the legacy and the new split
+    /// send path), a reader drains and validates every frame, and a poller
+    /// sits in `waitReadable`. With the old close(), the descriptor was closed
+    /// underneath them, and once the next round reused the same fd numbers a
+    /// stray write landed on the new pair — visible here as a corrupted frame
+    /// (EBADMSG) or a foreign round tag. With the T4 close(), every syscall
+    /// runs on a descriptor that is still valid (EPIPE/ECONNRESET afterwards;
+    /// EBADF only via the guarded entry check), and the reader only ever sees
+    /// frames of its own round. Which of the two fd numbers is "hot" is
+    /// alternated per round so both reuse directions are exercised (a stale
+    /// write into the reading half's buffer is visible, one into the writing
+    /// half's receive buffer is not).
+    func testConcurrentCloseDoesNotMisrouteFDWrites() throws {
+        let rounds = 200
+        let sendersPerRound = 3
+        let maxSendsPerSender: UInt32 = 2000
+        nonisolated(unsafe) var corruptRounds = 0
+        nonisolated(unsafe) var hungRounds = 0
+
+        for round in 0..<rounds {
+            let pair = makePair()
+            let hot = round % 2 == 0 ? pair.0 : pair.1
+            let cold = round % 2 == 0 ? pair.1 : pair.0
+            nonisolated(unsafe) var corrupt = false
+            let sendersDone = DispatchSemaphore(value: 0)
+            let readerDone = DispatchSemaphore(value: 0)
+            let pollerDone = DispatchSemaphore(value: 0)
+
+            // Reader: validate every complete frame carries this round's tag;
+            // the EOF (ECONNRESET) that the shutdown produces ends the loop.
+            DispatchQueue.global().async {
+                do {
+                    while true {
+                        let (head, body) = try cold.recvFrame()
+                        let tag = (UInt32(body[0]) << 16) | (UInt32(body[1]) << 8) | UInt32(body[2])
+                        if head.type != .input || body.count != 8 || tag != UInt32(round) {
+                            corrupt = true
+                            break
+                        }
+                    }
+                } catch {
+                    // ECONNRESET = the shutdown woke us (normal end). A bad
+                    // magic/length means bytes from a foreign descriptor
+                    // desynced the stream — that is the mis-route we hunt.
+                    if (error as? POSIXError)?.code == .EBADMSG { corrupt = true }
+                }
+                readerDone.signal()
+            }
+
+            // Senders: write until an error (EPIPE/ECONNRESET/EBADF after
+            // close) or the cap, so they are inside send() when close fires.
+            for s in 0..<sendersPerRound {
+                DispatchQueue.global().async {
+                    var seq: UInt32 = 0
+                    while seq < maxSendsPerSender {
+                        var body = Data([UInt8((round >> 16) & 0xff), UInt8((round >> 8) & 0xff),
+                                         UInt8(round & 0xff), UInt8(seq & 0xff)])
+                        body.append(contentsOf: [UInt8(s), 0x55, 0xAA, 0x21])   // 8-byte payload
+                        let head = PacketHeader(type: .input, flags: 0, ptsMicros: 0,
+                                                payloadLength: UInt32(body.count))
+                        do {
+                            // Alternate the legacy and the T4 split-input path
+                            // so both are exercised under the close race.
+                            if seq % 2 == 0 {
+                                try hot.send(packet(type: .input, flags: 0, ptsMicros: 0, payload: body))
+                            } else {
+                                try hot.send(header: head, payload: body)
+                            }
+                        } catch {
+                            break
+                        }
+                        seq += 1
+                    }
+                    sendersDone.signal()
+                }
+            }
+
+            // Poller: must be woken by the shutdown, not wait out the timeout.
+            DispatchQueue.global().async {
+                _ = hot.waitReadable(seconds: 5)
+                pollerDone.signal()
+            }
+
+            // Vary the lead time so close lands in different interleavings;
+            // the pair's buffer fills fast, so blocked senders are the norm.
+            usleep(useconds_t(100 + (round % 25) * 120))
+            hot.close()
+
+            // Every thread must finish promptly: a close() that fails to wake
+            // blocked I/O shows up here as a timeout instead of a crash.
+            let sOK = sendersDone.wait(timeout: .now() + 10) == .success
+            let rOK = readerDone.wait(timeout: .now() + 10) == .success
+            let pOK = pollerDone.wait(timeout: .now() + 10) == .success
+            if !(sOK && rOK && pOK) { hungRounds += 1 }
+            if corrupt { corruptRounds += 1 }
+            // Odd rounds skip the explicit closes for one/both ends so the
+            // deinit backstop runs instead; both paths must behave.
+            cold.close()
+            if round % 2 == 0 { hot.close() }
+        }
+
+        XCTAssertEqual(hungRounds, 0, "rounds where close() failed to wake blocked I/O")
+        XCTAssertEqual(corruptRounds, 0, "rounds where a write landed on a reused descriptor")
+    }
+
+    /// T4: `seal(header:body:)` must be byte-identical on the wire to the
+    /// pre-T4 `seal(packet(...))` — same sealed header (FLAG_ENCRYPTED, length
+    /// = body + 16), same counter nonce, ciphertext then tag — so a v0.18.0
+    /// peer cannot tell the paths apart. Two fresh ciphers on the same key both
+    /// start at nonce 0, which makes the two encryptions directly comparable.
+    func testSendHeaderPayloadMatchesLegacyWireBytes() throws {
+        let key = SymmetricKey(size: .bits256)
+        let payload = Data((0..<2000).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ 7) })
+        let header = PacketHeader(type: .frame, flags: 1, ptsMicros: 1_234_567,
+                                  payloadLength: UInt32(payload.count))
+        let frame = packet(type: .frame, flags: 1, ptsMicros: 1_234_567, payload: payload)
+
+        let legacy = SessionCipher(key: key).seal(frame)
+        let split = SessionCipher(key: key).seal(header: header.encode(), body: payload)
+        XCTAssertEqual(split.header.count, HEADER_SIZE)
+        XCTAssertEqual(split.ciphertext.count, payload.count)
+        XCTAssertEqual(split.tag.count, 16)
+        XCTAssertEqual(split.header[6] & FLAG_ENCRYPTED, FLAG_ENCRYPTED)
+        XCTAssertEqual(split.header.readUInt32BE(8), UInt32(payload.count + 16))
+        // And the joined pieces are exactly what the legacy path put on the wire.
+        XCTAssertEqual(split.header + split.ciphertext + split.tag, legacy)
+    }
+
+    /// T4: the split-input send path round-trips through `recvFrame` both
+    /// encrypted (peer decrypts the exact payload, header fields intact) and
+    /// plaintext (raw header+payload, no cipher installed).
+    func testSendHeaderPayloadRoundTripsEncryptedAndPlaintext() throws {
+        let key = SymmetricKey(size: .bits256)
+        let payload = Data((0..<3000).map { UInt8(truncatingIfNeeded: $0 &+ 1) })
+
+        let (sender, receiver) = makePair()
+        sender.setSessionCiphers(send: SessionCipher(key: key), recv: nil)
+        receiver.setSessionCiphers(send: nil, recv: SessionCipher(key: key))
+        try sender.send(header: PacketHeader(type: .frame, flags: 1, ptsMicros: 42,
+                                             payloadLength: UInt32(payload.count)),
+                        payload: payload)
+        let (head, body) = try receiver.recvFrame()
+        XCTAssertEqual(head.type, .frame)
+        // The wire header carries the application flags plus FLAG_ENCRYPTED —
+        // exactly what the legacy path put there.
+        XCTAssertEqual(head.flags, 1 | FLAG_ENCRYPTED)
+        XCTAssertEqual(head.ptsMicros, 42)
+        XCTAssertEqual(body, payload)
+        sender.close()
+        receiver.close()
+
+        let (s2, r2) = makePair()
+        try s2.send(header: PacketHeader(type: .input, flags: 0, ptsMicros: 7, payloadLength: 2),
+                    payload: Data([9, 8]))
+        let (h2, b2) = try r2.recvFrame()
+        XCTAssertEqual(h2.type, .input)
+        XCTAssertEqual(h2.ptsMicros, 7)
+        XCTAssertEqual(b2, Data([9, 8]))
+        s2.close()
+        r2.close()
+    }
+
+    /// Same guarantee as `testConcurrentSendersKeepNonceOrder`, exercised
+    /// through the T4 split-input path: sealing happens under `sendLock` there
+    /// too, so nonce order must still equal wire order under concurrent
+    /// senders, and the peer must decrypt every frame.
+    func testConcurrentFrameSendersKeepNonceOrder() throws {
+        let (sender, receiver) = makePair()
+        let key = SymmetricKey(size: .bits256)
+        sender.setSessionCiphers(send: SessionCipher(key: key), recv: nil)
+        receiver.setSessionCiphers(send: nil, recv: SessionCipher(key: key))
+
+        let threads = 6
+        let perThread = 50
+        let total = threads * perThread
+        let bodySize = 4
+
+        let finished = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var payloads = Set<Data>()
+        nonisolated(unsafe) var readError: Error?
+
+        DispatchQueue.global().async {
+            for _ in 0..<total {
+                do {
+                    let (head, body) = try receiver.recvFrame()
+                    if head.type != .frame || body.count != bodySize {
+                        readError = POSIXError(.EBADMSG)
+                        break
+                    }
+                    payloads.insert(body)
+                } catch {
+                    readError = error
+                    break
+                }
+            }
+            finished.signal()
+        }
+
+        DispatchQueue.concurrentPerform(iterations: threads) { t in
+            for i in 0..<perThread {
+                let n = t * perThread + i
+                var body = Data(count: bodySize)
+                body[0] = UInt8(n >> 24)
+                body[1] = UInt8((n >> 16) & 0xff)
+                body[2] = UInt8((n >> 8) & 0xff)
+                body[3] = UInt8(n & 0xff)
+                try? sender.send(header: PacketHeader(type: .frame, flags: 1, ptsMicros: 0,
+                                                      payloadLength: UInt32(bodySize)),
+                                 payload: body)
+            }
+        }
+
+        XCTAssertEqual(finished.wait(timeout: .now() + 30), .success,
+                       "reader timed out; split-path concurrent sends deadlocked or reordered")
+        XCTAssertNil(readError, "reader failed: \(String(describing: readError))")
+        XCTAssertEqual(payloads.count, total, "duplicate payloads: a nonce was reused")
+        sender.close()
+        receiver.close()
+    }
 }

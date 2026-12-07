@@ -585,6 +585,32 @@ final class SessionCipher {
         return out
     }
 
+    /// Split-input variant of `seal(_:)` for the frame fast path (T4): encrypts
+    /// `body` directly and returns the three wire pieces separately, so a large
+    /// frame never has to exist as `header + payload` or
+    /// `header + ciphertext + tag` on the way out. Written back-to-back, the
+    /// pieces are byte-identical to what `seal(packet(...))` produced: the
+    /// header carries FLAG_ENCRYPTED and the sealed length (body + 16) exactly
+    /// as before, the nonce is the same per-frame counter, and the tag is last.
+    /// Peers as old as v0.18.0 therefore cannot tell the paths apart.
+    /// Callers must hold `TCPConnection.sendLock` across this call and the
+    /// write, so the counter advances in wire order exactly like `seal(_:)`.
+    func seal(header plainHeader: Data, body: Data) -> (header: Data, ciphertext: Data, tag: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard plainHeader.count >= HEADER_SIZE else {
+            // Mirrors `seal(_:)`'s short-frame passthrough: undecorable input
+            // goes out unchanged rather than crashing the send path.
+            return (plainHeader, body, Data())
+        }
+        var hdr = plainHeader
+        hdr[6] |= FLAG_ENCRYPTED
+        let newLength = UInt32(body.count + 16)
+        hdr.replaceSubrange(8..<12, with: withUnsafeBytes(of: newLength.bigEndian) { Data($0) })
+        let sealed = try! ChaChaPoly.seal(body, using: key, nonce: nextNonce(), authenticating: hdr)
+        return (hdr, sealed.ciphertext, sealed.tag)
+    }
+
     func open(header: Data, body: Data) throws -> Data {
         lock.lock()
         defer { lock.unlock() }
@@ -603,6 +629,13 @@ final class TCPConnection: @unchecked Sendable {
         self.fd = fd
         var one: Int32 = 1
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+        // T4: sends that race close() now finish on the still-valid descriptor
+        // and return EPIPE — which by default also raises SIGPIPE and kills
+        // the process. The server helper ignores SIGPIPE globally, but the GUI
+        // controller does not, so the socket itself says "no signal": callers
+        // get the POSIX error instead, in every embedder. Darwin-specific
+        // option (Linux would use send(2)'s MSG_NOSIGNAL).
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         // A client that stops reading must not pin a sender thread (and the
         // frames queued behind it) forever; 2 s is ~1000x the time a 200 KB
         // frame needs on the bridge.
@@ -620,32 +653,111 @@ final class TCPConnection: @unchecked Sendable {
     /// protocol point (right after authOk) so the nonce counters stay aligned.
     var outCipher: SessionCipher?
     var inCipher: SessionCipher?
+    /// fd lifecycle (T4), all guarded by `closeLock`:
+    /// - `closed`  set once by the first close(); no new I/O may start on `fd`
+    ///   after it.
+    /// - `activeIO` how many threads are currently inside send/recv/poll on
+    ///   `fd`. The descriptor is closed only once this drains to zero, so a
+    ///   concurrent `Darwin.close` can never invalidate a descriptor another
+    ///   thread is about to use — the classic fd-reuse race in which the
+    ///   kernel hands the same number to the next connection and a stray
+    ///   write lands on the wrong socket.
+    /// - `fdClosed` guards the single actual `Darwin.close(fd)`; `deinit`
+    ///   closes as a backstop when the object is dropped without close().
     private var closed = false
+    private var fdClosed = false
+    private var activeIO = 0
     private let closeLock = NSLock()
 
+    /// Enters an I/O section on `fd`: false when the connection is closed, in
+    /// which case the caller must not touch the descriptor at all (it throws
+    /// EBADF / returns false instead, matching what the old close-after-use
+    /// produced, minus the race). `closeLock` is held only for this check —
+    /// never across a blocking syscall.
+    private func beginIO() -> Bool {
+        closeLock.lock()
+        defer { closeLock.unlock() }
+        guard !closed, !fdClosed else { return false }
+        activeIO += 1
+        return true
+    }
+
+    /// Leaves an I/O section. The last thread out after close() performs the
+    /// actual `Darwin.close(fd)`.
+    private func endIO() {
+        closeLock.lock()
+        activeIO -= 1
+        closeFDIfDrainedLocked()
+        closeLock.unlock()
+    }
+
+    /// Performs the one and only close(2) once close() has been requested and
+    /// no I/O is active. closeLock must be held.
+    private func closeFDIfDrainedLocked() {
+        guard closed, !fdClosed, activeIO == 0 else { return }
+        fdClosed = true
+        Darwin.close(fd)
+    }
+
     func send(_ data: Data) throws {
+        guard beginIO() else { throw POSIXError(.EBADF) }
+        defer { endIO() }
         // Sealing must happen under the same lock as the write: encrypting
         // outside it lets two senders number the frames in one order and write
         // them in another, which the peer rejects as a bad MAC.
         sendLock.lock()
         defer { sendLock.unlock() }
         let wire = outCipher.map { $0.seal(data) } ?? data
-        try wire.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-            guard let base = raw.baseAddress else { return }
-            var sent = 0
-            var stalls = 0
-            while sent < raw.count {
-                let n = Darwin.send(fd, base.advanced(by: sent), raw.count - sent, 0)
-                if n > 0 { sent += n; stalls = 0; continue }
-                if n < 0 && errno == EINTR { continue }
-                if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    // SO_SNDTIMEO fired: the peer is not draining. Give it one
-                    // more window, then fail the session instead of blocking.
-                    stalls += 1
-                    if stalls > 1 { throw POSIXError(.ETIMEDOUT) }
-                    continue
+        try sendParts([wire])
+    }
+
+    /// Frame fast path (T4): seals `payload` directly and writes
+    /// [header, ciphertext, tag] back-to-back under one `sendLock` hold, so
+    /// the frame leaves without ever materialising `header + payload` or the
+    /// full sealed frame as one buffer. With a session cipher installed the
+    /// bytes on the wire are identical to `send(packet(...))` — same AAD
+    /// (header with FLAG_ENCRYPTED and the sealed length), same counter nonce,
+    /// tag last. The length field is rebuilt from the payload so a caller bug
+    /// cannot desync the peer's framing.
+    func send(header pkt: PacketHeader, payload: Data) throws {
+        guard beginIO() else { throw POSIXError(.EBADF) }
+        defer { endIO() }
+        sendLock.lock()
+        defer { sendLock.unlock() }
+        let head = PacketHeader(type: pkt.type, flags: pkt.flags, ptsMicros: pkt.ptsMicros,
+                                payloadLength: UInt32(payload.count))
+        let headData = head.encode()
+        if let cipher = outCipher {
+            let sealed = cipher.seal(header: headData, body: payload)
+            try sendParts([sealed.header, sealed.ciphertext, sealed.tag])
+        } else {
+            try sendParts([headData, payload])
+        }
+    }
+
+    /// Writes every part in order under one `sendLock` hold. On a stream
+    /// socket this is byte-identical to sending the concatenation, and it
+    /// never builds that concatenation: the frame leaves straight from the
+    /// buffers that already hold the header, the ciphertext and the tag.
+    private func sendParts(_ parts: [Data]) throws {
+        for part in parts {
+            try part.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                guard let base = raw.baseAddress else { return }
+                var sent = 0
+                var stalls = 0
+                while sent < raw.count {
+                    let n = Darwin.send(fd, base.advanced(by: sent), raw.count - sent, 0)
+                    if n > 0 { sent += n; stalls = 0; continue }
+                    if n < 0 && errno == EINTR { continue }
+                    if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        // SO_SNDTIMEO fired: the peer is not draining. Give it one
+                        // more window, then fail the session instead of blocking.
+                        stalls += 1
+                        if stalls > 1 { throw POSIXError(.ETIMEDOUT) }
+                        continue
+                    }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
         }
     }
@@ -655,6 +767,8 @@ final class TCPConnection: @unchecked Sendable {
     /// read that whole frame with the normal session timeout, instead of
     /// abandoning a partially read frame when the short wait expires.
     func waitReadable(seconds: Int) -> Bool {
+        guard beginIO() else { return false }
+        defer { endIO() }
         var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
         let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(max(0, seconds)) * 1_000_000_000
         while true {
@@ -669,6 +783,8 @@ final class TCPConnection: @unchecked Sendable {
     }
 
     func recvExact(_ count: Int) throws -> Data {
+        guard beginIO() else { throw POSIXError(.EBADF) }
+        defer { endIO() }
         var out = Data(count: count)
         var got = 0
         while got < count {
@@ -713,20 +829,48 @@ final class TCPConnection: @unchecked Sendable {
     }
 
     func setRecvTimeout(_ seconds: Int) {
+        // Not a read/write, but still a syscall on `fd`: run it under the same
+        // begin/end discipline so a concurrent close can never reach a
+        // descriptor number a later connection owns.
+        guard beginIO() else { return }
+        defer { endIO() }
         var tv = timeval(tv_sec: seconds, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
     }
 
-    /// Idempotent, and it wakes a reader blocked in `recv` before the fd goes
-    /// away. Without the `shutdown` a cancelled session can leave its reader
-    /// thread asleep on a descriptor number that a later connection reuses.
+    /// Idempotent close with fd-reuse safety (T4). The first call shuts both
+    /// directions down — a quick syscall that wakes every thread blocked in
+    /// send/recv/poll — but the descriptor itself is closed only once
+    /// `activeIO` has drained: here when no I/O is in flight, otherwise by the
+    /// last I/O thread to leave (or by `deinit` if close() was never called).
+    /// In-flight reads/sends therefore finish on a still-valid descriptor and
+    /// surface ECONNRESET/EPIPE, never a write through a number the kernel may
+    /// already have handed to a new connection. `closeLock` is held only
+    /// across the flag flip and the shutdown — never across a blocking
+    /// operation, and never together with `sendLock` — so close() cannot
+    /// deadlock against a stalled sender.
     func close() {
         closeLock.lock()
         defer { closeLock.unlock() }
         guard !closed else { return }
         closed = true
         Darwin.shutdown(fd, SHUT_RDWR)
-        Darwin.close(fd)
+        closeFDIfDrainedLocked()
+    }
+
+    /// Backstop for a connection dropped without close(). No I/O can be in
+    /// flight here — every I/O path holds a strong reference for its whole
+    /// call — so the flags are belt-and-braces for future APIs rather than a
+    /// live race.
+    deinit {
+        closeLock.lock()
+        let needShutdown = !closed
+        closed = true
+        let needClose = !fdClosed
+        fdClosed = true
+        closeLock.unlock()
+        if needShutdown { Darwin.shutdown(fd, SHUT_RDWR) }
+        if needClose { Darwin.close(fd) }
     }
 
     /// Installs the session ciphers as one step so a heartbeat or frame send

@@ -229,6 +229,27 @@ final class VideoDecoder {
         onRequestKeyframe?()
     }
 
+    /// Keeps one frame's decrypted bytes alive for as long as VideoToolbox may
+    /// still be reading them (T4 zero-copy path). The CMBlockBuffer references
+    /// this box through the custom block source's refCon; CoreMedia calls
+    /// `FreeBlock` exactly once when the block buffer is disposed (guaranteed
+    /// whenever a memory block was supplied), and the block buffer is retained
+    /// by the sample buffer that `VTDecompressionSessionDecodeFrame` holds
+    /// until the frame's output callback has been delivered. The box is
+    /// therefore released strictly after the last read — never while VT is
+    /// still decoding, which is what makes wrapping the frame in place safe.
+    /// `Data` value semantics keep the wrapped bytes stable: the storage is
+    /// shared with the caller's copy, and any later mutation of either copy
+    /// copies first (COW) instead of writing in place.
+    private final class FrameBytes {
+        let bytes: NSData
+        init(_ data: Data) { bytes = data as NSData }
+        /// Valid for the box's whole lifetime (`NSData.bytes` does not move).
+        var pointer: UnsafeMutableRawPointer? {
+            bytes.length == 0 ? nil : UnsafeMutableRawPointer(mutating: bytes.bytes)
+        }
+    }
+
     func decode(_ data: Data, ptsMicros: Int64) {
         guard let session, let format else { return }
         lock.lock()
@@ -258,16 +279,30 @@ final class VideoDecoder {
                 lock.lock(); recvLatencies.append(recvLatency); lock.unlock()
             }
         }
+        // T4 zero-copy: hand VideoToolbox the decrypted bytes in place instead
+        // of CMBlockBufferReplaceDataBytes-copying the whole frame (one less
+        // full-frame copy per received frame). Ownership: `passRetained` hands
+        // the box to the block source; if creation fails, FreeBlock never runs
+        // and the explicit release below keeps the balance. On success the
+        // block buffer owns it and releases it in FreeBlock at disposal — see
+        // FrameBytes for why that is always after VT finished with the bytes.
+        let box = FrameBytes(data)
+        let boxRef = Unmanaged.passRetained(box)
+        var source = CMBlockBufferCustomBlockSource()
+        source.FreeBlock = { refcon, _, _ in
+            guard let refcon else { return }
+            Unmanaged<FrameBytes>.fromOpaque(refcon).release()
+        }
+        source.refCon = boxRef.toOpaque()
         var bb: CMBlockBuffer?
         let bst = CMBlockBufferCreateWithMemoryBlock(
-            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: data.count,
-            blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
+            allocator: kCFAllocatorDefault, memoryBlock: box.pointer, blockLength: data.count,
+            blockAllocator: kCFAllocatorDefault, customBlockSource: &source,
             offsetToData: 0, dataLength: data.count, flags: 0, blockBufferOut: &bb
         )
-        guard bst == noErr, let bb else { return }
-        data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            CMBlockBufferReplaceDataBytes(with: base, blockBuffer: bb, offsetIntoDestination: 0, dataLength: data.count)
+        guard bst == noErr, let bb else {
+            boxRef.release()   // FreeBlock will not run; undo the passRetained
+            return
         }
         let pts = CMTime(value: CMTimeValue(ptsMicros), timescale: 1_000_000)
         var timing = CMSampleTimingInfo(

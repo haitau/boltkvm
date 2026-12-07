@@ -987,77 +987,119 @@ final class Server: NSObject, SCStreamOutput {
         lock.lock()
         if flags.contains(.frameDropped) { dropped += 1 }
         let sbuf = sampleBuffer
-        if let sbuf, status == noErr {
-            encoded += 1
+        let ok = sbuf != nil && status == noErr
+        if ok { encoded += 1 }
+        lock.unlock()
+
+        // T4: everything between the two critical sections below reads only
+        // the sample buffer VideoToolbox handed us — no Server state. The
+        // frame copy (CMBlockBufferCopyDataBytes) and the parameter-set probe
+        // are the slowest calls on this path (hundreds of microseconds for a
+        // 200 KB ProRes frame); holding Server.lock across them also stalled
+        // the capture and input threads that share it, so they now run
+        // unlocked. `inFlight` is still signalled exactly once per callback on
+        // every path (T1's permit-leak fix stays intact — there are no early
+        // returns here).
+        var sets: [Data] = []
+        // nil = this frame carried no format description; no format packet is
+        // considered for it (same as the old `if let fmt` gate).
+        var formatKeyCandidate: String?
+        var length = 0
+        var data = Data()
+        var dataOK = false
+        var isKey = false
+        var pts = CMTime.invalid
+        if ok, let sbuf {
             if let fmt = CMSampleBufferGetFormatDescription(sbuf) {
-                let sets = codec == .hevc ? (Self.extractParameterSets(fmt) ?? []) : []
-                let key = codec == .prores422 ? "prores" : sets.map { $0.map { String(format: "%02x", $0) }.joined() }.joined(separator: "|")
-                if (codec == .hevc && !sets.isEmpty) || codec == .prores422,
-                   key != formatKey {
-                    formatKey = key
-                    let f = StreamFormat(width: captureWidth, height: captureHeight, codec: codec,
-                                      parameterSets: sets, color: colorMode)
-                    sendQueue.async { [weak self] in
-                        guard let self else { return }
-                        do {
-                            try self.connection.send(packet(type: .format, payload: f.encode()))
-                            log("sent format \(self.captureWidth)x\(self.captureHeight) params=\(sets.count)")
-                        } catch {
-                            self.lock.lock(); self.closed = true; self.lock.unlock()
-                            self.signalDisconnect()
-                        }
-                    }
-                }
+                if codec == .hevc { sets = Self.extractParameterSets(fmt) ?? [] }
+                formatKeyCandidate = codec == .prores422
+                    ? "prores"
+                    : sets.map { $0.map { String(format: "%02x", $0) }.joined() }.joined(separator: "|")
             }
             if let dataBuffer = CMSampleBufferGetDataBuffer(sbuf) {
-                let length = CMBlockBufferGetDataLength(dataBuffer)
-                var data = Data(count: length)
-                let copyStatus = data.withUnsafeMutableBytes { raw -> OSStatus in
+                length = CMBlockBufferGetDataLength(dataBuffer)
+                var copy = Data(count: length)
+                let copyStatus = copy.withUnsafeMutableBytes { raw -> OSStatus in
                     guard let base = raw.baseAddress else { return -1 }
                     return CMBlockBufferCopyDataBytes(dataBuffer, atOffset: 0, dataLength: length, destination: base)
                 }
                 if copyStatus == noErr {
-                    let attachments = CMSampleBufferGetSampleAttachmentsArray(sbuf, createIfNecessary: false) as? [[CFString: Any]]
-                    let notSync = attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool ?? false
-                    let isKey = !notSync
-                    if isKey { keyframes += 1 }
-                    let pts = CMSampleBufferGetPresentationTimeStamp(sbuf)
-                    var micros = Int64(Date().timeIntervalSince1970 * 1_000_000)
-                    if let feed = feedTimes.removeValue(forKey: Int64(pts.value)) {
-                        latencySum += Double(now - feed.host) / 1e6
-                        latencyCount += 1
-                        micros = feed.wall
-                    }
-                    bytes += length
-                    if closed {
-                        dropped += 1
-                    } else {
-                        pending += 1
-                        queuedBytes += length
-                        if pending > sendCap || queuedBytes > sendByteCap {
-                            // Congested: drop this frame instead of letting the
-                            // send queue grow. ProRes frames are independent;
-                            // HEVC keyframes come every 60 frames, so dropping
-                            // one costs ~1 s of artefacts and we ask the encoder
-                            // for a fresh keyframe right away.
-                            pending -= 1
-                            queuedBytes -= length
-                            dropped += 1
-                            // Any dropped HEVC frame leaves a hole until the
-                            // next IDR (~1 s of artefacts), so ask for one
-                            // whether or not the dropped frame was a keyframe.
-                            if codec == .hevc { forceKeyframe = true }
-                        } else {
-                            sendQueue.async { [weak self] in
-                                guard let self else { return }
-                                do {
-                                    try self.connection.send(packet(type: .frame, flags: isKey ? 1 : 0, ptsMicros: micros, payload: data))
-                                    self.lock.lock(); self.sent += 1; self.pending -= 1; self.queuedBytes -= length; self.lock.unlock()
-                                } catch {
-                                    self.lock.lock(); self.pending -= 1; self.queuedBytes -= length; self.closed = true; self.lock.unlock()
-                                    self.signalDisconnect()
-                                }
-                            }
+                    data = copy
+                    dataOK = true
+                }
+            }
+            let attachments = CMSampleBufferGetSampleAttachmentsArray(sbuf, createIfNecessary: false) as? [[CFString: Any]]
+            let notSync = attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool ?? false
+            isKey = !notSync
+            pts = CMSampleBufferGetPresentationTimeStamp(sbuf)
+        }
+
+        // Second critical section: statistics, queue admission and the format
+        // key check-and-set — all shared state, all cheap. The sendQueue
+        // enqueues deliberately stay inside: the queue is serial, so enqueueing
+        // under the lock preserves the exact format-before-frame packet order
+        // the pre-T4 code had (dispatching after unlock could let a new format
+        // packet overtake an in-flight frame of the previous format). The
+        // actual socket writes run on the queue, outside this lock.
+        lock.lock()
+        if ok, let candidate = formatKeyCandidate,
+           (codec == .hevc && !sets.isEmpty) || codec == .prores422,
+           candidate != formatKey {
+            formatKey = candidate
+            let f = StreamFormat(width: captureWidth, height: captureHeight, codec: codec,
+                              parameterSets: sets, color: colorMode)
+            sendQueue.async { [weak self] in
+                guard let self else { return }
+                do {
+                    try self.connection.send(packet(type: .format, payload: f.encode()))
+                    log("sent format \(self.captureWidth)x\(self.captureHeight) params=\(sets.count)")
+                } catch {
+                    self.lock.lock(); self.closed = true; self.lock.unlock()
+                    self.signalDisconnect()
+                }
+            }
+        }
+        if dataOK {
+            var micros = Int64(Date().timeIntervalSince1970 * 1_000_000)
+            if let feed = feedTimes.removeValue(forKey: Int64(pts.value)) {
+                latencySum += Double(now - feed.host) / 1e6
+                latencyCount += 1
+                micros = feed.wall
+            }
+            bytes += length
+            if isKey { keyframes += 1 }
+            if closed {
+                dropped += 1
+            } else {
+                pending += 1
+                queuedBytes += length
+                if pending > sendCap || queuedBytes > sendByteCap {
+                    // Congested: drop this frame instead of letting the
+                    // send queue grow. ProRes frames are independent;
+                    // HEVC keyframes come every 60 frames, so dropping
+                    // one costs ~1 s of artefacts and we ask the encoder
+                    // for a fresh keyframe right away.
+                    pending -= 1
+                    queuedBytes -= length
+                    dropped += 1
+                    // Any dropped HEVC frame leaves a hole until the
+                    // next IDR (~1 s of artefacts), so ask for one
+                    // whether or not the dropped frame was a keyframe.
+                    if codec == .hevc { forceKeyframe = true }
+                } else {
+                    let header = PacketHeader(type: .frame, flags: isKey ? 1 : 0,
+                                              ptsMicros: micros, payloadLength: UInt32(length))
+                    sendQueue.async { [weak self] in
+                        guard let self else { return }
+                        do {
+                            // T4: header and payload are sealed and written
+                            // as-is — no header+payload concatenation, no
+                            // dropFirst copy on the frame path.
+                            try self.connection.send(header: header, payload: data)
+                            self.lock.lock(); self.sent += 1; self.pending -= 1; self.queuedBytes -= length; self.lock.unlock()
+                        } catch {
+                            self.lock.lock(); self.pending -= 1; self.queuedBytes -= length; self.closed = true; self.lock.unlock()
+                            self.signalDisconnect()
                         }
                     }
                 }
