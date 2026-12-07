@@ -34,6 +34,10 @@ final class ServerAppController: NSObject, NSMenuDelegate {
     /// restart or clear the state of the process that replaced them.
     private var expectedExits: Set<Int32> = []
     private var lastStats = ""
+    /// Control-plane client over the helper's UDS socket (T6). The helper only
+    /// listens once T1/T5 wire `--control-socket` into CLI.runServer; until then
+    /// the client retries quietly and the app keeps working off `ingest`.
+    private var controlClient: HelperControlClient?
 
     private var settingsController: ServerSettingsController?
     private(set) var statusText = ""
@@ -299,14 +303,14 @@ final class ServerAppController: NSObject, NSMenuDelegate {
         guard size != Prefs.serverDisplaySize else { return }
         Prefs.serverDisplaySize = size
         refreshMenus()
-        restartHelper()
+        applyDisplayHotUpdateOrRestart()
     }
 
     @objc private func pickQuality(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String, key != Prefs.serverQuality else { return }
         Prefs.serverQuality = key
         refreshMenus()
-        restartHelper()
+        applyDisplayHotUpdateOrRestart()
     }
 
     @objc private func customResolution() {
@@ -331,7 +335,7 @@ final class ServerAppController: NSObject, NSMenuDelegate {
         Prefs.rememberDisplaySize((size.width, size.height))
         Prefs.serverDisplaySize = "\(size.width)x\(size.height)"
         refreshMenus()
-        restartHelper()
+        applyDisplayHotUpdateOrRestart()
     }
 
     private func refreshMenus() {
@@ -493,6 +497,12 @@ final class ServerAppController: NSObject, NSMenuDelegate {
         if Prefs.serverClipboardMaxGB != 0 {
             args += ["--clipboard-max-gb", String(Prefs.serverClipboardMaxGB)]
         }
+        // T6: hand the helper its control-socket path. The CLI's argument
+        // parsing (argValue/argInt) looks up known flags by name and ignores
+        // everything else, so today's helper accepts the flag inertly — the
+        // listener itself lands with T1/T5 in CLI.runServer. Passing it now
+        // makes the app side turn-on-plug: no further argv change needed then.
+        args += ["--control-socket", HelperSocketPath.defaultPath]
         return args
     }
 
@@ -551,10 +561,39 @@ final class ServerAppController: NSObject, NSMenuDelegate {
         }
         process = proc
         self.pipe = pipe
+        startControlClient()
         setState(L.t("server.status.starting"), detail: L.f("server.status.port", Prefs.serverPort))
     }
 
+    /// One client for the whole controller lifetime: the socket path is fixed,
+    /// and the client's own reconnect loop covers helper restarts, crashes and
+    /// supervisor relaunches without any bookkeeping here. Not started while a
+    /// previous instance is still reconnecting — that instance is already
+    /// pointed at the right path.
+    private func startControlClient() {
+        guard controlClient == nil else { return }
+        let client = HelperControlClient(path: HelperSocketPath.defaultPath)
+        client.onEvent = { [weak self] event in
+            self?.handleHelperEvent(event)
+        }
+        client.onConnectionChange = { connected in
+            // Silent while the helper ignores --control-socket (pre-T1/T5):
+            // only transitions are logged, so there is no per-second noise.
+            log("app: helper control socket \(connected ? "connected" : "disconnected")")
+        }
+        client.start()
+        controlClient = client
+    }
+
     private func stopProcess() {
+        // Graceful first: ask a connected helper to exit itself, then tear the
+        // client down. SIGTERM below stays the enforcement path (and the only
+        // effective one until the helper listens on the socket).
+        if let client = controlClient, client.isConnected {
+            client.send(.shutdown)
+        }
+        controlClient?.stop()
+        controlClient = nil
         pipe?.fileHandleForReading.readabilityHandler = nil
         pipe = nil
         guard let proc = process else { return }
@@ -621,6 +660,79 @@ final class ServerAppController: NSObject, NSMenuDelegate {
         }
         restartWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+    }
+
+    /// Typed control-plane events from the helper (T6). Each case mirrors one
+    /// branch of `ingest`, so the menu state is identical whichever path
+    /// delivered it; `ingest` stays as the fallback until the helper actually
+    /// listens on the socket (T1/T5), and as the transport for stderr-only
+    /// information after that.
+    private func handleHelperEvent(_ event: HelperEvent) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            switch event {
+            case .listening(let label, let port, _):
+                self.setState(L.t("server.status.listening"),
+                              detail: L.f("server.status.listeningAt", label, port))
+                self.lastStats = ""
+            case .displayOnly:
+                self.setState(L.t("server.status.displayOnly"), detail: L.t("server.status.displayOnly.detail"))
+            case .clientConnected:
+                self.setState(L.t("server.status.connected"), detail: L.f("server.status.port", Prefs.serverPort))
+            case .sessionEnded:
+                self.setState(L.t("server.status.listening"),
+                              detail: self.lastStats.isEmpty ? L.f("server.status.port", Prefs.serverPort) : self.lastStats)
+            case .stats(let fps, _, _):
+                // The .strings key takes (fps, port); mbps/encLatMs need new
+                // copy and are deliberately not surfaced yet.
+                let text = L.f("server.status.stats", Self.statNumber(fps), Prefs.serverPort)
+                self.lastStats = text
+                self.detailItem?.title = text
+            case .virtualDisplay(let id, let logicalWidth, let logicalHeight,
+                                 let backingWidth, let backingHeight, let hiDPI):
+                // Same shape as the helper's "virtual display: ..." log line so
+                // the menu text does not change with the transport.
+                self.detailItem?.title = "id=\(id) logical=\(logicalWidth)x\(logicalHeight) "
+                    + "backing=\(backingWidth)x\(backingHeight) hiDPI=\(hiDPI ? 1 : 0)"
+            case .permissionWarning(let message):
+                self.detailItem?.title = message
+                log("app: helper permission warning: \(message)")
+            }
+        }
+    }
+
+    /// Formats fps like the stderr lines did: "60" stays "60", "59.94" stays
+    /// "59.9"-style one-decimal output.
+    private static func statNumber(_ value: Double) -> String {
+        value == value.rounded() ? String(Int(value)) : String(format: "%.1f", value)
+    }
+
+    /// Resolution/quality changes prefer the `updateDisplay` command: once the
+    /// helper listens on the control socket this resizes the virtual display
+    /// without dropping the process. Every other case — no IPC yet, command
+    /// not delivered, helper rejected it by closing — falls back to the
+    /// restart path, which is the pre-T6 behavior and always works.
+    private func applyDisplayHotUpdateOrRestart() {
+        let (width, height) = displaySize
+        if let client = controlClient, client.isConnected,
+           client.send(.updateDisplay(width: width, height: height, quality: Prefs.serverQuality)) {
+            log("app: display \(width)x\(height) quality \(Prefs.serverQuality) pushed over control socket")
+            return
+        }
+        restartHelper()
+    }
+
+    /// T5 wiring point: audio/clipboard toggles do not need a helper restart —
+    /// one command each. The settings panel currently calls
+    /// `restartForSettings()` directly because a port/key change cannot be
+    /// distinguished there; once the IPC path is live the panel can call this
+    /// first and restart only when it returns false.
+    @discardableResult
+    func pushRuntimeSettings() -> Bool {
+        guard let client = controlClient, client.isConnected else { return false }
+        let audio = client.send(.updateAudio(enabled: Prefs.serverAudio))
+        let clipboard = client.send(.updateClipboard(enabled: Prefs.serverClipboard))
+        return audio && clipboard
     }
 
     /// The helper's "listening on <label>:<port> ..." line carries the interface
