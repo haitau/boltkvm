@@ -303,7 +303,7 @@ public enum CLI {
         let seconds = Double(argInt(args, "--seconds", 0))
         let dump = argValue(args, "--dump", "")
         let codecName = argValue(args, "--codec", "prores")
-        let codec: VideoCodec = codecName == "prores" ? .prores422 : .hevc
+        let codec: VideoCodec = codecName == "prores" ? .prores422 : (codecName == "hybrid" ? .hybrid444 : .hevc)
         let bindSpec = argValue(args, "--bind", "auto")
         let insecure = args.contains("--insecure")
         // The raw stored secret: the auth key is derived at challenge time with
@@ -383,6 +383,12 @@ public enum CLI {
                 log("bind: wired LAN fallback\(baud); the 8-char password's threat model assumed a physically-reachable bridge — on a LAN prefer the panel's 256-bit static key")
                 if codec == .prores422 {
                     log("bind: ProRes 422 full motion can exceed 1GbE; consider --codec hevc and a lower resolution (README: 局域网/Wi-Fi 限制)")
+                }
+                if codec == .hybrid444 {
+                    // T9: lossless tiles ride the same TCP link; bandwidth now
+                    // tracks the dirty area instead of the frame rate, but the
+                    // mode itself is still pending dual-machine validation.
+                    log("bind: hybrid444 (dirty-rect LZ4 + HEVC LL) selected; dual-machine validation pending, --codec hevc/prores stays the fallback (docs/reports/2026-12-07-m3-spikes.md)")
                 }
             }
             while true {
@@ -1021,6 +1027,11 @@ public enum CLI {
         if let f = StreamFormat.decode(prores.encode()) {
             check(f.codec == .prores422 && f.parameterSets.isEmpty, "prores format decode")
         } else { check(false, "prores format decode") }
+
+        let hybrid = StreamFormat(width: 3008, height: 1692, codec: .hybrid444, parameterSets: sets)
+        if let f = StreamFormat.decode(hybrid.encode()) {
+            check(f.codec == .hybrid444 && f.parameterSets == sets, "hybrid444 format decode (T9 negotiation)")
+        } else { check(false, "hybrid444 format decode") }
 
         let payload = Data(repeating: 0xAB, count: 1000)
         let pkt = packet(type: .frame, flags: 1, ptsMicros: 1_234_567_890, payload: payload)
