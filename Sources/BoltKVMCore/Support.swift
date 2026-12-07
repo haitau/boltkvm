@@ -112,6 +112,51 @@ func argInt(_ args: [String], _ name: String, _ def: Int) -> Int {
     Int(argValue(args, name, String(def))) ?? def
 }
 
+/// Whether the server offers the pre-0.17 fixed-salt (`boltkvm-psk-v1`) auth
+/// path. Default off since T2: with a per-deployment salt in play, a MAC made
+/// from the fixed-salt key is a downgrade signal, and the fixed salt is what
+/// lets one precomputed table replay against every deployment. `BOLTKVM_ALLOW_LEGACY_SALT=1`
+/// (exactly "1"; any other value stays off) restores it for rolling upgrades of
+/// old dual-end deployments that have no salt line in their key file yet.
+var allowLegacySaltFromEnvironment: Bool {
+    ProcessInfo.processInfo.environment["BOLTKVM_ALLOW_LEGACY_SALT"] == "1"
+}
+
+/// Process-level cache of PBKDF2-derived auth keys. `PSK.stretch` runs 600 000
+/// HMAC-SHA256 rounds — hundreds of milliseconds — and `authenticateServer` used
+/// to recompute it for every TCP connection, so any process able to open sockets
+/// could pin the server's CPU with handshakes that never authenticate. Entries
+/// are keyed by (secret, salt, allowLegacySalt): rotating the password or the
+/// deployment salt changes the cache key and re-derives, nothing to invalidate.
+/// Deriving happens outside the lock; concurrent first connections may duplicate
+/// the work once but never block each other. Failed derivations are not cached
+/// (fail closed, retried next connection).
+enum CachedServerAuth {
+    private struct CacheKey: Hashable {
+        let secret: String
+        /// Empty means the legacy fixed salt, matching `PSK.stretch`'s convention.
+        let salt: Data
+        let allowLegacySalt: Bool
+    }
+
+    private static let lock = NSLock()
+    private static var cache: [CacheKey: Data] = [:]
+
+    /// `salt == nil` means the legacy fixed salt, mirroring `PSK.authKey`.
+    /// Returns exactly what `PSK.authKey(forSecret:salt:)` returns.
+    static func derivedKey(forSecret secret: String, salt: Data?, allowLegacySalt: Bool) -> Data? {
+        let key = CacheKey(secret: secret, salt: salt ?? Data(), allowLegacySalt: allowLegacySalt)
+        lock.lock()
+        if let hit = cache[key] { lock.unlock(); return hit }
+        lock.unlock()
+        guard let derived = PSK.authKey(forSecret: secret, salt: salt) else { return nil }
+        lock.lock()
+        cache[key] = derived
+        lock.unlock()
+        return derived
+    }
+}
+
 /// Server side of the handshake: send a nonce (+ per-deployment salt for
 /// generated passwords, R-4), then wait for the matching MAC. Packets that are
 /// not the response are skipped, because the client may have queued a time-sync
@@ -123,25 +168,36 @@ func argInt(_ args: [String], _ name: String, _ def: Int) -> Int {
 /// — the same value that is also its HKDF salt, so the session ciphers still
 /// agree. Each accepted candidate carries that transport salt and it is what
 /// the session keys are derived from.
+///
+/// Since T2 the legacy fixed-salt candidates are opt-in (`allowLegacySalt`, or
+/// `$BOLTKVM_ALLOW_LEGACY_SALT=1`): by default a deployment that has a
+/// per-deployment salt only accepts the salt-derived MAC. Deployments without a
+/// salt at all (static keys, passphrases, or a generated password whose salt
+/// cannot be persisted) keep the legacy shape — it is the only derivation both
+/// ends can agree on there, and no per-deployment salt exists to downgrade from.
 @discardableResult
 func authenticateServer(conn: TCPConnection, secret: String,
-                        timeoutSeconds: Int = 5) throws -> SessionConfig? {
+                        timeoutSeconds: Int = 5,
+                        allowLegacySalt: Bool = allowLegacySaltFromEnvironment) throws -> SessionConfig? {
     let nonce = try secureRandomNonce()
     var payload: Data
     var candidates: [(key: Data, label: String, transportSalt: Data)] = []
     if PSK.isGeneratedPassword(secret), let salt = PSK.ensureSalt() {
         payload = authChallengePayload(nonce: nonce, salt: salt)
-        if let salted = PSK.authKey(forSecret: secret, salt: salt) {
+        if let salted = CachedServerAuth.derivedKey(forSecret: secret, salt: salt,
+                                                    allowLegacySalt: allowLegacySalt) {
             candidates.append((salted, "per-deployment salt", nonce))
         }
-        if let legacy = PSK.authKey(forSecret: secret, salt: nil) {
+        if allowLegacySalt, let legacy = CachedServerAuth.derivedKey(forSecret: secret, salt: nil,
+                                                                     allowLegacySalt: allowLegacySalt) {
             candidates.append((legacy, "legacy fixed salt", nonce))
             candidates.append((legacy, "legacy fixed salt (pre-0.17 client)", payload))
         }
     } else {
         // Static keys and raw passphrases never stretch: no salt, legacy shape.
         payload = nonce
-        if let key = PSK.authKey(forSecret: secret, salt: nil) {
+        if let key = CachedServerAuth.derivedKey(forSecret: secret, salt: nil,
+                                                 allowLegacySalt: allowLegacySalt) {
             candidates.append((key, "raw key", nonce))
         }
     }

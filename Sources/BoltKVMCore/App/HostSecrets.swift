@@ -34,13 +34,13 @@ enum HostSecrets {
     static func set(_ secret: String, account: String) -> Bool {
         let path = url(for: account)
         do {
-            // Create with 0600 instead of writing first and correcting it: a
-            // chmod that fails after the write leaves the key world-readable
-            // while the caller still believes it was stored.
+            // writeSecretFileAtomically creates the temp file with O_EXCL 0600,
+            // fsyncs and renames: no window in which the key is world-readable,
+            // and a chmod failure cannot leave a wide-open file behind while the
+            // caller believes it was stored.
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
-            try Data(secret.utf8).write(to: path, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
+            try writeSecretFileAtomically(Data(secret.utf8), to: path.path)
             return true
         } catch {
             log("secret: cannot write key for \(account): \(error.localizedDescription)")

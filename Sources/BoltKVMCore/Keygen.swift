@@ -3,6 +3,59 @@ import CryptoKit
 import Security
 import CommonCrypto
 
+/// Writes secret bytes to `path` through a same-directory temp file that is
+/// born 0600: `O_CREAT|O_EXCL` means the mode passed to open(2) is the only
+/// permission the file ever had (a umask can only strip bits, never add them),
+/// so there is no window in which the secret sits at 0644 waiting for a chmod —
+/// the old write-then-chmod dance was exactly that window, and a crash between
+/// the two steps left the key world-readable. fsync before rename so a power
+/// cut cannot leave the target holding garbage, rename replaces the target
+/// atomically (concurrent readers see the old file or the new one, never a half
+/// file), and every failure path unlinks the temp file.
+func writeSecretFileAtomically(_ data: Data, to path: String) throws {
+    let ns = path as NSString
+    let directory = ns.deletingLastPathComponent
+    let tmp = (directory as NSString)
+        .appendingPathComponent(".\(ns.lastPathComponent).tmp-\(UUID().uuidString)")
+    let fd = Darwin.open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+    guard fd >= 0 else {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    do {
+        try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            guard var cursor = raw.baseAddress else { return }
+            var written = 0
+            while written < data.count {
+                let n = Darwin.write(fd, cursor, data.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                // write(2) returning 0 on a regular file is a stuck I/O layer,
+                // not progress; looping would spin forever.
+                guard n > 0 else { throw POSIXError(.EIO) }
+                written += n
+                cursor = cursor.advanced(by: n)
+            }
+        }
+        guard Darwin.fsync(fd) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    } catch {
+        Darwin.close(fd)
+        Darwin.unlink(tmp)
+        throw error
+    }
+    guard Darwin.close(fd) == 0 else {
+        Darwin.unlink(tmp)
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    guard Darwin.rename(tmp, path) == 0 else {
+        Darwin.unlink(tmp)
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+}
+
 /// Pre-shared key helpers.
 ///
 /// There is no pairing handshake on the wire: both ends simply hold the same
@@ -104,8 +157,7 @@ enum PSK {
     @discardableResult
     static func writeStaticKey(to path: String = defaultPath) throws -> String {
         let key = makeStaticKey()
-        try (key + "\n").write(toFile: path, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        try writeSecretFileAtomically(Data((key + "\n").utf8), to: path)
         return key
     }
 
@@ -214,8 +266,7 @@ enum PSK {
         if !text.hasSuffix("\n") { text += "\n" }
         text += hex(bytes) + "\n"
         do {
-            try text.write(toFile: path, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+            try writeSecretFileAtomically(Data(text.utf8), to: path)
             log("key: per-deployment PBKDF2 salt generated (R-4)")
             return bytes
         } catch {
@@ -230,8 +281,7 @@ enum PSK {
     static func writeNewPassword(to path: String = defaultPath) throws -> String {
         let password = makePassword()
         let salt = PSK.secureSalt()
-        try (password + "\n" + PSK.hex(salt) + "\n").write(toFile: path, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        try writeSecretFileAtomically(Data((password + "\n" + PSK.hex(salt) + "\n").utf8), to: path)
         return password
     }
 
@@ -261,8 +311,7 @@ enum PSK {
         let salt = PSK.secureSalt()
         let path = defaultPath
         do {
-            try (password + "\n" + PSK.hex(salt) + "\n").write(toFile: path, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+            try writeSecretFileAtomically(Data((password + "\n" + PSK.hex(salt) + "\n").utf8), to: path)
         } catch {
             log("key: cannot write \(path): \(error.localizedDescription)")
             return nil

@@ -1,4 +1,5 @@
 import XCTest
+import Darwin
 @testable import BoltKVMCore
 
 /// Connection passwords are typed by a human on the other machine, so the rules
@@ -225,5 +226,157 @@ final class KeygenTests: XCTestCase {
         XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
         XCTAssertTrue((try String(contentsOfFile: path, encoding: .utf8)).hasPrefix(key))
         try FileManager.default.removeItem(atPath: path)
+    }
+
+    // MARK: - Derived-key cache (T2)
+
+    func testCachedDerivedKeyTwentyHitsUnderFiftyMilliseconds() throws {
+        // A secret no other test uses, so the first call below is a real miss
+        // that pays the full 600 000-round PBKDF2 and primes the cache.
+        let secret = "w2x4y6z8"
+        let salt = Data((0..<16).map { UInt8($0 &+ 7) })
+        let first = try XCTUnwrap(CachedServerAuth.derivedKey(forSecret: secret, salt: salt,
+                                                              allowLegacySalt: false))
+        XCTAssertEqual(first, try PSK.stretch(secret, salt: salt),
+                       "the cache must return exactly what PSK derives")
+        let start = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<20 {
+            XCTAssertEqual(CachedServerAuth.derivedKey(forSecret: secret, salt: salt,
+                                                       allowLegacySalt: false), first)
+        }
+        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+        XCTAssertLessThan(elapsedMs, 50,
+                          "20 cache-hit derivations took \(elapsedMs) ms; PBKDF2 must not re-run per connection")
+    }
+
+    func testCachedDerivedKeyIsConsistentUnderConcurrency() throws {
+        let secret = "u3v5w7x9"
+        let salt = Data((0..<16).map { UInt8($0 &+ 11) })
+        let expected = try XCTUnwrap(CachedServerAuth.derivedKey(forSecret: secret, salt: salt,
+                                                                 allowLegacySalt: true))
+        nonisolated(unsafe) var mismatches = 0
+        DispatchQueue.concurrentPerform(iterations: 8) { _ in
+            for _ in 0..<50 where CachedServerAuth.derivedKey(forSecret: secret, salt: salt,
+                                                              allowLegacySalt: true) != expected {
+                mismatches += 1
+            }
+        }
+        XCTAssertEqual(mismatches, 0, "concurrent readers must never see a torn or wrong cached key")
+    }
+
+    // MARK: - Server candidate list (T2: legacy fixed salt is opt-in)
+
+    private func makeSocketPair() -> (TCPConnection, TCPConnection) {
+        var fds: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        return (TCPConnection(fd: fds[0]), TCPConnection(fd: fds[1]))
+    }
+
+    /// One full `authenticateServer` handshake over a socketpair: the server
+    /// runs on a queue thread while the test plays the client. `legacyMac`
+    /// selects the pre-0.17 shape (MAC over the whole 48-byte challenge payload
+    /// with the fixed-salt key); otherwise the MAC covers the 32-byte nonce with
+    /// `macKey` derived from the challenge salt. The client follows up with a
+    /// config frame sealed under the session ciphers both sides derive from
+    /// (accepted key, transport salt) — after authOk the server refuses
+    /// plaintext frames, so an unsealed config would read as a protocol error.
+    private func runServerHandshake(secret: String, allowLegacySalt: Bool?,
+                                    macKey: Data, legacyMac: Bool) throws -> Bool {
+        let (serverConn, peer) = makeSocketPair()
+        defer { peer.close(); serverConn.close() }
+        nonisolated(unsafe) var thrown: Error?
+        nonisolated(unsafe) var accepted = false
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            do {
+                if let allowLegacySalt {
+                    _ = try authenticateServer(conn: serverConn, secret: secret, timeoutSeconds: 3,
+                                               allowLegacySalt: allowLegacySalt)
+                } else {
+                    // No explicit flag: exercises the shipped default, which
+                    // reads $BOLTKVM_ALLOW_LEGACY_SALT at call time.
+                    _ = try authenticateServer(conn: serverConn, secret: secret, timeoutSeconds: 3)
+                }
+                accepted = true
+            } catch { thrown = error }
+            sem.signal()
+        }
+        let (_, challenge) = try peer.recvFrame()
+        let parsed = try XCTUnwrap(parseAuthChallenge(challenge))
+        let transportSalt = legacyMac ? challenge : parsed.nonce
+        try peer.send(packet(type: .authResponse, ptsMicros: 0,
+                             payload: authMAC(key: macKey, nonce: transportSalt)))
+        // Mirror the accepted client: install the session ciphers, then the
+        // config frame that lets the server skip its 2 s upgrade wait.
+        let keys = deriveSessionKeys(psk: macKey, nonce: transportSalt)
+        peer.setSessionCiphers(send: SessionCipher(key: keys.c2s), recv: SessionCipher(key: keys.s2c))
+        try peer.send(packet(type: .config, ptsMicros: 0,
+                             payload: SessionConfig(width: 640, height: 480, quality: 0).encode()))
+        _ = sem.wait(timeout: .now() + 30)
+        if let e = thrown as? POSIXError, e.code == .EACCES { return false }
+        if let thrown { throw thrown }
+        return accepted
+    }
+
+    func testServerAuthDefaultsToRejectingLegacyFixedSaltAndOptsBackIn() throws {
+        let password = "k7m3p9qx"
+        let deploymentSalt = Data(2...17)
+        try (password + "\n" + PSK.hex(deploymentSalt) + "\n")
+            .write(toFile: PSK.defaultPath, atomically: true, encoding: .utf8)
+        let saltedKey = try XCTUnwrap(PSK.stretch(password, salt: deploymentSalt))
+        let legacyKey = try XCTUnwrap(PSK.stretch(password))
+
+        // Default (no env, no flag): the fixed-salt MAC of a pre-0.17 client is
+        // rejected — unconditional acceptance was the downgrade path.
+        unsetenv("BOLTKVM_ALLOW_LEGACY_SALT")
+        XCTAssertFalse(try runServerHandshake(secret: password, allowLegacySalt: nil,
+                                              macKey: legacyKey, legacyMac: true),
+                       "a pre-0.17 fixed-salt MAC must be refused while a per-deployment salt exists")
+
+        // The same default still accepts a 0.17+ salt-derived MAC.
+        XCTAssertTrue(try runServerHandshake(secret: password, allowLegacySalt: nil,
+                                             macKey: saltedKey, legacyMac: false))
+
+        // Explicit opt-in restores the pre-0.17 compatibility path.
+        XCTAssertTrue(try runServerHandshake(secret: password, allowLegacySalt: true,
+                                             macKey: legacyKey, legacyMac: true))
+
+        // The shipped opt-in is the environment variable: the CLI call path (no
+        // explicit argument) must pick it up.
+        setenv("BOLTKVM_ALLOW_LEGACY_SALT", "1", 1)
+        let envAllowed = try runServerHandshake(secret: password, allowLegacySalt: nil,
+                                                macKey: legacyKey, legacyMac: true)
+        unsetenv("BOLTKVM_ALLOW_LEGACY_SALT")
+        XCTAssertTrue(envAllowed, "$BOLTKVM_ALLOW_LEGACY_SALT=1 must re-enable the fixed-salt path")
+        XCTAssertFalse(allowLegacySaltFromEnvironment, "the environment must be restored for later tests")
+    }
+
+    // MARK: - Atomic secret writes (T2)
+
+    func testAtomicSecretWriteLeavesFileStrictly0600() throws {
+        let dir = NSTemporaryDirectory() + "boltkvm-atomic-\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let path = dir + "/secret"
+        // With no umask to lean on, 0600 has to come from the open(2) mode itself.
+        let savedUmask = umask(0)
+        defer { umask(savedUmask) }
+
+        try writeSecretFileAtomically(Data("first".utf8), to: path)
+        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), "first")
+        var attrs = try FileManager.default.attributesOfItem(atPath: path)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+
+        // Replacement must land on the new 0600 inode, not chmod the old one in
+        // place: a pre-existing wide-open file ends up closed, not preserved.
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: path)
+        try writeSecretFileAtomically(Data("second".utf8), to: path)
+        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), "second")
+        attrs = try FileManager.default.attributesOfItem(atPath: path)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+
+        // No temp litter left behind next to the secret.
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: dir).filter { $0 != "secret" }
+        XCTAssertEqual(leftovers, [])
     }
 }
