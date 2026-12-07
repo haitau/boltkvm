@@ -45,6 +45,13 @@ final class TransportSafetyTests: XCTestCase {
         let deploymentSalt = Data(1...16)
         try (password + "\n" + PSK.hex(deploymentSalt) + "\n")
             .write(toFile: PSK.defaultPath, atomically: true, encoding: .utf8)
+        // T2 Change 2 made the legacy fixed-salt path opt-in: by default a
+        // deployment with a per-deployment salt refuses the pre-0.17 MAC. This
+        // case still pins the compatibility matrix, so it runs under the same
+        // opt-in an operator would use ($BOLTKVM_ALLOW_LEGACY_SALT=1); the
+        // default-deny behaviour itself is pinned wire-level in KeygenTests.
+        setenv("BOLTKVM_ALLOW_LEGACY_SALT", "1", 1)
+        defer { unsetenv("BOLTKVM_ALLOW_LEGACY_SALT") }
         let legacySalt = Data("boltkvm-psk-v1".utf8)
         let saltedKey = try XCTUnwrap(PSK.stretch(password, salt: Data(1...16)))
         let legacyKey = try XCTUnwrap(PSK.stretch(password))
