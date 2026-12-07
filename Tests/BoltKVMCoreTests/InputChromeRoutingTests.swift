@@ -1,25 +1,213 @@
 import XCTest
 import AppKit
+import Darwin
 @testable import BoltKVMCore
 
-/// The fullscreen toolbar sits above the shifted picture. A click at or above
-/// the picture's top edge must stay local; only points inside the picture may be
-/// forwarded to the remote Mac. This is the regression guard for the
-/// "toolbar click goes through to the app below" bug.
+/// 点击路由端到端：真实窗口 + 合成 NSEvent，直接驱动
+/// `WindowInputCapture.route`。覆盖任务书列的四种情形——窗口模式、
+/// 全屏 HUD 隐藏、全屏 HUD 显示时点击 HUD 不转发远端、点击画面正常转发。
+/// 路由完全由事件自身位置的 hit test 决定，不再依赖屏幕坐标偏移。
+/// AppKit 的窗口/视图只能在主线程动，整个用例挂 @MainActor。
+@MainActor
 final class InputChromeRoutingTests: XCTestCase {
-    private let videoTop: CGFloat = 1640
+    private let size = CGSize(width: 1200, height: 800)
+    /// socketpair 的另一端，让 InputSender 的发送成功落地。
+    private var peerFD: Int32 = -1
+    /// 用过的窗口，下一个用例开始时统一收掉（tearDown 的基方法是非隔离
+    /// 的，动不了这些主线程状态；改在每个用例开头 reset）。
+    private var windows: [NSWindow] = []
 
-    func testPointInsideToolbarBandIsChrome() {
-        XCTAssertTrue(WindowInputCapture.pointerIsInChrome(pointerY: 1690, videoTop: videoTop))
-        XCTAssertTrue(WindowInputCapture.pointerIsInChrome(pointerY: 1641, videoTop: videoTop))
+    /// 每个用例开头调用：清掉上一个用例可能残留的全局 HUD 引用与窗口。
+    private func resetFixture() {
+        FullScreenHUDView.current = nil
+        for window in windows { window.orderOut(nil) }
+        windows.removeAll()
+        if peerFD >= 0 { close(peerFD); peerFD = -1 }
     }
 
-    func testPointInsidePictureIsNotChrome() {
-        XCTAssertFalse(WindowInputCapture.pointerIsInChrome(pointerY: 1639, videoTop: videoTop))
-        XCTAssertFalse(WindowInputCapture.pointerIsInChrome(pointerY: 0, videoTop: videoTop))
+    // MARK: - Fixtures
+
+    /// 窗口 + 画面视图。`videoTop` 是画面上沿在 contentView 坐标里的高度：
+    /// 传满高即全屏铺满，传“满高-52”即窗口模式（上方留一条 chrome 带）。
+    private func makeWindow(videoTop: CGFloat) -> (NSWindow, NSView) {
+        // 用 nonactivatingPanel：xctest 宿主激活不了（active=false），普通
+        // 窗口做不成 key window；nonactivatingPanel 无需激活即可成为 key，
+        // 合成点击才能走到完整的画面路由。
+        let window = NSPanel(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled, .resizable, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let video = NSView(frame: CGRect(x: 0, y: 0, width: size.width, height: videoTop))
+        window.contentView!.addSubview(video)
+        windows.append(window)
+        return (window, video)
     }
 
-    func testPictureTopEdgeItselfIsNotChrome() {
-        XCTAssertFalse(WindowInputCapture.pointerIsInChrome(pointerY: videoTop, videoTop: videoTop))
+    /// 在 contentView 顶部挂一个胶囊 HUD（不真正 install，测试里手工定框）。
+    private func installHUD(in window: NSWindow) -> FullScreenHUDView {
+        let hud = FullScreenHUDView(actions: FullScreenHUDView.Actions(
+            missionControl: {}, desktop: {}, hotkeys: {}, exitFullScreen: {},
+            pointerEntered: {}, pointerLeft: {}
+        ))
+        hud.frame = CGRect(x: 300, y: size.height - 60, width: 600, height: 52)
+        window.contentView!.addSubview(hud)
+        // “HUD 或其子视图”里的子视图：模拟按钮。
+        let button = NSView(frame: CGRect(x: 20, y: 10, width: 80, height: 32))
+        hud.addSubview(button)
+        FullScreenHUDView.current = hud
+        return hud
+    }
+
+    private func makeCapture(video: NSView) -> WindowInputCapture {
+        var fds: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        peerFD = fds[1]
+        let capture = WindowInputCapture(conn: TCPConnection(fd: fds[0]), view: video)
+        // 画面比例 = 视图比例：fit 覆盖整个视图，位置换算不受黑边干扰。
+        capture.aspectProvider = { [weak video] in
+            guard let video, video.bounds.height > 0 else { return 0 }
+            return video.bounds.width / video.bounds.height
+        }
+        return capture
+    }
+
+    /// contentView 坐标 → window base 坐标（合成事件的 locationInWindow）。
+    private func location(_ x: CGFloat, _ y: CGFloat, window: NSWindow) -> NSPoint {
+        window.contentView!.convert(NSPoint(x: x, y: y), to: nil)
+    }
+
+    private func click(_ x: CGFloat, _ y: CGFloat, window: NSWindow) -> NSEvent {
+        NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: location(x, y, window: window),
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1.0
+        )!
+    }
+
+    private func moved(_ x: CGFloat, _ y: CGFloat, window: NSWindow) -> NSEvent {
+        NSEvent.mouseEvent(
+            with: .mouseMoved,
+            location: location(x, y, window: window),
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 0,
+            pressure: 0
+        )!
+    }
+
+    /// 鼠标按下要求 key window（激活点击归 AppKit）。窗口是
+    /// nonactivatingPanel（见 makeWindow）：无需激活，orderFront +
+    /// makeKey 即可成为 key；直接 makeKey 而不先展示是 no-op。
+    @discardableResult
+    private func makeKey(_ window: NSWindow) -> Bool {
+        window.orderFrontRegardless()
+        window.makeKey()
+        return window.isKeyWindow
+    }
+
+    // MARK: 情形一：窗口模式
+
+    func testWindowedClickInsidePictureForwards() throws {
+        resetFixture()
+        let (window, video) = makeWindow(videoTop: size.height - 52)
+        let capture = makeCapture(video: video)
+        guard makeKey(window) else {
+            throw XCTSkip("test environment cannot make the window key; run under a GUI session")
+        }
+        let center = location(size.width / 2, (size.height - 52) / 2, window: window)
+        XCTAssertNil(capture.route(click(center.x, center.y, window: window)),
+                     "picture click must be forwarded and swallowed locally")
+        XCTAssertEqual(capture.forwardedEventCount, 1)
+    }
+
+    func testWindowedClickOnChromeBandStaysLocal() throws {
+        let (window, video) = makeWindow(videoTop: size.height - 52)
+        let capture = makeCapture(video: video)
+        guard makeKey(window) else {
+            throw XCTSkip("test environment cannot make the window key; run under a GUI session")
+        }
+        // 画面上沿之上（标题栏+工具栏带）永远是本机 chrome。
+        let band = location(size.width / 2, size.height - 20, window: window)
+        XCTAssertNotNil(capture.route(click(band.x, band.y, window: window)),
+                        "chrome-band click must stay local")
+        XCTAssertNotNil(capture.route(moved(band.x, band.y, window: window)),
+                        "chrome-band move must stay local")
+        XCTAssertEqual(capture.forwardedEventCount, 0)
+    }
+
+    // MARK: 情形二：全屏、HUD 隐藏
+
+    func testFullScreenWithHiddenHUDForwardsPictureClick() throws {
+        let (window, video) = makeWindow(videoTop: size.height)
+        let capture = makeCapture(video: video)
+        let hud = installHUD(in: window)
+        hud.isHidden = true          // 装了但没显示：不拦点击
+        guard makeKey(window) else {
+            throw XCTSkip("test environment cannot make the window key; run under a GUI session")
+        }
+        let center = location(size.width / 2, size.height / 2, window: window)
+        let baseline = capture.forwardedEventCount
+        XCTAssertNil(capture.route(click(center.x, center.y, window: window)),
+                     "hidden HUD must not intercept picture clicks")
+        XCTAssertNil(capture.route(moved(center.x, center.y, window: window)),
+                     "hidden HUD must not intercept picture moves")
+        XCTAssertEqual(capture.forwardedEventCount, baseline + 2,
+                       "both the click and the move must reach the remote")
+    }
+
+    // MARK: 情形三：全屏、HUD 显示，点在 HUD 上
+
+    func testFullScreenVisibleHUDClickStaysLocal() throws {
+        let (window, video) = makeWindow(videoTop: size.height)
+        let capture = makeCapture(video: video)
+        let hud = installHUD(in: window)
+        hud.isHidden = false
+        hud.alphaValue = 1
+        guard makeKey(window) else {
+            throw XCTSkip("test environment cannot make the window key; run under a GUI session")
+        }
+        // 点在 HUD 本体上。
+        let onHud = location(600, size.height - 30, window: window)
+        XCTAssertNotNil(capture.route(click(onHud.x, onHud.y, window: window)),
+                        "HUD click must stay local")
+        // 点在 HUD 的子视图（按钮）上同样放行。
+        let onChild = location(340, size.height - 40, window: window)
+        XCTAssertNotNil(capture.route(click(onChild.x, onChild.y, window: window)),
+                        "HUD child click must stay local")
+        // HUD 上的移动也不转发。
+        XCTAssertNotNil(capture.route(moved(onHud.x, onHud.y, window: window)),
+                        "HUD move must stay local")
+        XCTAssertEqual(capture.forwardedEventCount, 0)
+    }
+
+    // MARK: 情形四：全屏、HUD 显示，点在画面上
+
+    func testFullScreenVisibleHUDClickOnPictureStillForwards() throws {
+        resetFixture()
+        let (window, video) = makeWindow(videoTop: size.height)
+        let capture = makeCapture(video: video)
+        let hud = installHUD(in: window)
+        hud.isHidden = false
+        hud.alphaValue = 1
+        guard makeKey(window) else {
+            throw XCTSkip("test environment cannot make the window key; run under a GUI session")
+        }
+        // HUD 挂在顶部，画面中下部不受它影响。
+        let lower = location(size.width / 2, size.height / 4, window: window)
+        XCTAssertNil(capture.route(click(lower.x, lower.y, window: window)),
+                     "HUD 显示时画面点击仍要正常转发")
+        XCTAssertEqual(capture.forwardedEventCount, 1)
     }
 }

@@ -368,6 +368,10 @@ final class WindowInputCapture {
         self.audioSelected = audioSelected
     }
 
+    /// 输入转发计数，与 `transmit` 同步递增；路由测试用它断言“这一下点了
+    /// 远端还是留在本机”。
+    var forwardedEventCount: Int { sent }
+
     func start() -> Bool {
         guard view != nil else { return false }
         let mask: NSEvent.EventTypeMask = [
@@ -380,9 +384,9 @@ final class WindowInputCapture {
         monitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
             guard let self else { return event }
             // Only the picture area belongs to the remote Mac. Everything else
-            // (the connection bar, the window title, menu shortcuts) has to keep
-            // working locally, so those events pass through untouched.
-            return self.handle(event)
+            // (the HUD, the window title, menu shortcuts) has to keep working
+            // locally, so those events pass through untouched.
+            return self.route(event)
         }
         log("input: window monitor started (no TCC needed)")
         return true
@@ -476,14 +480,11 @@ final class WindowInputCapture {
         return CGRect(x: bounds.minX, y: bounds.midY - h / 2, width: bounds.width, height: h)
     }
 
-    /// True when the pointer is above the top edge of the picture. In full
-    /// screen that band is the revealed toolbar (and the menu bar); forwarding a
-    /// click there is the click-through regression this type must not repeat.
-    static func pointerIsInChrome(pointerY: CGFloat, videoTop: CGFloat) -> Bool {
-        pointerY > videoTop
-    }
-
-    private func handle(_ event: NSEvent) -> NSEvent? {
+    /// Event routing: return nil when the event was forwarded to the remote
+    /// Mac (and must be swallowed locally), or the event itself when it stays
+    /// local. Internal rather than private so the routing tests can drive it
+    /// with synthesized events.
+    func route(_ event: NSEvent) -> NSEvent? {
         // Escape hatch: ⌃⌥⌘Q always reaches the local Mac (disconnect + quit).
         if event.type == .keyDown,
            event.keyCode == 12,
@@ -494,50 +495,44 @@ final class WindowInputCapture {
         }
         guard let view, let window = view.window else { return event }
         // Local monitors receive events for every window in the app, including
-        // the fullscreen toolbar overlay. Never let an event that AppKit has
+        // the popups we open (快捷键说明). Never let an event that AppKit has
         // already routed to another window fall through to the video hit test:
-        // the toolbar floats above the shifted picture, and treating its click
-        // as a picture click is exactly the old B16 "click-through" bug.
+        // treating it as a picture click is exactly the old "click-through" bug.
         if let eventWindow = event.window, eventWindow !== window {
             return event
         }
         // The first click on an inactive window belongs to AppKit (activate the
-        // window / toolbar), not to the remote Mac. Forwarding it would make a
-        // click on the toolbar act on the remote app instead.
+        // window), not to the remote Mac. Forwarding it would make that click
+        // act on the remote app instead.
         if event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .otherMouseDown,
            !window.isKeyWindow {
             window.makeKeyAndOrderFront(nil)
             return event
         }
-        // "Is the pointer over the picture" decides whether the remote or the
-        // local app gets the event, and it has to come from the screen position:
-        // in fullscreen a click on the revealing toolbar reported
-        // `locationInWindow` y=42 (inside the video) instead of the toolbar band,
-        // so clicks meant for 调度中心/桌面 were forwarded to the remote and
-        // swallowed before AppKit could route them to the button.
-        let inWindow = window.convertPoint(fromScreen: NSEvent.mouseLocation)
-        // Hit-test the theme frame, not the content view: fullscreen floats the
-        // toolbar above the content, and the content view answers "video" for a
-        // point AppKit would dispatch to the toolbar.
+        // "Does this event belong to the remote picture or to local chrome" is
+        // a plain hit test on the event's own location. Fullscreen has no
+        // separate toolbar band any more: the picture always fills the window
+        // and the HUD floats above it, so a hit on the visible HUD (or any of
+        // its subviews) stays local, and everything landing inside the picture
+        // forwards. No screen-coordinate offsets are involved.
+        let inWindow = event.locationInWindow
         let root = window.contentView?.superview ?? window.contentView
         let hit = root?.hitTest(inWindow)
+        let flags = UInt64(event.modifierFlags.rawValue)
+        if let hud = FullScreenHUDView.current, hud.isShown,
+           hit === hud || hit?.isDescendant(of: hud) == true {
+            if event.type == .leftMouseDown {
+                log("input: HUD click kept local")
+            }
+            releaseForwardedState(flags: flags)
+            return event
+        }
         let inVideo = hit === view || hit?.isDescendant(of: view) == true
         let point = view.convert(inWindow, from: nil)
         // The picture is centred with black bars, so map only inside the picture:
         // clicks on a bar belong to nobody and are passed through.
         let fit = fittedRect(in: view.bounds, aspect: aspectProvider?() ?? 0)
-        // Fullscreen reveals the toolbar as a separate overlay and shifts the
-        // picture down; points above the picture's top edge are chrome even if
-        // the theme-frame hit test happened to resolve them to the video. Use
-        // screen coordinates so this stays correct while the layout is moving.
-        let videoTopInWindow = view.convert(NSPoint(x: 0, y: view.bounds.maxY), to: nil).y
-        let videoTopInScreen = window.convertPoint(toScreen: NSPoint(x: 0, y: videoTopInWindow)).y
-        let inChrome = Self.pointerIsInChrome(pointerY: NSEvent.mouseLocation.y, videoTop: videoTopInScreen)
-        let flags = UInt64(event.modifierFlags.rawValue)
-        if inChrome, event.type == .leftMouseDown {
-            log("input: chrome click kept local (pointerY=\(Int(NSEvent.mouseLocation.y)) videoTop=\(Int(videoTopInScreen)))")
-        }
-        if !inVideo || !fit.contains(point) || inChrome {
+        if !inVideo || !fit.contains(point) {
             // The pointer left the picture. Anything we forwarded and never saw
             // the release for stays down on the remote, and a stuck ⌃ turns the
             // next plain click into a control-click — i.e. a right click. Hand

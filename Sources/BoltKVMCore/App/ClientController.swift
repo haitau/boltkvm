@@ -23,21 +23,10 @@ final class ClientController: NSWindowController, NSWindowDelegate {
     private var remotePixelSize = NSSize.zero
     /// Colour pipeline the stream is actually using, shown as "P3" when wide.
     private var streamColor = ColorMode.standard
-    private var chromeTimer: Timer?
-    private var appliedFullScreen: Bool?
-    private var didLogInvisibleWindow = false
     /// Height of the native titlebar + toolbar band, measured while windowed.
-    /// Full screen reuses it for the one tick between "toolbar shown" and the
-    /// window reporting the new content layout rect.
+    /// Only the windowed layout still needs it: fullscreen shows no toolbar at
+    /// all — the picture fills the screen and the HUD is an overlay.
     private var chromeHeight: CGFloat = 52
-    /// The first fullscreen reveal of the native toolbar can lay out its items
-    /// blank on this macOS; one hidden visible pass fixes it. Keep the extra
-    /// pass out of later reveals so they stay instant.
-    private var fullScreenToolbarPrimed = false
-    /// When the pointer first reached the top edge; the toolbar only appears
-    /// after a short dwell so brushing the edge mid-click does not move the
-    /// picture.
-    private var topEdgeEnteredAt: Date?
 
     private static let tbMission = NSToolbarItem.Identifier("boltkvm.missionControl")
     private static let tbDesktop = NSToolbarItem.Identifier("boltkvm.desktop")
@@ -52,6 +41,13 @@ final class ClientController: NSWindowController, NSWindowDelegate {
     /// second press does what the title says instead of toggling the remote back.
     private var desktopToolbarItem: NSToolbarItem?
     private var desktopHidden = false
+    /// 全屏悬浮胶囊 HUD 及其顶部触发带。只在全屏安装（进入全屏时装、退出时
+    /// 拆，见 `reconcileFullScreenChrome`），画面本身始终 100% 铺满。
+    private var hud: FullScreenHUDView?
+    private var hudTrigger: FullScreenHUDTriggerStrip?
+    /// 指针离开 HUD/触发带后的宽限计时：穿过触发带与 HUD 之间的小缝、在
+    /// 按钮之间移动，都不应让 HUD 闪没。
+    private var hudHideWorkItem: DispatchWorkItem?
 
     /// Set when the list window opens this controller: prefills the fields and
     /// connects right away.
@@ -65,10 +61,12 @@ final class ClientController: NSWindowController, NSWindowDelegate {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1200, height: 760),
             // Full-size content is what keeps AppKit from *resizing* the
-            // fullscreen window when the toolbar reappears. Without it the
-            // window loses the toolbar's height, the Metal drawable changes
-            // aspect, and the remote picture is rescaled instead of moving down
-            // as one piece (the Screen Sharing behaviour).
+            // window whenever chrome appears or disappears. Without it the
+            // window's content height churns on every transition, the Metal
+            // drawable changes aspect, and the remote picture is rescaled.
+            // Fullscreen shows no native toolbar at all — the HUD is a plain
+            // subview — so this also guarantees the content rect is the whole
+            // screen from the first frame.
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -112,8 +110,8 @@ final class ClientController: NSWindowController, NSWindowDelegate {
 
         let content = window.contentView!
         // The video is laid out by `layoutVideo()` rather than pinned to all
-        // four edges: in fullscreen the toolbar is an overlay and the picture
-        // has to move down without being resized.
+        // four edges: fullscreen always fills the whole content view, while the
+        // windowed picture sits below the titlebar + toolbar band.
         content.wantsLayer = true
         content.layer?.backgroundColor = NSColor.black.cgColor
         content.addSubview(videoView)
@@ -181,7 +179,9 @@ final class ClientController: NSWindowController, NSWindowDelegate {
         toolbarStatusLabel.textColor = .secondaryLabelColor
         toolbarStatusLabel.alignment = .right
         installToolbar()
-        setupFullScreenChrome()
+        // 跟踪区（HUD 顶部触发带）的 entered/exited 事件由窗口投递；这个开关
+        // 保持打开，与旧轮询实现一致。
+        window.acceptsMouseMovedEvents = true
         layoutVideo()
     }
 
@@ -195,9 +195,10 @@ final class ClientController: NSWindowController, NSWindowDelegate {
     // MARK: - Toolbar
 
     /// Screen Sharing's layout: 控制 | App 调度中心 桌面 | 全屏.
-    /// The toolbar also survives fullscreen, where AppKit reveals it when the
-    /// pointer reaches the top edge — the reason the remote actions live here
-    /// rather than in the connect bar (which fullscreen hides).
+    /// The toolbar belongs to the windowed mode only. Fullscreen never shows
+    /// it (the HUD replaces it), which is also why the remote actions live
+    /// here rather than in the connect bar: the HUD buttons reuse the same
+    /// targets.
     private func installToolbar() {
         let toolbar = NSToolbar(identifier: "boltkvm.client")
         toolbar.delegate = self
@@ -236,223 +237,184 @@ final class ClientController: NSWindowController, NSWindowDelegate {
     ///
     /// Windowed: below the titlebar + toolbar band, which is what the old
     /// Auto Layout pinning did.
-    /// Fullscreen, toolbar hidden: the whole screen.
-    /// Fullscreen, toolbar shown: the same size, shifted down by the toolbar
-    /// height. The top of the remote screen starts just below the toolbar and
-    /// the bottom goes off-screen, exactly like Screen Sharing; the drawable is
-    /// never resized, so the picture cannot change aspect ratio. `chrome` is
-    /// the band height (52 pt windowed; 68/98 pt fullscreen depending on
-    /// whether the menu bar is showing), passed in so the geometry is unit
+    /// Fullscreen: the whole content view, always. The HUD is a plain overlay
+    /// and never moves the picture, so the old 52/82 pt toolbar shift is gone;
+    /// the drawable can therefore never change aspect in fullscreen. `chrome`
+    /// is the windowed band height (52 pt), passed in so the geometry is unit
     /// testable without a window.
     enum ChromeLayout {
-        static func videoFrame(content: CGSize, chrome: CGFloat,
-                               fullScreen: Bool, toolbarVisible: Bool) -> CGRect {
+        static func videoFrame(content: CGSize, chrome: CGFloat, fullScreen: Bool) -> CGRect {
             let width = max(0, content.width)
             let height = max(0, content.height)
-            if fullScreen, toolbarVisible {
-                let shift = min(max(0, chrome), height)
-                return CGRect(x: 0, y: -shift, width: width, height: height)
+            if fullScreen {
+                return CGRect(origin: .zero, size: CGSize(width: width, height: height))
             }
-            let visibleHeight = fullScreen ? height : max(0, height - chrome)
-            return CGRect(x: 0, y: 0, width: width, height: visibleHeight)
+            return CGRect(x: 0, y: 0, width: width, height: max(0, height - chrome))
         }
     }
 
-    /// Recompute the video frame from the window's current chrome state. Cheap
-    /// enough to call from the 5 Hz fullscreen poll.
+    /// Recompute the video frame from the window's current chrome state. There
+    /// is no polling any more: this runs on real events (resize, fullscreen
+    /// transitions, remote format changes) only.
     private func layoutVideo() {
         guard let window, let content = window.contentView else { return }
-        // AppKit can recreate the separator when the toolbar visibility
-        // changes; keep it off on every layout tick, not only on entry.
+        // AppKit can recreate the separator when chrome visibility changes;
+        // keep it off on every layout, not only on entry.
         if window.titlebarSeparatorStyle != .none {
             window.titlebarSeparatorStyle = .none
         }
-        let bounds = content.bounds
-        let measured = max(0, bounds.height - window.contentLayoutRect.height)
-        if measured > 0 { chromeHeight = measured }
-        let toolbarVisible = window.toolbar?.isVisible ?? false
         let fullScreen = window.styleMask.contains(.fullScreen)
         // In fullscreen the titlebar's extra strip otherwise sits over the
         // remote menu bar; hide it there and restore the windowed title so the
-        // remote system bar stays visible below the toolbar.
+        // native controls stay legible.
         let titleVisibility: NSWindow.TitleVisibility = fullScreen ? .hidden : .visible
         if window.titleVisibility != titleVisibility {
             window.titleVisibility = titleVisibility
         }
-        // The tick that reveals the toolbar runs before AppKit publishes the
-        // new contentLayoutRect; use the last known band height for that frame
-        // instead of showing one unshifted frame.
-        var chrome = measured > 0 ? measured : (toolbarVisible ? chromeHeight : 0)
-        if fullScreen, toolbarVisible {
-            chrome = fullScreenChromeHeight
-        }
+        let chrome = fullScreen ? 0 : measuredChromeHeight(in: window)
         let frame = ChromeLayout.videoFrame(
-            content: bounds.size,
+            content: content.bounds.size,
             chrome: chrome,
-            fullScreen: fullScreen,
-            toolbarVisible: toolbarVisible
+            fullScreen: fullScreen
         )
         if videoView.frame != frame {
             videoView.frame = frame
         }
     }
 
-    /// The AppKit child window that hosts the fullscreen toolbar. Its frame is
-    /// the only authoritative source for where the toolbar actually ends.
-    private var fullScreenToolbarWindow: NSWindow? {
-        window?.childWindows?.first {
-            String(describing: type(of: $0)).contains("ToolbarFullScreen")
-        }
-    }
+    // MARK: - Fullscreen transitions
 
-    private var fullScreenChromeHeight: CGFloat {
-        guard let window else { return 52 }
-        let measured = window.contentView.map {
-            $0.bounds.height - window.contentLayoutRect.height
-        } ?? 0
-        let base = (measured >= 40 && measured <= 140) ? measured : 52
-        // The visible toolbar is 52 pt. When the app menu bar pops out in
-        // fullscreen, AppKit moves the toolbar child down by the menu bar height
-        // (about 30 pt); the remote picture must move by both, otherwise the
-        // toolbar covers the remote Mac's system menu bar. The child's top off-
-        // set is the menu bar height; never use its 68 pt height (bottom 16 pt
-        // is transparent, which would leave a black strip).
-        let screenTop = window.screen?.frame.maxY ?? window.frame.maxY
-        let childTop = fullScreenToolbarWindow?.frame.maxY ?? screenTop
-        let menuOffset = max(0, min(60, screenTop - childTop))
-        return base + menuOffset
-    }
-
-    /// Neither the `windowWillEnterFullScreen` delegate callbacks nor the
-    /// did-* notifications fired for this window (verified with temporary logs),
-    /// so the fullscreen chrome is polled instead: the style mask is the truth,
-    /// and the pointer position decides whether the toolbar is out. This is the
-    /// Screen Sharing behaviour — hidden by default, revealed at the top edge.
-    private func setupFullScreenChrome() {
+    /// Align the chrome with the style mask. Every fullscreen transition
+    /// callback and every resize funnels through here, so the state survives
+    /// even if AppKit skips or repeats a callback — and there is no polling:
+    /// something happens (transition, resize) or nothing changes.
+    ///
+    /// Fullscreen: the native toolbar is pinned hidden — no code path sets it
+    /// visible again while the mask contains `.fullScreen`, so AppKit never
+    /// builds its fullscreen toolbar overlay in the first place — and the HUD
+    /// is installed above the picture. Windowed: the native toolbar comes back
+    /// untouched and the HUD is removed.
+    private func reconcileFullScreenChrome() {
         guard let window else { return }
-        window.acceptsMouseMovedEvents = true
-        let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
-            self?.tickChrome()
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        chromeTimer = timer
-    }
-
-    /// Reveal the native toolbar. On the first reveal of a fullscreen session,
-    /// give AppKit one extra visible pass: the first pass creates the
-    /// `NSToolbarFullScreenWindow`, the second lays out its standard items.
-    /// Without this the first top-edge dwell can show an empty band.
-    private func revealFullScreenToolbar() {
-        guard let window, let toolbar = window.toolbar else { return }
-        if fullScreenToolbarPrimed {
-            toolbar.isVisible = true
-            layoutVideo()
-            log("fs: toolbar shown at the top edge (content shifted down by \(Int(fullScreenChromeHeight)) pt)")
-            return
-        }
-        fullScreenToolbarPrimed = true
-        toolbar.isVisible = true
-        layoutVideo()
-        DispatchQueue.main.async { [weak self] in
-            guard let self, let window = self.window,
-                  window.styleMask.contains(.fullScreen) else { return }
-            window.toolbar?.isVisible = false
-            self.layoutVideo()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-                guard let self, let window = self.window,
-                      window.styleMask.contains(.fullScreen) else { return }
-                window.toolbar?.validateVisibleItems()
-                window.toolbar?.isVisible = true
-                self.layoutVideo()
-                log("fs: toolbar shown at the top edge (content shifted down by \(Int(self.fullScreenChromeHeight)) pt)")
-            }
-        }
-    }
-
-    private func tickChrome() {
-        guard let window else { return }
-        // B2 instrumentation: the window has vanished before while the session was
-        // still streaming. Record whether it was *closed* (windowWillClose logs a
-        // stack) or merely stopped being visible.
-        if !window.isVisible && !didLogInvisibleWindow {
-            didLogInvisibleWindow = true
-            log("window: not visible (closed=\(window.isReleasedWhenClosed), session=\(session?.isActive == true), key=\(window.isKeyWindow))")
-        } else if window.isVisible {
-            didLogInvisibleWindow = false
-        }
         let fullScreen = window.styleMask.contains(.fullScreen)
-        if appliedFullScreen != fullScreen {
-            appliedFullScreen = fullScreen
-            window.toolbar?.isVisible = !fullScreen
-            fullScreenToolbarPrimed = false
-            window.titlebarSeparatorStyle = .none
-            topEdgeEnteredAt = nil
-            layoutVideo()
-            log("fs: chrome applied (fullscreen=\(fullScreen), fullSizeContent=true)")
-            if fullScreen {
-                // Give AppKit a hidden visible pass before the user reaches the
-                // top edge. The fullscreen toolbar window is created lazily and
-                // its first pass can be empty; warming it here keeps the first
-                // real reveal instant. Skip if the pointer is already at the
-                // top, since the reveal path has its own fallback.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
-                    guard let self, let window = self.window,
-                          window.styleMask.contains(.fullScreen),
-                          window.toolbar?.isVisible != true,
-                          NSEvent.mouseLocation.y < (window.screen?.frame.maxY ?? 0) - 110
-                    else { return }
-                    // Lay out the fullscreen toolbar invisibly: the first real
-                    // user reveal then reuses a populated NSToolbarFullScreenWindow.
-                    self.fullScreenToolbarWindow?.alphaValue = 0
-                    window.toolbar?.isVisible = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                        guard let self, let window = self.window,
-                              window.styleMask.contains(.fullScreen) else { return }
-                        window.toolbar?.isVisible = false
-                        self.fullScreenToolbarWindow?.alphaValue = 1
-                        self.layoutVideo()
-                        self.fullScreenToolbarPrimed = true
-                    }
-                }
-            }
+        if fullScreen {
+            window.toolbar?.isVisible = false
+            if hud == nil { installFullScreenHUD() }
+        } else if hud != nil {
+            removeFullScreenHUD()
+            window.toolbar?.isVisible = true
         }
-        guard fullScreen, let screen = window.screen else {
-            layoutVideo()
-            return
-        }
-        let y = NSEvent.mouseLocation.y
-        let top = screen.frame.maxY
-        let visible = window.toolbar?.isVisible ?? false
-        // A short dwell at the edge avoids popping the chrome (and moving the
-        // picture) when the pointer merely crosses the top on its way to a
-        // remote menu item.
-        if y > top - 4 {
-            if visible {
-                topEdgeEnteredAt = nil
-            } else {
-                if topEdgeEnteredAt == nil { topEdgeEnteredAt = Date() }
-                if let entered = topEdgeEnteredAt, Date().timeIntervalSince(entered) >= 0.2 {
-                    topEdgeEnteredAt = nil
-                    revealFullScreenToolbar()
-                }
-            }
-        } else {
-            topEdgeEnteredAt = nil
-            // Revealing the toolbar moves the pointer's relative position by the
-            // toolbar height; the hide threshold has to clear that band or the
-            // two states fight (the old 110 pt hysteresis).
-            if y < top - 110, visible {
-                window.toolbar?.isVisible = false
-                layoutVideo()
-                log("fs: toolbar hidden")
-            }
-        }
-        // Covers the window/content relayout that follows a toolbar change.
+    }
+
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        guard let window else { return }
+        window.toolbar?.isVisible = false
+        window.titleVisibility = .hidden
+        window.titlebarSeparatorStyle = .none
+        reconcileFullScreenChrome()
+        log("fs: will enter fullscreen; toolbar pinned hidden, HUD armed")
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        // AppKit toggles the visibility once itself during the transition; pin
+        // it again after the animation settles, then lay out against the final
+        // content rect.
+        window?.toolbar?.isVisible = false
+        reconcileFullScreenChrome()
         layoutVideo()
+        log("fs: did enter fullscreen; picture fills the screen, HUD on the top edge")
+    }
+
+    func windowWillExitFullScreen(_ notification: Notification) {
+        // Leaving fullscreen drops the HUD immediately (no fade while the
+        // window is mid-transition) and hands chrome back to windowed mode.
+        cancelHUDHide()
+        hud?.hide(animated: false)
+        log("fs: will exit fullscreen; HUD dropped, toolbar comes back")
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        reconcileFullScreenChrome()
+        layoutVideo()
+        log("fs: did exit fullscreen; native toolbar restored")
+    }
+
+    // MARK: - Fullscreen HUD
+
+    /// 指针离开 HUD/触发带后，留这么长的时间再淡出：跨过触发带与 HUD 之间
+    /// 的小缝、或在按钮之间移动时，不应让 HUD 闪没。
+    private static let hudHideGrace: TimeInterval = 0.3
+
+    /// 安装胶囊 HUD 与顶部触发带，挂到 contentView 最上层。幂等。
+    private func installFullScreenHUD() {
+        guard let window, let content = window.contentView, hud == nil else { return }
+
+        let strip = FullScreenHUDTriggerStrip()
+        strip.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(strip, positioned: .above, relativeTo: videoView)
+        NSLayoutConstraint.activate([
+            strip.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            strip.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            strip.topAnchor.constraint(equalTo: content.topAnchor),
+            strip.heightAnchor.constraint(equalToConstant: FullScreenHUDView.topTriggerBandHeight),
+        ])
+        strip.onPointerEntered = { [weak self] in self?.hudDidEnterTriggerBand() }
+        strip.onPointerExited = { [weak self] in self?.hudDidLeaveTriggerBand() }
+
+        let view = FullScreenHUDView(actions: FullScreenHUDView.Actions(
+            missionControl: { [weak self] in self?.showMissionControl() },
+            desktop: { [weak self] in self?.showDesktop() },
+            hotkeys: { [weak self] in self?.showHotkeyHelp() },
+            exitFullScreen: { [weak self] in self?.toggleFullScreenAction(nil) },
+            pointerEntered: { [weak self] in
+                // 取消待执行的淡出；若淡出动画已在途，show() 会从头重播入场。
+                self?.cancelHUDHide()
+                self?.hud?.show()
+            },
+            pointerLeft: { [weak self] in self?.scheduleHUDHide() }
+        ))
+        view.install(in: content)
+        view.setStatus(statusLine)
+        view.setDesktop(title: desktopHidden ? L.t("client.toolbar.desktop.restore")
+                                             : L.t("client.toolbar.desktop"))
+        hud = view
+        hudTrigger = strip
+        // WindowInputCapture 用这个静态引用判断“点在不在 HUD 上”。
+        FullScreenHUDView.current = view
+        log("fs: HUD installed (trigger band \(Int(FullScreenHUDView.topTriggerBandHeight)) pt, fade \(FullScreenHUDView.fadeDuration)s)")
+    }
+
+    private func removeFullScreenHUD() {
+        cancelHUDHide()
+        hud?.removeFromSuperview()
+        hudTrigger?.removeFromSuperview()
+        hud = nil
+        hudTrigger = nil
+        FullScreenHUDView.current = nil
+    }
+
+    private func cancelHUDHide() {
+        hudHideWorkItem?.cancel()
+        hudHideWorkItem = nil
+    }
+
+    private func scheduleHUDHide() {
+        cancelHUDHide()
+        let item = DispatchWorkItem { [weak self] in self?.hud?.hide() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.hudHideGrace, execute: item)
+        hudHideWorkItem = item
+    }
+
+    private func hudDidEnterTriggerBand() {
+        cancelHUDHide()
+        hud?.show()
+    }
+
+    private func hudDidLeaveTriggerBand() {
+        scheduleHUDHide()
     }
 
     deinit {
-        chromeTimer?.invalidate()
         reportTimer?.invalidate()
     }
 
@@ -502,7 +464,7 @@ final class ClientController: NSWindowController, NSWindowDelegate {
 
         // A resolution change while fullscreen must not resize the window: the
         // renderer letterboxes the new aspect, and layoutVideo keeps the
-        // toolbar shift intact.
+        // picture filling the screen (the HUD floats above it).
         if window.styleMask.contains(.fullScreen) {
             layoutVideo()
             updateScalePercent()
@@ -553,10 +515,11 @@ final class ClientController: NSWindowController, NSWindowDelegate {
         return measured > 0 ? measured : chromeHeight
     }
 
-    /// `已连接 · 24 fps · 385 Mbps · 92%` lives in the toolbar's trailing edge.
-    /// The trailing percentage is the picture scale: 100% is 1:1 (sharp), lower
+    /// `已连接 · 24 fps · 385 Mbps · 92%` lives in the toolbar's trailing edge
+    /// while windowed and in the HUD's status label while fullscreen. The
+    /// trailing percentage is the picture scale: 100% is 1:1 (sharp), lower
     /// means the window is smaller than the stream and the image is resampled.
-    private func refreshToolbarStatus() {
+    private var statusLine: String {
         var parts: [String] = []
         if !stateText.isEmpty { parts.append(stateText) }
         if !statsText.isEmpty { parts.append(statsText) }
@@ -566,7 +529,13 @@ final class ClientController: NSWindowController, NSWindowDelegate {
         if session?.isActive == true, streamColor == .wide {
             parts.append("P3")
         }
-        toolbarStatusLabel.stringValue = parts.joined(separator: " · ")
+        return parts.joined(separator: " · ")
+    }
+
+    private func refreshToolbarStatus() {
+        let line = statusLine
+        toolbarStatusLabel.stringValue = line
+        hud?.setStatus(line)
     }
 
     // MARK: - Remote system shortcuts
@@ -651,13 +620,18 @@ final class ClientController: NSWindowController, NSWindowDelegate {
     }
 
     private func updateDesktopButton() {
-        guard let item = desktopToolbarItem else { return }
-        item.label = desktopHidden ? L.t("client.toolbar.desktop.restore")
-                                   : L.t("client.toolbar.desktop")
-        item.paletteLabel = item.label
-        item.toolTip = desktopHidden ? L.t("client.toolbar.desktop.restore.tip")
-                                     : L.t("client.toolbar.desktop.tip")
-        item.image = toolbarImage(desktopHidden ? "macwindow.on.rectangle" : "display")
+        let title = desktopHidden ? L.t("client.toolbar.desktop.restore")
+                                  : L.t("client.toolbar.desktop")
+        let tip = desktopHidden ? L.t("client.toolbar.desktop.restore.tip")
+                                : L.t("client.toolbar.desktop.tip")
+        if let item = desktopToolbarItem {
+            item.label = title
+            item.paletteLabel = title
+            item.toolTip = tip
+            item.image = toolbarImage(desktopHidden ? "macwindow.on.rectangle" : "display")
+        }
+        // HUD 里是同一颗按钮的镜像；全屏下没有工具栏，标签必须跟着切。
+        hud?.setDesktop(title: title)
     }
 
     @objc func toggleFullScreenAction(_ sender: Any?) {
@@ -686,6 +660,9 @@ final class ClientController: NSWindowController, NSWindowDelegate {
     }
 
     func windowDidResize(_ notification: Notification) {
+        // 事件驱动的 chrome 兜底：即使某个全屏回调缺席，进入/退出全屏必然
+        // 伴随 resize，这里会补齐工具栏隐藏/HUD 安装；重复调用幂等。
+        reconcileFullScreenChrome()
         layoutVideo()
         updateScalePercent()
     }
@@ -758,4 +735,263 @@ extension ClientController: NSToolbarDelegate {
             return nil
         }
     }
+}
+
+// MARK: - Fullscreen HUD views
+
+/// 全屏悬浮胶囊 HUD：调度中心 / 桌面·还原窗口 / 快捷键说明 / 退出全屏 +
+/// 实时状态（`fps · Mbps · P3`），替代全屏下的原生工具栏。
+///
+/// 只在全屏安装（见 `ClientController.reconcileFullScreenChrome`）；画面
+/// 始终 100% 铺满，HUD 只是浮在上面的覆盖层。指针进入窗口顶部 4 pt 触发带
+/// （`FullScreenHUDTriggerStrip`）后 0.15 s 淡入并轻轻上滑，指针离开 HUD
+/// 后由控制器安排淡出。点击命中由 `WindowInputCapture` 经
+/// `FullScreenHUDView.current` 判定后放行为本地点击。
+final class FullScreenHUDView: NSVisualEffectView {
+    /// 淡入/淡出时长。
+    static let fadeDuration: TimeInterval = 0.15
+    /// 顶部触发带高度（pt）。与系统菜单栏/旧工具栏 dwell 手感一致。
+    static let topTriggerBandHeight: CGFloat = 4
+    /// HUD 顶边距窗口顶边的悬停距离。
+    static let topInset: CGFloat = 8
+
+    /// 当前活着的 HUD（主控端只有一个客户端窗口）。WindowInputCapture 在
+    /// ClientSession 里构造，而 ClientSession 不在本任务允许改动的文件里，
+    /// 所以点击路由直接读这个静态弱引用，不经过 session 的属性接线。
+    /// 只在主线程读写（HUD 生命周期与本地事件监听都在主线程）。
+    static weak var current: FullScreenHUDView?
+
+    /// 可点击状态：未隐藏且 alpha 已脱离 0（淡出动画期间仍算，命中判定
+    /// 与 hitTest 的实际结果一致）。
+    var isShown: Bool { !isHidden && alphaValue > 0.01 }
+
+    struct Actions {
+        let missionControl: () -> Void
+        let desktop: () -> Void
+        let hotkeys: () -> Void
+        let exitFullScreen: () -> Void
+        /// 指针进入 HUD（取消待执行的淡出）。
+        let pointerEntered: () -> Void
+        /// 指针离开 HUD（请求安排淡出）。
+        let pointerLeft: () -> Void
+    }
+    private var actions: Actions?
+
+    private let stack = NSStackView()
+    private let desktopButton = NSButton(title: "", target: nil, action: nil)
+    private let statusLabel = NSTextField(labelWithString: "")
+    private var topConstraint: NSLayoutConstraint?
+    /// show/hide 成对出现时作废旧回调。
+    private var generation = 0
+
+    init(actions: Actions) {
+        self.actions = actions
+        super.init(frame: .zero)
+        material = .hudWindow
+        blendingMode = .withinWindow
+        wantsLayer = true
+        layer?.cornerCurve = .continuous
+        buildControls()
+        prepareHidden()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func layout() {
+        super.layout()
+        // 胶囊圆角：半径 = 高度一半，随高度变化重算。
+        layer?.cornerRadius = max(0, bounds.height / 2)
+    }
+
+    /// 初始态：藏在窗口顶边之外、完全透明。
+    private func prepareHidden() {
+        alphaValue = .zero
+        isHidden = true
+    }
+
+    private func buildControls() {
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 14
+        stack.edgeInsets = NSEdgeInsets(top: 9, left: 18, bottom: 9, right: 18)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
+        ])
+
+        let mission = hudButton(L.t("client.toolbar.missionControl"), symbol: "square.grid.2x2",
+                                tip: L.t("client.toolbar.missionControl.tip"),
+                                action: #selector(missionFired))
+        let hotkeys = hudButton(L.t("client.toolbar.hotkeys"), symbol: "keyboard",
+                                tip: L.t("client.toolbar.hotkeys.tip"),
+                                action: #selector(hotkeysFired))
+        let exit = hudButton(Self.exitFullScreenTitle(), symbol: "arrow.down.right.and.arrow.up.left",
+                             tip: Self.exitFullScreenTitle(),
+                             action: #selector(exitFired))
+        statusLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        statusLabel.textColor = .secondaryLabelColor
+        desktopButton.image = NSImage(systemSymbolName: "display", accessibilityDescription: nil)
+        desktopButton.imagePosition = .imageLeading
+        desktopButton.isBordered = false
+        desktopButton.contentTintColor = .labelColor
+        desktopButton.font = .systemFont(ofSize: 12, weight: .medium)
+        desktopButton.target = self
+        desktopButton.action = #selector(desktopFired)
+
+        stack.addArrangedSubview(mission)
+        stack.addArrangedSubview(desktopButton)
+        stack.addArrangedSubview(hotkeys)
+        stack.addArrangedSubview(exit)
+        stack.addArrangedSubview(statusLabel)
+    }
+
+    private func hudButton(_ title: String, symbol: String, tip: String,
+                           action: Selector) -> NSButton {
+        let button = NSButton(title: title, target: nil, action: nil)
+        button.isBordered = false
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        button.imagePosition = .imageLeading
+        button.contentTintColor = .labelColor
+        button.font = .systemFont(ofSize: 12, weight: .medium)
+        button.toolTip = tip
+        button.target = self
+        button.action = action
+        return button
+    }
+
+    /// 「退出全屏」在 .strings 里没有现成键（本地化文件不在本任务改动范围），
+    /// 按系统首选语言做一次粗分；后续如需严格 l10n，再补键。
+    private static func exitFullScreenTitle() -> String {
+        let prefersChinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true
+        return prefersChinese ? "退出全屏" : "Exit Full Screen"
+    }
+
+    /// 挂进容器顶部居中；动画用它自己的 top 约束常数。
+    func install(in container: NSView) {
+        translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(self, positioned: .above, relativeTo: nil)
+        let top = topAnchor.constraint(equalTo: container.topAnchor, constant: Self.topInset)
+        NSLayoutConstraint.activate([
+            top,
+            centerXAnchor.constraint(equalTo: container.centerXAnchor),
+        ])
+        topConstraint = top
+        addTrackingArea(NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        ))
+    }
+
+    // MARK: HUD state
+
+    /// 淡入 + 轻微下滑入场（0.15 s）。完整在场时不动；淡出进行中被再次
+    /// 召回时，从头重播入场（旧实现会 no-op，指针停在触发带里而 HUD 淡没）。
+    func show() {
+        generation &+= 1
+        let gen = generation
+        guard isHidden || alphaValue < 0.999 else { return }
+        isHidden = false
+        topConstraint?.constant = Self.hiddenConstant(height: fittingSize.height)
+        alphaValue = .zero
+        superview?.layoutSubtreeIfNeeded()
+        NSAnimationContext.runAnimationGroup({ [weak self] context in
+            guard let self else { return }
+            context.duration = Self.fadeDuration
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            context.allowsImplicitAnimation = true
+            self.topConstraint?.animator().constant = Self.topInset
+            self.animator().alphaValue = 1
+            self.superview?.layoutSubtreeIfNeeded()
+        }, completionHandler: { [weak self] in
+            guard let self, self.generation == gen else { return }
+            self.isHidden = false
+        })
+    }
+
+    /// 淡出 + 上滑退场（0.15 s）；`animated: false` 用于退出全屏的瞬间拆除。
+    func hide(animated: Bool = true) {
+        guard !isHidden else { return }
+        generation &+= 1
+        let gen = generation
+        let hiddenConstant = Self.hiddenConstant(height: fittingSize.height)
+        guard animated else {
+            topConstraint?.constant = hiddenConstant
+            alphaValue = .zero
+            isHidden = true
+            superview?.layoutSubtreeIfNeeded()
+            return
+        }
+        NSAnimationContext.runAnimationGroup({ [weak self] context in
+            guard let self else { return }
+            context.duration = Self.fadeDuration
+            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            context.allowsImplicitAnimation = true
+            self.topConstraint?.animator().constant = hiddenConstant
+            self.animator().alphaValue = .zero
+            self.superview?.layoutSubtreeIfNeeded()
+        }, completionHandler: { [weak self] in
+            guard let self, self.generation == gen else { return }
+            self.isHidden = true
+        })
+    }
+
+    /// 藏到窗口顶边之外（滑出动画的终点/滑入动画的起点）。
+    private static func hiddenConstant(height: CGFloat) -> CGFloat {
+        -(max(0, height) + topInset + 4)
+    }
+
+    func setStatus(_ text: String) {
+        statusLabel.stringValue = text
+    }
+
+    func setDesktop(title: String) {
+        desktopButton.title = title
+    }
+
+    // MARK: Pointer tracking
+
+    override func mouseEntered(with event: NSEvent) {
+        actions?.pointerEntered()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        actions?.pointerLeft()
+    }
+
+    @objc private func missionFired() { actions?.missionControl() }
+    @objc private func hotkeysFired() { actions?.hotkeys() }
+    @objc private func exitFired() { actions?.exitFullScreen() }
+    @objc private func desktopFired() { actions?.desktop() }
+}
+
+/// 窗口最上沿的透明触发带：指针进入即请求 HUD 淡入，离开后交给控制器安排
+/// 淡出。独立成视图是为了拿到 mouseEntered/Exited（跟踪区 owner 必须是
+/// 视图），顺带让顶部 4 pt 的点击天然落在本层，不穿透到远端画面。
+final class FullScreenHUDTriggerStrip: NSView {
+    var onPointerEntered: (() -> Void)?
+    var onPointerExited: (() -> Void)?
+    private var trackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { onPointerEntered?() }
+    override func mouseExited(with event: NSEvent) { onPointerExited?() }
 }

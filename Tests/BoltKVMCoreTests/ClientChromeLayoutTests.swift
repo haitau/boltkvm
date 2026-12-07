@@ -2,81 +2,64 @@ import XCTest
 import AppKit
 @testable import BoltKVMCore
 
-/// Geometry guard for the fullscreen toolbar. The bug was that revealing the
-/// toolbar resized the fullscreen window (content height shrank by the 52 pt
-/// band), so the Metal drawable changed aspect and the remote picture was
-/// rescaled. The picture must instead keep its size and move down as one piece.
+/// Geometry guard for the fullscreen chrome. The HUD is an overlay, so
+/// fullscreen must always map the picture onto the whole content view — no
+/// toolbar shift, no drawable resize — while the windowed picture sits below
+/// the native titlebar + toolbar band.
 final class ClientChromeLayoutTests: XCTestCase {
     private let content = CGSize(width: 3008, height: 1692)
     private let chrome: CGFloat = 52
 
+    // MARK: 窗口模式（原生工具栏保留，画面在其下方）
+
     func testWindowedPictureSitsBelowChrome() {
         let frame = ClientController.ChromeLayout.videoFrame(
-            content: content, chrome: chrome, fullScreen: false, toolbarVisible: true
+            content: content, chrome: chrome, fullScreen: false
         )
         XCTAssertEqual(frame, CGRect(x: 0, y: 0, width: 3008, height: 1640))
     }
 
-    func testFullscreenToolbarHiddenUsesWholeScreen() {
+    func testWindowedChromeLargerThanWindowIsClamped() {
         let frame = ClientController.ChromeLayout.videoFrame(
-            content: content, chrome: 0, fullScreen: true, toolbarVisible: false
+            content: CGSize(width: 800, height: 40), chrome: 100, fullScreen: false
         )
-        XCTAssertEqual(frame, CGRect(x: 0, y: 0, width: 3008, height: 1692))
+        XCTAssertEqual(frame, CGRect(x: 0, y: 0, width: 800, height: 0))
     }
 
-    func testFullscreenToolbarShownMovesPictureDownWithoutResizing() {
+    func testWindowedZeroContentStaysEmpty() {
         let frame = ClientController.ChromeLayout.videoFrame(
-            content: content, chrome: chrome, fullScreen: true, toolbarVisible: true
+            content: .zero, chrome: chrome, fullScreen: false
         )
-        XCTAssertEqual(frame, CGRect(x: 0, y: -52, width: 3008, height: 1692))
+        XCTAssertEqual(frame, .zero)
+    }
+
+    // MARK: 全屏（HUD 隐藏或显示，几何都一样）
+
+    /// 胶囊 HUD 是覆盖层：任何 chrome 数值都不再参与全屏几何，旧的
+    /// 52/68/82 pt 位移彻底废弃。
+    func testFullscreenAlwaysUsesWholeScreenRegardlessOfChrome() {
+        for value in [CGFloat(0), 52, 68, 82] {
+            let frame = ClientController.ChromeLayout.videoFrame(
+                content: content, chrome: value, fullScreen: true
+            )
+            XCTAssertEqual(frame, CGRect(origin: .zero, size: content),
+                           "chrome=\(value) must not move the fullscreen picture")
+        }
+    }
+
+    func testFullscreenNeverResizesDrawable() {
+        let frame = ClientController.ChromeLayout.videoFrame(
+            content: content, chrome: 82, fullScreen: true
+        )
         XCTAssertEqual(frame.width, content.width)
         XCTAssertEqual(frame.height, content.height,
                        "the drawable must not be resized: that is what distorted the picture")
     }
 
-    func testFullscreenVisibleToolbarBandDoesNotUseTransparentChildHeight() {
-        // The child window is 68 pt, but its bottom 16 pt is transparent and
-        // the visible toolbar host is 52 pt. Shifting by 68 leaves a 16 pt
-        // strip of desktop between toolbar and picture.
-        let visible = ClientController.ChromeLayout.videoFrame(
-            content: content, chrome: 52, fullScreen: true, toolbarVisible: true
-        )
-        let childHeight = ClientController.ChromeLayout.videoFrame(
-            content: content, chrome: 68, fullScreen: true, toolbarVisible: true
-        )
-        XCTAssertEqual(visible, CGRect(x: 0, y: -52, width: 3008, height: 1692))
-        XCTAssertEqual(childHeight.origin.y, -68,
-                       "this is the old, gap-producing shift; keep the distinction explicit")
-    }
-
-    func testFullscreenMenuBarAndToolbarBandMovePictureByBoth() {
-        // When the app menu bar pops out, the toolbar child moves down 30 pt;
-        // the picture must move by 30 + 52, not by 52 or by the child's 68.
+    func testFullscreenZeroContentStaysEmpty() {
         let frame = ClientController.ChromeLayout.videoFrame(
-            content: content, chrome: 82, fullScreen: true, toolbarVisible: true
+            content: .zero, chrome: 52, fullScreen: true
         )
-        XCTAssertEqual(frame, CGRect(x: 0, y: -82, width: 3008, height: 1692))
-    }
-
-    func testMissingChromeMeasuredBeforeLayoutDoesNotMovePicture() {
-        let frame = ClientController.ChromeLayout.videoFrame(
-            content: content, chrome: 0, fullScreen: true, toolbarVisible: true
-        )
-        XCTAssertEqual(frame, CGRect(x: 0, y: 0, width: 3008, height: 1692))
-    }
-
-    func testChromeLargerThanWindowIsClamped() {
-        let frame = ClientController.ChromeLayout.videoFrame(
-            content: CGSize(width: 800, height: 40), chrome: 100,
-            fullScreen: true, toolbarVisible: true
-        )
-        XCTAssertEqual(frame, CGRect(x: 0, y: -40, width: 800, height: 40))
-
-        let windowed = ClientController.ChromeLayout.videoFrame(
-            content: CGSize(width: 800, height: 40), chrome: 100,
-            fullScreen: false, toolbarVisible: true
-        )
-        XCTAssertEqual(windowed, CGRect(x: 0, y: 0, width: 800, height: 0))
+        XCTAssertEqual(frame, .zero)
     }
 }
-
