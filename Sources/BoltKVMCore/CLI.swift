@@ -85,6 +85,120 @@ private func installPauseOnRouteChange(_ audio: AudioPlayer?, conn: TCPConnectio
     audio?.onOutputRouteChange = { sendPause("output route changed") }
 }
 
+// MARK: - T6b control plane (helper half of the T6 helper IPC)
+
+/// One display change requested over the control plane (`updateDisplay`).
+/// Pure data so the apply/queue decision can be tested without touching a
+/// real display (2026-12-07 panic red line: no test or default path may
+/// create, destroy or mode-switch a display).
+struct HelperDisplayRequest: Equatable {
+    let width: Int
+    let height: Int
+    /// The T1 captureSize quality: 0 caps the stream at 3840 wide, 1 doubles
+    /// the logical size. The App's `Prefs.serverQuality` strings map onto
+    /// this in `CLI.displayQuality(from:)`.
+    let quality: UInt8
+}
+
+/// State the control plane shares with runServer's accept loop. The accept
+/// loop owns both the virtual display and the live session; each field has
+/// exactly one writer at a time:
+/// - `virtualDisplay`: accept loop at startup/session rebuild, the
+///   serialized control-plane worker otherwise;
+/// - `server`: accept loop only (weak — it owns the strong reference);
+/// - `pendingDisplay`: control-plane worker writes, accept loop drains once
+///   the current session ends.
+final class HelperServerControlContext {
+    /// T5's experimental in-place mode-switch gate, shared verbatim with the
+    /// accept loop so commands and client requests see the same env flag.
+    let hotSwitchEnabled: Bool
+    var virtualDisplay: BuiltinVirtualDisplay?
+    weak var server: Server?
+    var pendingDisplay: HelperDisplayRequest?
+
+    init(hotSwitchEnabled: Bool) {
+        self.hotSwitchEnabled = hotSwitchEnabled
+    }
+}
+
+/// Runs control-plane display work strictly one request at a time. Two rapid
+/// `updateDisplay` commands must never race two rebuilds of the same display:
+/// while one request is in flight, later ones overwrite a single pending slot
+/// and the newest wins, which is also how the settings panel behaves when a
+/// user clicks through presets.
+final class HelperDisplayRequestSerializer {
+    private let lock = NSLock()
+    private var pending: HelperDisplayRequest?
+    private var pendingContinuations: [CheckedContinuation<Void, Never>] = []
+    private var running = false
+    private let apply: (HelperDisplayRequest) async -> Void
+
+    init(apply: @escaping (HelperDisplayRequest) async -> Void) {
+        self.apply = apply
+    }
+
+    /// Fire-and-forget: the newest request wins; the caller never suspends.
+    func submit(_ request: HelperDisplayRequest) {
+        enqueue(request, continuation: nil)
+    }
+
+    /// Same gate, but the caller suspends until the queued display work has
+    /// settled. The accept loop drains a request parked during a session
+    /// through this, so a rebuild it starts can never race a command-driven
+    /// one arriving mid-rebuild.
+    func applyNow(_ request: HelperDisplayRequest) async {
+        await withCheckedContinuation { continuation in
+            enqueue(request, continuation: continuation)
+        }
+    }
+
+    private func enqueue(_ request: HelperDisplayRequest,
+                         continuation: CheckedContinuation<Void, Never>?) {
+        lock.lock()
+        // Newest wins. A waiter folded into the slot simply resumes when the
+        // slot is applied — it asked "wait until the display work settles".
+        pending = request
+        if let continuation { pendingContinuations.append(continuation) }
+        let start = !running
+        running = true
+        lock.unlock()
+        guard start else { return }
+        Task { [weak self] in
+            while let self {
+                if let job = self.takeJob() {
+                    await self.apply(job.request)
+                    job.continuations.forEach { $0.resume() }
+                    continue
+                }
+                // Only drop the running flag when nothing arrived between the
+                // last take and here; a request that slipped in must keep
+                // this worker going (enqueue() would not have started another).
+                if !self.markIdleIfIdle() { break }
+            }
+        }
+    }
+
+    private func takeJob() -> (request: HelperDisplayRequest,
+                               continuations: [CheckedContinuation<Void, Never>])? {
+        lock.lock(); defer { lock.unlock() }
+        guard let request = pending else { return nil }
+        pending = nil
+        let continuations = pendingContinuations
+        pendingContinuations = []
+        return (request, continuations)
+    }
+
+    /// Returns true when another request is already waiting (keep running);
+    /// clears `running` only under the same lock hold that saw pending empty.
+    private func markIdleIfIdle() -> Bool {
+        lock.lock()
+        let more = pending != nil
+        if !more { running = false }
+        lock.unlock()
+        return more
+    }
+}
+
 public enum CLI {
 
     /// Fired on the main queue right after the builtin virtual display has
@@ -113,6 +227,42 @@ public enum CLI {
         }
         installTerminationSignalHandling()
         exitWhenParentGoesAway()
+        // T5's experimental in-place mode switch. Computed before the control
+        // plane below so command handling shares the exact gate the accept
+        // loop uses; the EXPERIMENTAL warning stays logged on its original
+        // line further down.
+        let virtualDisplayHotSwitchEnabled = ProcessInfo.processInfo.environment["BOLTKVM_VD_HOT_SWITCH"] == "1"
+        // T6b: the helper half of the control plane. The app hands us
+        // --control-socket <path> and speaks HelperCommand/HelperEvent NDJSON
+        // over it. This is attached equipment, never a dependency: when the
+        // socket cannot come up, only the app's typed status feed is lost (it
+        // keeps scraping this process's stderr, the pre-T6 transport), so any
+        // failure here degrades to a log line and the stream server continues
+        // untouched.
+        let ctx = HelperServerControlContext(hotSwitchEnabled: virtualDisplayHotSwitchEnabled)
+        var controlServer: HelperControlServer?
+        // All display work runs through one serialized gate, whether it comes
+        // from a command or from the accept loop draining a parked request:
+        // two rebuilds of the same display must never race.
+        let displayWorker = HelperDisplayRequestSerializer { request in
+            await CLI.applyDisplayRequest(request, ctx: ctx, control: controlServer)
+        }
+        let controlSocketPath = argValue(args, "--control-socket", "")
+        if !controlSocketPath.isEmpty {
+            let control = HelperControlServer(path: controlSocketPath)
+            control.onCommand = { command in
+                // Runs on the control server's worker thread; anything slow is
+                // handed to the serializer so this channel stays responsive.
+                CLI.handleControlCommand(command, ctx: ctx, control: control, worker: displayWorker)
+            }
+            do {
+                try control.start()
+                controlServer = control
+                log("control: listening on \(controlSocketPath)")
+            } catch {
+                log("control: could not listen on \(controlSocketPath): \(error); continuing without the control plane (the app falls back to scraping this log)")
+            }
+        }
         // Held for the process lifetime; a sleeping display means no frames.
         let sleepAssertion = DisplaySleepAssertion(reason: "BoltKVM is serving a remote screen")
         defer { sleepAssertion.release() }
@@ -123,9 +273,19 @@ public enum CLI {
         // hook fires: creating the virtual display while an NSApp runloop is
         // already active makes the private API's HiDPI negotiation silently
         // degrade to 1:1 (2026-11-13 mini regression, see the report).
+        // The control plane reads the current display through ctx; the accept
+        // loop keeps the two in sync at each place that swaps the display.
+        ctx.virtualDisplay = virtualDisplay
         if let virtualDisplay {
             CLI.onVirtualDisplayReady?()
             installDisplayCleanup(virtualDisplay)
+            // T6b: exactly the fields of the "virtual display: id=..." line
+            // the app used to scrape; the event replaces that scraping.
+            CLI.emitVirtualDisplayEvent(virtualDisplay, to: controlServer)
+        } else {
+            // External mode (--virtual-display external): no builtin virtual
+            // display will ever be created by this process.
+            controlServer?.send(.displayOnly)
         }
         let width = argInt(args, "--width", 3840)
         let height = argInt(args, "--height", 2160)
@@ -133,7 +293,9 @@ public enum CLI {
         // 2026-12-07 spike wedged WindowServer twice and panicked the kernel
         // (docs/reports/2026-12-07-vd-modeswitch-panic.md). With the flag unset
         // every resolution change takes the proven destroy-and-recreate path.
-        let virtualDisplayHotSwitchEnabled = ProcessInfo.processInfo.environment["BOLTKVM_VD_HOT_SWITCH"] == "1"
+        // (`virtualDisplayHotSwitchEnabled` is read at the top of runServer,
+        // before the control plane, so commands and client requests share the
+        // same gate.)
         if virtualDisplayHotSwitchEnabled {
             log("virtual display: EXPERIMENTAL hot switch enabled (BOLTKVM_VD_HOT_SWITCH=1); single-switch safety is unverified — do not loop switches, see docs/reports/2026-12-07-vd-modeswitch-panic.md")
         }
@@ -198,6 +360,9 @@ public enum CLI {
                             : error.localizedDescription
                         log("network: \(reason); keeping the virtual display up and retrying every 2 s")
                         log("network: waiting for a usable network (virtual display stays up)")
+                        // T6b: display-only — the display is up, but there is
+                        // nowhere to serve it yet.
+                        controlServer?.send(.displayOnly)
                         waitedForNetwork = true
                     }
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -207,6 +372,9 @@ public enum CLI {
                 ? DispatchTime.now().uptimeNanoseconds + UInt64(seconds * 1_000_000_000)
                 : nil
             log("listening on \(listener.label):\(port) (\(seconds > 0 ? "\(Int(seconds))s total" : "forever")), auth=\(authSecret == nil ? "OFF" : "psk"); waiting for client")
+            // T6b: same label/kind the line above prints.
+            controlServer?.send(.listening(label: listener.label, port: Int(port),
+                                           bindKind: CLI.bindKindName(listener.bindKind)))
             if listener.bindKind == .wiredLAN {
                 // A bridge keeps the stream inside a two-machine subnet; a wired
                 // LAN bind exposes the port to the segment and usually caps the
@@ -218,6 +386,15 @@ public enum CLI {
                 }
             }
             while true {
+                // T6b: an updateDisplay that arrived mid-session applies here,
+                // once the wire is idle again — the same place a helper
+                // restart (the pre-T6 way to change resolution) would have
+                // rebuilt the display. Through the shared gate, so this can
+                // never race a command that lands while the rebuild runs.
+                while let pending = ctx.pendingDisplay {
+                    ctx.pendingDisplay = nil
+                    await displayWorker.applyNow(pending)
+                }
                 if let d = deadline, DispatchTime.now().uptimeNanoseconds >= d { break }
                 // With a deadline, accept waits in poll-bounded slices so this
                 // loop can actually reach the deadline; without one (seconds=0)
@@ -231,6 +408,7 @@ public enum CLI {
                     conn = try await acceptAsync(listener)
                 }
                 log("client connected")
+                controlServer?.send(.clientConnected)
                 var requested: SessionConfig?
                 if let secret = authSecret {
                     do {
@@ -297,6 +475,8 @@ public enum CLI {
                         // at the display again. Shorter than the rebuild path's
                         // 1.2 s because the display never left the screen.
                         try? await Task.sleep(nanoseconds: 400_000_000)
+                        // T6b: the mode flip changed logical/backing — republish.
+                        CLI.emitVirtualDisplayEvent(current, to: controlServer)
                     } else {
                         log("client requested \(req.width)x\(req.height) (quality \(req.quality)); recreating virtual display")
                         let previous = virtualDisplay
@@ -308,12 +488,16 @@ public enum CLI {
                         }
                         if let made {
                             virtualDisplay = made
+                            ctx.virtualDisplay = made
                             installDisplayCleanup(made)
                             made.onLost = {
                                 log("virtual display: removed by the system; exiting so the supervisor can recreate it")
                                 exit(3)
                             }
                             log("virtual display recreated: logical \(req.width)x\(req.height), streaming \(captureW)x\(captureH)")
+                            // T6b: republish the display event — a newer app
+                            // shows it, an older one keeps scraping the line.
+                            CLI.emitVirtualDisplayEvent(made, to: controlServer)
                             // Same reason as at startup: a fresh display without user
                             // activity is throttled to ~27 fps.
                             await MainActor.run { wakeDisplay() }
@@ -355,6 +539,15 @@ public enum CLI {
                                 && !args.contains("--no-local-mute"),
                             clipboardMaxItemBytes: clipboardMaxItemBytes(args),
                             clipboardMaxTransferBytes: clipboardMaxTransferBytes(args))
+                ctx.server = server
+                // T6b: mirror the stats line and the input-permission warnings
+                // onto the control plane, from the same points that log them.
+                server.onStats = { fps, mbps, encLatMs in
+                    controlServer?.send(.stats(fps: fps, mbps: mbps, encLatMs: encLatMs))
+                }
+                server.onPermissionWarning = { message in
+                    controlServer?.send(.permissionWarning(message: message))
+                }
                 // T5: with the display owned by this process, a mid-session
                 // `.config` from the client can hot-switch capture instead of
                 // needing a reconnect — but only with the experimental flag on
@@ -389,6 +582,12 @@ public enum CLI {
                     try await server.start()
                 } catch {
                     log("session start failed: \(error)")
+                    // T6b: the screen-recording refusal (boltkvm 1001) is the
+                    // helper's third permission warning point.
+                    let ns = error as NSError
+                    if ns.domain == "boltkvm", ns.code == 1001 {
+                        controlServer?.send(.permissionWarning(message: "Screen Recording permission missing; grant it to the helper app, then restart the controlled Mac's BoltKVM"))
+                    }
                     // start() may have created the clipboard timer or muted the
                     // output before the capture failed; unwind both.
                     conn.close()
@@ -404,11 +603,17 @@ public enum CLI {
                 // output.
                 conn.close()
                 await server.stop()
+                ctx.server = nil
                 server.reportLine()
                 log("session ended; accepting next client")
+                controlServer?.send(.sessionEnded)
                 if let d = deadline, DispatchTime.now().uptimeNanoseconds >= d { break }
             }
             listener.close()
+            // T6b: a bounded run removes its socket file; an unexpected exit
+            // (SIGTERM, crash) leaves it, and start()'s removeStaleSocket
+            // clears that on the next launch.
+            controlServer?.stop()
             exit(0)
         } catch {
             log("server error: \(error)")
@@ -440,6 +645,205 @@ public enum CLI {
     /// has no preferred id at all and keeps the legacy largest-screen fallback.
     static func allowsFallbackDisplay(isBuiltinVirtualDisplay: Bool, preferredDisplayID: CGDirectDisplayID?) -> Bool {
         !(isBuiltinVirtualDisplay && preferredDisplayID != nil)
+    }
+
+    // MARK: - T6b control plane (command → action mapping)
+
+    /// BindTarget.Kind → the stable wire strings T6's decoder documents
+    /// ("bridge" / "wiredLAN" / "explicit"). The listening event carries the
+    /// same information as the `listening on ...` log line.
+    static func bindKindName(_ kind: BindTarget.Kind) -> String {
+        switch kind {
+        case .bridge: return "bridge"
+        case .wiredLAN: return "wiredLAN"
+        case .explicit: return "explicit"
+        }
+    }
+
+    /// The App's quality strings (`Prefs.serverQuality`: "standard" / "pixel")
+    /// onto the quality the T1 `captureSize` path takes: 0 caps the stream at
+    /// 3840 wide, 1 doubles the logical size. Unknown strings decode as
+    /// "pixel" (the App default) — the protocol's tolerant-decode philosophy,
+    /// with a log line so surprises stay visible.
+    static func displayQuality(from rawQuality: String) -> UInt8 {
+        if rawQuality == "standard" { return 0 }
+        if rawQuality != "pixel" {
+            log("control: unknown quality '\(rawQuality)'; treating it as pixel")
+        }
+        return 1
+    }
+
+    /// The `virtualDisplay` control event: exactly the fields of the
+    /// "virtual display: id=… logical=… backing=… hiDPI=…" log line, with the
+    /// backing size read back from the system like that line does.
+    static func emitVirtualDisplayEvent(_ display: BuiltinVirtualDisplay, to control: HelperControlServer?) {
+        let backing = display.backingPixels() ?? (width: 0, height: 0)
+        control?.send(.virtualDisplay(id: Int(display.displayID),
+                                      logicalWidth: display.logicalWidth,
+                                      logicalHeight: display.logicalHeight,
+                                      backingWidth: backing.width,
+                                      backingHeight: backing.height,
+                                      hiDPI: display.isHiDPI))
+    }
+
+    /// Maps one App command to a helper-side action. Called on the control
+    /// server's worker thread; anything slow or display-touching is handed to
+    /// the serialized worker so this channel stays responsive.
+    ///
+    /// - `shutdown` takes the same clean exit as SIGTERM (the atexit display
+    ///   release from `installDisplayCleanup` runs, because exit() skips
+    ///   Swift deinits);
+    /// - `updateDisplay` reuses the client-requested-size logic: the T1
+    ///   `captureSize` path, the T5 hot path only when
+    ///   BOLTKVM_VD_HOT_SWITCH=1 (see applyDisplayRequest);
+    /// - `updateAudio`/`updateClipboard` have no runtime toggle on the helper
+    ///   (audio capture and clipboard are fixed per session when the
+    ///   SCStream/ClipboardSync are created, and T5's reconfigure covers size
+    ///   and colour only) — answered with a not-supported ack that keeps the
+    ///   connection; the App's restart path remains how a real toggle lands.
+    static func handleControlCommand(_ command: HelperCommand,
+                                     ctx: HelperServerControlContext,
+                                     control: HelperControlServer,
+                                     worker: HelperDisplayRequestSerializer) {
+        switch command {
+        case .shutdown:
+            log("control: shutdown command; exiting the way SIGTERM does")
+            control.sendAck(command: "shutdown", applied: true, detail: "exiting")
+            // stop() from this (the IPC worker) thread would deadlock on its
+            // own shutdown wait, so the teardown happens on the main queue,
+            // which the server entry point keeps running. exit(0) then runs
+            // the atexit handler that releases the virtual display.
+            DispatchQueue.main.async {
+                control.stop()
+                exit(0)
+            }
+        case .updateDisplay(let width, let height, let quality):
+            // Tolerant decode can yield zero sizes; captureSize divides by the
+            // width, so refuse them before any arithmetic.
+            guard width > 0, height > 0 else {
+                log("control: ignoring updateDisplay \(width)x\(height) (bad size)")
+                control.sendAck(command: "updateDisplay", applied: false, detail: "bad size")
+                return
+            }
+            let q = displayQuality(from: quality)
+            let size = captureSize(logicalWidth: width, logicalHeight: height, quality: q)
+            log("control: updateDisplay \(width)x\(height) quality=\(quality) (stream \(size.width)x\(size.height))")
+            worker.submit(HelperDisplayRequest(width: width, height: height, quality: q))
+        case .updateAudio(let enabled):
+            log("control: updateAudio(\(enabled)) not supported at runtime; audio applies on helper restart")
+            control.sendAck(command: "updateAudio", applied: false,
+                            detail: "not supported at runtime; applies on helper restart")
+        case .updateClipboard(let enabled):
+            log("control: updateClipboard(\(enabled)) not supported at runtime; clipboard applies on the next session")
+            control.sendAck(command: "updateClipboard", applied: false,
+                            detail: "not supported at runtime; applies on next session")
+        }
+    }
+
+    /// Applies one control-plane display request. Branch by branch:
+    ///
+    /// - live session + BOLTKVM_VD_HOT_SWITCH=1 + preset size → the T5
+    ///   in-place path (`switchMode` + `reconfigureCapture`), the same shape
+    ///   as the sessionConfigHandler a client's mid-session `.config` takes;
+    /// - live session without the flag, no builtin display to switch, or a
+    ///   size outside the preset list → parked in `ctx.pendingDisplay` and
+    ///   applied by the accept loop once the session ends. A streaming
+    ///   display is NEVER torn down under a client here — the destroy-and-
+    ///   rebuild branch belongs to the idle accept loop, exactly as before
+    ///   (and as the 2026-12-07 panic report demands, mode switching stays
+    ///   behind the experimental gate in every path);
+    /// - idle → the accept loop's destroy-and-recreate branch (T1), minus
+    ///   the 1.2 s capture settle: nothing captures yet, the next session
+    ///   start re-enumerates displays with its own retries.
+    static func applyDisplayRequest(_ request: HelperDisplayRequest,
+                                    ctx: HelperServerControlContext,
+                                    control: HelperControlServer?) async {
+        let size = captureSize(logicalWidth: request.width, logicalHeight: request.height,
+                               quality: request.quality)
+        // Live session: only the in-place paths may run, and the rebuild path
+        // must stay out of reach entirely.
+        if let server = ctx.server, !server.isDisconnected {
+            if ctx.hotSwitchEnabled, let vd = ctx.virtualDisplay {
+                let switched: Bool
+                if vd.logicalWidth == request.width && vd.logicalHeight == request.height {
+                    // Same logical size: quality flip only, no display mode
+                    // change involved (same shortcut as sessionConfigHandler).
+                    switched = true
+                } else {
+                    switched = await MainActor.run {
+                        vd.switchMode(width: request.width, height: request.height, hiDPI: true)
+                    }
+                }
+                if switched {
+                    log("control: display hot-switched to \(request.width)x\(request.height); streaming \(size.width)x\(size.height)")
+                    // Same as the client-driven hot path: wake the display and
+                    // let WindowServer settle before reconfiguring capture.
+                    await MainActor.run { wakeDisplay() }
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    do {
+                        try await server.reconfigureCapture(width: size.width, height: size.height,
+                                                            colorMode: server.colorMode)
+                    } catch {
+                        log("control: reconfigure to \(size.width)x\(size.height) failed: \(error); the stream continues unchanged")
+                        control?.sendAck(command: "updateDisplay", applied: false,
+                                         detail: "hot switch failed; stream continues unchanged")
+                        return
+                    }
+                    emitVirtualDisplayEvent(vd, to: control)
+                    control?.sendAck(command: "updateDisplay", applied: true,
+                                     detail: "\(request.width)x\(request.height)")
+                    return
+                }
+                log("control: hot switch to \(request.width)x\(request.height) unavailable (outside the spike-verified presets); queued until the session ends")
+            } else {
+                // Flag off, or no builtin display to switch in place: both
+                // leave the parked path as the only safe move.
+                log("control: session in use, no in-place path available (BOLTKVM_VD_HOT_SWITCH unset or no builtin display); display request queued until the session ends")
+            }
+            ctx.pendingDisplay = request  // last request wins
+            control?.sendAck(command: "updateDisplay", applied: false,
+                             detail: "queued; applied when the current session ends")
+            return
+        }
+        // Idle. Without a builtin display there is nothing to resize, and
+        // none may be conjured here (external mode owns its own screen).
+        guard let previous = ctx.virtualDisplay else {
+            log("control: updateDisplay ignored (no builtin virtual display)")
+            control?.sendAck(command: "updateDisplay", applied: false,
+                             detail: "no builtin virtual display")
+            return
+        }
+        log("control: recreating virtual display at \(request.width)x\(request.height) (stream \(size.width)x\(size.height))")
+        await MainActor.run { previous.stop() }
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        let made = await MainActor.run {
+            BuiltinVirtualDisplay(name: "boltKVM-\(request.width)x\(request.height)",
+                                  width: request.width, height: request.height, hiDPI: true)
+        }
+        guard let made else {
+            // The accept-loop branch's failure contract: the old display is
+            // already destroyed and nothing is left to capture, so exit and
+            // let the supervisor rebuild helper, display and port from scratch.
+            log("control: rebuild for \(request.width)x\(request.height) failed; exiting so the supervisor can recreate the helper")
+            control?.sendAck(command: "updateDisplay", applied: false,
+                             detail: "rebuild failed; helper exits")
+            displayToRelease?.stop()
+            displayToRelease = nil
+            exit(3)
+        }
+        ctx.virtualDisplay = made
+        installDisplayCleanup(made)
+        made.onLost = {
+            log("virtual display: removed by the system; exiting so the supervisor can recreate it")
+            exit(3)
+        }
+        emitVirtualDisplayEvent(made, to: control)
+        // Same reason as at startup: a fresh display without user activity is
+        // throttled to ~27 fps.
+        await MainActor.run { wakeDisplay() }
+        log("control: virtual display recreated: logical \(request.width)x\(request.height), streaming \(size.width)x\(size.height)")
+        control?.sendAck(command: "updateDisplay", applied: true,
+                         detail: "\(request.width)x\(request.height)")
     }
 
     /// Posts an inert mouse move on a fixed cadence. Used to prove the input

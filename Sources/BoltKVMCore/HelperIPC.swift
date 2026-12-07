@@ -163,6 +163,17 @@ enum HelperMessage {
         }
     }
 
+    /// T6b: the helper's only reply frame (`commandAck`), for commands the
+    /// helper cannot honour or wants to confirm. Deliberately NOT a
+    /// `HelperEvent` case: `decodeEvent` on the app side rejects unknown
+    /// methods, so an app older than this frame drops the line silently and
+    /// keeps scraping stderr — the wire stays backward compatible without
+    /// touching the app (T6b is the helper half only).
+    static func encodeAck(command: String, applied: Bool, detail: String) -> Data? {
+        return envelope(method: "commandAck",
+                        params: ["command": command, "applied": applied, "detail": detail])
+    }
+
     private static func envelope(method: String, params: [String: Any]) -> Data? {
         let object: [String: Any] = ["jsonrpc": jsonrpcVersion, "method": method, "params": params]
         guard JSONSerialization.isValidJSONObject(object),
@@ -443,6 +454,18 @@ final class HelperControlServer {
     @discardableResult
     func sendRaw(_ data: Data) -> Bool {
         writeRaw(data)
+    }
+
+    /// T6b: answers one received command (`commandAck`). Best effort — an app
+    /// that already disconnected simply misses the reply; it re-reads state
+    /// (events + stderr scrape) after reconnecting. Acking never takes the
+    /// connection down: "not supported" and "queued" are answers, not errors.
+    @discardableResult
+    func sendAck(command: String, applied: Bool, detail: String) -> Bool {
+        guard let data = HelperMessage.encodeAck(command: command, applied: applied, detail: detail) else {
+            return false
+        }
+        return writeRaw(data)
     }
 
     /// Stops accepting, closes any connection, removes the socket file and

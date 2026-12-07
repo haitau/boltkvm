@@ -136,6 +136,19 @@ final class Server: NSObject, SCStreamOutput {
     /// as before T5.
     var sessionConfigHandler: ((SessionConfig) async -> (width: Int, height: Int, color: ColorMode)?)?
 
+    /// T6b: control-plane mirrors of existing log points; both optional and
+    /// nil in every GUI/test path, so behaviour is unchanged unless the CLI's
+    /// server mode installs them. `onStats` fires exactly where the
+    /// `stats captured=...` line is logged (the encode callback's report
+    /// cadence and the session-end report); `onPermissionWarning` fires
+    /// beside the two input-injection permission warnings (startup preflight
+    /// and the 60 s runtime monitor). They run on whatever thread runs that
+    /// log point; the helper's control-plane send is thread-safe and drops
+    /// silently when no app is connected. Read-only beside the log points —
+    /// no new locking, nothing on the onEncoded critical sections.
+    var onStats: ((_ fps: Double, _ mbps: Double, _ encLatMs: Double) -> Void)?
+    var onPermissionWarning: ((_ message: String) -> Void)?
+
     init(width: Int, height: Int, codec: VideoCodec, connection: TCPConnection, dumpPath: String?,
          audioEnabled: Bool = false, audioFormat: AudioWireFormat = .int16,
          preferredDisplayID: CGDirectDisplayID? = nil, allowFallbackDisplay: Bool = true,
@@ -211,6 +224,7 @@ final class Server: NSObject, SCStreamOutput {
         }
         if !CGPreflightPostEventAccess() {
             log("warning: Accessibility/post-event permission missing; input injection will fail")
+            onPermissionWarning?("input injection permission missing; clicks/keys will not reach this Mac")
             sendNotice("被控端输入注入权限失效：点击/按键无法控制被控端。请在被控端「系统设置 → 隐私与安全性 → 辅助功能」重新允许 BoltKVM，然后重启被控端的 BoltKVM。(input injection disabled)")
         }
         if clipboardEnabled {
@@ -802,6 +816,7 @@ final class Server: NSObject, SCStreamOutput {
                     self.sendNotice("被控端输入注入权限已恢复（input injection restored）。")
                 } else {
                     log("permission monitor: input injection permission lost at runtime; clicks/keys will not reach the remote")
+                    self.onPermissionWarning?("input injection permission lost at runtime; clicks/keys will not reach the remote")
                     self.sendNotice("被控端输入注入权限失效：点击/按键无法控制被控端。请在被控端「系统设置 → 隐私与安全性 → 辅助功能」重新允许 BoltKVM，然后重启被控端的 BoltKVM。(input injection disabled)")
                 }
             }
@@ -1402,6 +1417,9 @@ final class Server: NSObject, SCStreamOutput {
         let mbps = elapsed > 0 ? Double(b) * 8 / elapsed / 1e6 : 0
         let audioLine = audioEnabled ? String(format: " audio=%d pkts/%.1fMbps", audioPackets, elapsed > 0 ? Double(audioBytes) * 8 / elapsed / 1e6 : 0) : ""
         log(String(format: "stats captured=%d encoded=%d sent=%d dropped=%d key=%d fps=%.1f bitrate=%.1fMbps encLat=%.2fms", c, e, s, d, k, fps, mbps, lat) + audioLine)
+        // T6b: the same numbers onto the control plane, same cadence — no
+        // separate timer, so the stream never pays for the control feed.
+        onStats?(fps, mbps, lat)
         // A virtual display that came up "asleep" gets ~1-2 fps from
         // ScreenCaptureKit no matter what the remote is doing, which looks like
         // "app 自动降帧" but is a capture-side state. Say which state it is in.
