@@ -29,6 +29,7 @@ opencode.jsonc
 .codebuddy/settings.local.json
 .codex/
 .pi/
+.ai/
 .claude/rules
 .claude/skills
 .codebuddy/rules
