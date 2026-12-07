@@ -73,6 +73,17 @@ enum PacketType: UInt8 {
     /// change, nothing at 30 Hz. Appended, never renumbered: peers that predate
     /// it decode `.unknown`, skip the length-prefixed payload, and keep working.
     case cursor = 16
+    /// Lossless dirty-rect tile update (T9 hybrid 4:4:4). Payload layout is
+    /// pinned in `TileFrameLayout` (DirtyRectCodec.swift): rectCount(4 BE)
+    /// then per rect x/y/w/h/rawLen/compLen (4 BE each) + LZ4 bytes.
+    ///
+    /// Compatibility contract: a server may emit tileFrame ONLY on a session
+    /// negotiated as `VideoCodec.hybrid444` via the format packet's codec
+    /// field. Old sessions (hevc/prores422) never see type 17 — they decode
+    /// it as `.unknown` and would skip it, but the server side guards this
+    /// anyway so the bytes on their wire stay exactly what they were before
+    /// T9. Appended, never renumbered (number confirmed free).
+    case tileFrame = 17
 }
 
 /// Colour pipeline. `.standard` is what every session used before this existed:
@@ -259,6 +270,16 @@ struct PacketHeader {
 enum VideoCodec: UInt32 {
     case hevc = 1
     case prores422 = 2
+    /// T9 hybrid 4:4:4: the session carries BOTH lossless dirty-rect tiles
+    /// (`PacketType.tileFrame`, LZ4-compressed BGRA) and HEVC Low-Latency
+    /// video frames, switched per frame by the server's dirty-area state
+    /// machine. Negotiation is the format packet's codec field: a client that
+    /// decodes `hybrid444` there must configure for mixed tile+frame traffic;
+    /// a client that predates the value fails `VideoCodec(rawValue:)`, the
+    /// whole format packet is rejected, and — because such a session is never
+    /// negotiated unless the operator explicitly runs hybrid — the hevc/
+    /// prores422 wire behaviour is unchanged byte for byte.
+    case hybrid444 = 3
 }
 
 struct StreamFormat {

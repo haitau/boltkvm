@@ -58,6 +58,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
+    /// T9 hybrid: pass-through pipeline for presenting the persistent texture.
+    private let copyPipeline: MTLRenderPipelineState
     /// Aspect ratio of the picture currently on screen; the input map needs it to
     /// know where the letterbox bars are.
     private var pictureAspect: CGFloat = 0
@@ -66,6 +68,78 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var latest: CVPixelBuffer?
     private var latestCaptureMicros: Int64 = 0
     private var drawScheduled = false
+
+    // MARK: T9 hybrid persistent texture
+    //
+    // One BGRA texture at the negotiated stream size. Lossless tile patches
+    // `replace(region:)` into it; decoded video frames are rendered into it
+    // (YCbCr→BGRA offscreen pass) so both paths feed the same target and a
+    // mode switch is just "which pass runs this frame" — no flicker. 10-bit
+    // stays an interface: swap the pixel format below when a 10-bit tile
+    // variant lands (e.g. .bgr10a2Unorm).
+    private var baseTexture: MTLTexture?
+    private var baseTextureManaged = false
+    private var baseWidth = 0
+    private var baseHeight = 0
+    private var pendingTiles: [TilePatch] = []
+    private var pendingTileMicros: Int64 = 0
+
+    /// Creates (or recreates) the persistent texture for a hybrid444 session.
+    /// Wired by VideoDecoder.configure when the format packet says hybrid.
+    func setHybridStream(width: Int, height: Int) {
+        guard width > 0, height > 0, width <= 16384, height <= 16384 else { return }
+        lock.lock()
+        if baseTexture != nil, baseWidth == width, baseHeight == height {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm,
+                                                            width: width, height: height,
+                                                            mipmapped: false)
+        desc.usage = [.shaderRead, .renderTarget]
+        desc.storageMode = device.hasUnifiedMemory ? .shared : .managed
+        guard let tex = device.makeTexture(descriptor: desc) else {
+            log("render: hybrid stream texture \(width)x\(height) creation failed; tiles will be dropped")
+            return
+        }
+        lock.lock()
+        baseTexture = tex
+        baseWidth = width
+        baseHeight = height
+        baseTextureManaged = desc.storageMode == .managed
+        pendingTiles.removeAll(keepingCapacity: true)
+        pendingTileMicros = 0
+        lock.unlock()
+        log("render: hybrid persistent texture \(width)x\(height) bgra8Unorm storage=\(desc.storageMode == .managed ? "managed" : "shared")")
+    }
+
+    /// Leaves hybrid mode (a hevc/prores format packet replaced it): back to
+    /// the pre-T9 direct CVPixelBuffer path.
+    func clearHybridStream() {
+        lock.lock()
+        baseTexture = nil
+        baseWidth = 0
+        baseHeight = 0
+        baseTextureManaged = false
+        pendingTiles.removeAll(keepingCapacity: true)
+        pendingTileMicros = 0
+        lock.unlock()
+    }
+
+    /// Queue decoded tile patches and pump a draw. Runs on the packet loop
+    /// thread; the patches are applied inside draw() on the main thread.
+    func submitTiles(_ patches: [TilePatch], captureLocalMicros: Int64) {
+        guard !patches.isEmpty else { return }
+        lock.lock()
+        pendingTiles.append(contentsOf: patches)
+        if captureLocalMicros > pendingTileMicros { pendingTileMicros = captureLocalMicros }
+        let schedule = !useDisplayLink && !drawScheduled
+        if schedule { drawScheduled = true }
+        lock.unlock()
+        guard schedule else { return }
+        scheduleDraw()
+    }
     /// GPU time per presented frame (submit → command buffer completion), in ms.
     private var drawTimes: [Double] = []
     private let useDisplayLink: Bool
@@ -193,6 +267,14 @@ final class Renderer: NSObject, MTKViewDelegate {
             float b = yy + 1.8556 * cb;
             return float4(r, g, b, 1.0);
         }
+        // T9 hybrid: pass-through presenter for the persistent BGRA texture.
+        // Sampling a BGRA8Unorm texture yields float4(r,g,b,a) with standard
+        // semantics, so this is a plain copy into the drawable.
+        fragment float4 fcopy(VOut in [[stage_in]],
+                              texture2d<float> tex [[texture(0)]]) {
+            constexpr sampler s(address::clamp_to_edge, filter::linear);
+            return tex.sample(s, in.uv);
+        }
         """
         let lib = try device.makeLibrary(source: src, options: nil)
         let desc = MTLRenderPipelineDescriptor()
@@ -200,6 +282,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         desc.fragmentFunction = lib.makeFunction(name: "fmain")
         desc.colorAttachments[0].pixelFormat = .bgra8Unorm
         pipeline = try device.makeRenderPipelineState(descriptor: desc)
+        // Same vertex shader, no colour maths: draws the persistent texture.
+        let copyDesc = MTLRenderPipelineDescriptor()
+        copyDesc.vertexFunction = lib.makeFunction(name: "vmain")
+        copyDesc.fragmentFunction = lib.makeFunction(name: "fcopy")
+        copyDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+        copyPipeline = try device.makeRenderPipelineState(descriptor: copyDesc)
         super.init()
         view.delegate = self
         // The shader outputs whatever primaries the stream carries; the layer
@@ -242,7 +330,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         if schedule { drawScheduled = true }
         lock.unlock()
         guard schedule else { return }
-        // `submit` runs on the VT callback thread; MTKView only wants main.
+        scheduleDraw()
+    }
+
+    /// `submit`/`submitTiles` run on the VT callback / packet-loop thread;
+    /// MTKView only wants main.
+    private func scheduleDraw() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.lock.lock(); self.drawScheduled = false; self.lock.unlock()
@@ -252,10 +345,18 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     func draw(in view: MTKView) {
         lock.lock()
-        guard let pb = latest else { lock.unlock(); return }
-        let captureMicros = latestCaptureMicros
+        let pb = latest
+        let tiles = pendingTiles
+        pendingTiles = []
+        let tileMicros = pendingTileMicros
+        pendingTileMicros = 0
+        guard pb != nil || !tiles.isEmpty else { lock.unlock(); return }
+        // A video frame and tile patches can be pending together; the video
+        // frame is the later picture, so it wins the latency accounting.
+        let captureMicros = pb != nil ? latestCaptureMicros : tileMicros
         let decodedMicros = pendingDecodedMicros
         latest = nil
+        let base = baseTexture
         lock.unlock()
         let drawStartedMicros = Int64(Date().timeIntervalSince1970 * 1_000_000)
 
@@ -263,12 +364,25 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard let drawable = view.currentDrawable,
               let rpd = view.currentRenderPassDescriptor,
               let cache = textureCache,
-              let cmd = queue.makeCommandBuffer(),
-              let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
+              let cmd = queue.makeCommandBuffer() else {
             inFlight.signal()
             return
         }
 
+        // T9 hybrid: patches + video frames land in the persistent texture,
+        // then it is presented. The pre-T9 path below is untouched.
+        if let base {
+            drawHybrid(base: base, tiles: tiles, pb: pb, view: view, cmd: cmd,
+                       drawable: drawable, captureMicros: captureMicros,
+                       decodedMicros: decodedMicros, drawStartedMicros: drawStartedMicros)
+            return
+        }
+
+        guard let pb,
+              let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
+            inFlight.signal()
+            return
+        }
         guard CVPixelBufferGetPlaneCount(pb) >= 2 else {
             log("render: non-planar pixel buffer format \(CVPixelBufferGetPixelFormatType(pb))")
             enc.endEncoding()
@@ -332,7 +446,122 @@ final class Renderer: NSObject, MTKViewDelegate {
             inFlight.signal()
         }
         cmd.commit()
+        recordFrameMetrics(captureMicros: captureMicros, decodedMicros: decodedMicros,
+                           drawStartedMicros: drawStartedMicros)
+    }
 
+    /// T9 hybrid draw: 1) apply lossless tile patches into the persistent
+    /// texture, 2) render the latest decoded video frame into the same
+    /// texture (YCbCr→BGRA offscreen pass), 3) present the texture. Both
+    /// sub-modes feed one target, so a state-machine switch is seamless.
+    private func drawHybrid(base: MTLTexture, tiles: [TilePatch], pb: CVPixelBuffer?,
+                            view: MTKView, cmd: MTLCommandBuffer, drawable: any MTLDrawable,
+                            captureMicros: Int64, decodedMicros: Int64, drawStartedMicros: Int64) {
+        // 1. Lossless patches. Applied on the main thread before the present
+        // pass. CPU writes to a .shared/.managed texture race GPU reads of up
+        // to `inFlight` (2) earlier still-executing frames: per-pixel results
+        // are undefined but never fault, the affected region is exactly the
+        // tile just replaced, and the next tile/refine rewrites it — bounded
+        // and self-healing. A shared-event fence would close it fully; left
+        // for the double-end validation round to justify.
+        for patch in tiles {
+            let r = patch.rect
+            guard r.x >= 0, r.y >= 0, r.right <= base.width, r.bottom <= base.height,
+                  patch.bgra.count == r.area * TileFrameLayout.bytesPerPixel else { continue }
+            patch.bgra.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                guard let bytes = raw.baseAddress else { return }
+                base.replace(region: MTLRegion(origin: MTLOrigin(x: r.x, y: r.y, z: 0),
+                                               size: MTLSize(width: r.width, height: r.height, depth: 1)),
+                             mipmapLevel: 0, withBytes: bytes, bytesPerRow: patch.bytesPerRow)
+            }
+        }
+        // .managed textures need an explicit sync so the GPU sees CPU writes.
+        if baseTextureManaged, !tiles.isEmpty {
+            if let blit = cmd.makeBlitCommandEncoder() {
+                blit.synchronize(resource: base)
+                blit.endEncoding()
+            }
+        }
+        // 2. Latest decoded video frame → same texture. Full-coverage quad
+        // (scale 1), same colour-conversion shader as the legacy path.
+        if let pb {
+            if CVPixelBufferGetPlaneCount(pb) >= 2, let cache = textureCache {
+                let w = CVPixelBufferGetWidth(pb)
+                let h = CVPixelBufferGetHeight(pb)
+                let cw = CVPixelBufferGetWidthOfPlane(pb, 1)
+                let ch = CVPixelBufferGetHeightOfPlane(pb, 1)
+                let fmt = CVPixelBufferGetPixelFormatType(pb)
+                let is10 = fmt == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange || fmt == kCVPixelFormatType_422YpCbCr10BiPlanarFullRange
+                let isFull = fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || fmt == kCVPixelFormatType_422YpCbCr8BiPlanarFullRange || fmt == kCVPixelFormatType_422YpCbCr10BiPlanarFullRange
+                var yRef: CVMetalTexture?
+                var cRef: CVMetalTexture?
+                CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, is10 ? .r16Unorm : .r8Unorm, w, h, 0, &yRef)
+                CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, is10 ? .rg16Unorm : .rg8Unorm, cw, ch, 1, &cRef)
+                if let yTex = yRef.flatMap(CVMetalTextureGetTexture),
+                   let cTex = cRef.flatMap(CVMetalTextureGetTexture) {
+                    let off = MTLRenderPassDescriptor()
+                    off.colorAttachments[0].texture = base
+                    off.colorAttachments[0].loadAction = .dontCare
+                    off.colorAttachments[0].storeAction = .store
+                    if let enc = cmd.makeRenderCommandEncoder(descriptor: off) {
+                        var full = ViewParams(scale: SIMD2<Float>(1, 1))
+                        var params = ColorParams(fullRange: isFull ? 1.0 : 0.0, tenBit: is10 ? 1.0 : 0.0)
+                        enc.setRenderPipelineState(pipeline)
+                        enc.setVertexBytes(&full, length: MemoryLayout<ViewParams>.size, index: 0)
+                        enc.setFragmentTexture(yTex, index: 0)
+                        enc.setFragmentTexture(cTex, index: 1)
+                        enc.setFragmentBytes(&params, length: MemoryLayout<ColorParams>.size, index: 0)
+                        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                        enc.endEncoding()
+                    }
+                } else {
+                    log("render: hybrid video upload skipped (texture cache miss)")
+                }
+            } else {
+                log("render: hybrid non-planar pixel buffer \(CVPixelBufferGetPixelFormatType(pb)) skipped")
+            }
+        }
+        // 3. Present the persistent texture at the stream's aspect ratio.
+        let viewAspect = Float(view.drawableSize.width / max(1, view.drawableSize.height))
+        let imgAspect = Float(base.width) / Float(max(1, base.height))
+        var viewParams = ViewParams(scale: SIMD2<Float>(1, 1))
+        if viewAspect > imgAspect {
+            viewParams.scale.x = imgAspect / viewAspect
+        } else {
+            viewParams.scale.y = viewAspect / imgAspect
+        }
+        lock.lock(); pictureAspect = CGFloat(imgAspect); lock.unlock()
+        guard let rpd = view.currentRenderPassDescriptor,
+              let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
+            cmd.present(drawable)
+            cmd.addCompletedHandler { [inFlight] _ in inFlight.signal() }
+            cmd.commit()
+            return
+        }
+        enc.setRenderPipelineState(copyPipeline)
+        enc.setVertexBytes(&viewParams, length: MemoryLayout<ViewParams>.size, index: 0)
+        enc.setFragmentTexture(base, index: 0)
+        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        enc.endEncoding()
+        cmd.present(drawable)
+        cmd.addCompletedHandler { [inFlight, weak self] _ in
+            if let self {
+                let ms = Double(Int64(Date().timeIntervalSince1970 * 1_000_000) - drawStartedMicros) / 1000
+                self.lock.lock()
+                self.drawTimes.append(ms)
+                if self.drawTimes.count > 20_000 { self.drawTimes.removeFirst(self.drawTimes.count - 20_000) }
+                self.lock.unlock()
+            }
+            inFlight.signal()
+        }
+        cmd.commit()
+        recordFrameMetrics(captureMicros: captureMicros, decodedMicros: decodedMicros,
+                           drawStartedMicros: drawStartedMicros)
+    }
+
+    /// Shared capture→present bookkeeping (both draw paths). Runs after the
+    /// command buffer is committed.
+    private func recordFrameMetrics(captureMicros: Int64, decodedMicros: Int64, drawStartedMicros: Int64) {
         let nowMicros = Int64(Date().timeIntervalSince1970 * 1_000_000)
         let latency = Double(nowMicros - captureMicros) / 1000.0
         lock.lock()

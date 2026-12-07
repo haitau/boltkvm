@@ -64,6 +64,14 @@ final class VideoDecoder {
     /// next IDR (~1 s at a 60-frame keyframe interval).
     private var needsKeyframes = false
     private var keyframeRequests = KeyframeRequestPolicy()
+    /// T9: true once a format packet negotiated `VideoCodec.hybrid444`. Until
+    /// then tileFrame packets are dropped: the wire contract only allows them
+    /// on hybrid sessions, and the stream size needed to validate their rects
+    /// comes from exactly that format packet.
+    private var hybridActive = false
+    private var hybridWidth = 0
+    private var hybridHeight = 0
+    private var tilesApplied = 0
     /// Wired by SessionPump to send the `requestKeyframe` command to the server.
     var onRequestKeyframe: (() -> Void)?
     /// Debug-only (R-2, 2026-12-04): when set, every Nth frame is dropped
@@ -100,48 +108,35 @@ final class VideoDecoder {
                           userInfo: [NSLocalizedDescriptionKey: "bad stream size \(f.width)x\(f.height)"])
         }
         lock.lock()
-        needsKeyframes = f.codec == .hevc
+        needsKeyframes = f.codec == .hevc || f.codec == .hybrid444
         keyframeRequests = KeyframeRequestPolicy()
         lock.unlock()
         var fmt: CMFormatDescription?
         if f.codec == .hevc {
-            // Copy the parameter sets into buffers we own: the pointers from
-            // `Data.withUnsafeBytes` are only valid inside that closure, and an
-            // empty parameter set would hand VideoToolbox a nil base address.
-            let keep = f.parameterSets.filter { !$0.isEmpty }
-            guard !keep.isEmpty else {
-                throw NSError(domain: "boltkvm", code: -2,
-                              userInfo: [NSLocalizedDescriptionKey: "no HEVC parameter sets"])
-            }
-            var pointers: [UnsafePointer<UInt8>] = []
-            var sizes: [Int] = []
-            var buffers: [UnsafeMutablePointer<UInt8>] = []
-            defer { buffers.forEach { $0.deallocate() } }
-            for ps in keep {
-                let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: max(1, ps.count))
-                ps.copyBytes(to: buf, count: ps.count)
-                buffers.append(buf)
-                pointers.append(UnsafePointer(buf))
-                sizes.append(ps.count)
-            }
-            let st: OSStatus = pointers.withUnsafeBufferPointer { pbuf in
-                sizes.withUnsafeBufferPointer { sbuf in
-                    CMVideoFormatDescriptionCreateFromHEVCParameterSets(
-                        allocator: kCFAllocatorDefault,
-                        parameterSetCount: pointers.count,
-                        parameterSetPointers: pbuf.baseAddress!,
-                        parameterSetSizes: sbuf.baseAddress!,
-                        nalUnitHeaderLength: 4,
-                        extensions: nil,
-                        formatDescriptionOut: &fmt
-                    )
-                }
-            }
-            guard st == noErr, let fmt else {
-                throw NSError(domain: "boltkvm", code: Int(st), userInfo: [NSLocalizedDescriptionKey: "format desc \(st)"])
-            }
+            fmt = try Self.makeHEVCFormatDescription(from: f.parameterSets)
             format = fmt
+            lock.lock()
+            hybridActive = false
+            lock.unlock()
+            renderer?.clearHybridStream()
+        } else if f.codec == .hybrid444 {
+            // T9: the hybrid session carries HEVC Low-Latency video frames
+            // AND lossless tileFrame patches. The format packet's parameter
+            // sets configure the video sub-decoder; the tile patches go to
+            // the renderer's persistent texture (no VideoToolbox involved).
+            fmt = try Self.makeHEVCFormatDescription(from: f.parameterSets)
+            format = fmt
+            lock.lock()
+            hybridActive = true
+            hybridWidth = f.width
+            hybridHeight = f.height
+            lock.unlock()
+            renderer?.setHybridStream(width: f.width, height: f.height)
         } else {
+            lock.lock()
+            hybridActive = false
+            lock.unlock()
+            renderer?.clearHybridStream()
             let st = CMVideoFormatDescriptionCreate(
                 allocator: kCFAllocatorDefault,
                 codecType: kCMVideoCodecType_AppleProRes422,
@@ -217,6 +212,69 @@ final class VideoDecoder {
         VTSessionSetProperty(s, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         session = s
         log("decoder ready \(f.width)x\(f.height) codec=\(f.codec) params=\(f.parameterSets.count)")
+    }
+
+    /// HEVC parameter sets → CMFormatDescription. Shared by the `.hevc` and
+    /// `.hybrid444` configure paths. The parameter sets are copied into
+    /// buffers we own: the pointers from `Data.withUnsafeBytes` are only
+    /// valid inside that closure, and an empty parameter set would hand
+    /// VideoToolbox a nil base address.
+    static func makeHEVCFormatDescription(from parameterSets: [Data]) throws -> CMFormatDescription {
+        let keep = parameterSets.filter { !$0.isEmpty }
+        guard !keep.isEmpty else {
+            throw NSError(domain: "boltkvm", code: -2,
+                          userInfo: [NSLocalizedDescriptionKey: "no HEVC parameter sets"])
+        }
+        var pointers: [UnsafePointer<UInt8>] = []
+        var sizes: [Int] = []
+        var buffers: [UnsafeMutablePointer<UInt8>] = []
+        defer { buffers.forEach { $0.deallocate() } }
+        for ps in keep {
+            let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: max(1, ps.count))
+            ps.copyBytes(to: buf, count: ps.count)
+            buffers.append(buf)
+            pointers.append(UnsafePointer(buf))
+            sizes.append(ps.count)
+        }
+        var fmt: CMFormatDescription?
+        let st: OSStatus = pointers.withUnsafeBufferPointer { pbuf in
+            sizes.withUnsafeBufferPointer { sbuf in
+                CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                    allocator: kCFAllocatorDefault,
+                    parameterSetCount: pointers.count,
+                    parameterSetPointers: pbuf.baseAddress!,
+                    parameterSetSizes: sbuf.baseAddress!,
+                    nalUnitHeaderLength: 4,
+                    extensions: nil,
+                    formatDescriptionOut: &fmt
+                )
+            }
+        }
+        guard st == noErr, let fmt else {
+            throw NSError(domain: "boltkvm", code: Int(st), userInfo: [NSLocalizedDescriptionKey: "format desc \(st)"])
+        }
+        return fmt
+    }
+
+    /// T9: `PacketType.tileFrame` dispatch (hybrid444 sessions only). Decodes
+    /// the LZ4 patches fail-closed and hands them to the renderer's persistent
+    /// texture. A tileFrame that arrives before its hybrid444 format packet is
+    /// dropped — without configure() there is no negotiated stream size to
+    /// validate the rects against, which is exactly what keeps a forged or
+    /// out-of-band tile from touching the screen.
+    func handleTileFrame(payload: Data, ptsMicros: Int64) {
+        lock.lock()
+        let hybrid = hybridActive
+        let w = hybridWidth
+        let h = hybridHeight
+        lock.unlock()
+        guard hybrid, let renderer else { return }
+        guard let patches = DirtyRectCodec.decode(payload, expectedWidth: w, expectedHeight: h) else {
+            lock.lock(); dropped += 1; lock.unlock()
+            return
+        }
+        lock.lock(); tilesApplied += patches.count; lock.unlock()
+        renderer.submitTiles(patches, captureLocalMicros: ptsMicros)
     }
 
     /// Drop-path hook: decode queue full or decode failure. For HEVC the
@@ -385,7 +443,9 @@ final class VideoDecoder {
         let maxv = sorted.last ?? 0
         let rp50 = rsorted.isEmpty ? 0 : rsorted[rsorted.count / 2]
         let rp95 = rsorted.isEmpty ? 0 : rsorted[min(rsorted.count - 1, Int((Double(rsorted.count) * 0.95).rounded(.up)) - 1)]
-        log(String(format: "decode decoded=%d failed=%d elapsed=%.3fs fps=%.1f recv p50=%.1fms p95=%.1fms decodeLatency p50=%.1fms p95=%.1fms max=%.1fms", d, dr, e, fps, rp50, rp95, p50, p95, maxv))
+        lock.lock(); let tiles = tilesApplied; lock.unlock()
+        let tileLine = tiles > 0 ? String(format: " tiles=%d applied", tiles) : ""
+        log(String(format: "decode decoded=%d failed=%d elapsed=%.3fs fps=%.1f recv p50=%.1fms p95=%.1fms decodeLatency p50=%.1fms p95=%.1fms max=%.1fms%@", d, dr, e, fps, rp50, rp95, p50, p95, maxv, tileLine))
         if p95 > 33 { log("WARNING: decode latency P95 \(String(format: "%.1f", p95))ms exceeds 33ms budget") }
         if dr > 0 { log("WARNING: \(dr) decode failures") }
     }

@@ -140,6 +140,17 @@ final class SessionPump {
                 winFrames += 1
                 noteKeyframeArrival(header)
                 decoder.decode(payload, ptsMicros: header.ptsMicros)
+            case .tileFrame:
+                // T9 hybrid 4:4:4: lossless dirty-rect patches. The decoder
+                // drops them unless a hybrid444 format packet was configured
+                // (the wire contract: tiles only exist on negotiated
+                // sessions), so a non-hybrid session that somehow received
+                // type 17 cannot touch the screen. This case exists because
+                // PacketType gained an enum member and the switch must stay
+                // exhaustive — the pump adds no logic of its own beyond the
+                // session gate.
+                try requireSession()
+                decoder.handleTileFrame(payload: payload, ptsMicros: header.ptsMicros)
             case .audio:
                 try requireSession()
                 onAudio?(payload)
