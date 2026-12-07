@@ -50,3 +50,4 @@
 | 2026-12-04 | [r1-r2-r6-measurements](2026-12-04-r1-r2-r6-measurements.md) | R-1/R-2/R-6 双端实测与 0.16.0 部署 | IDR 恢复 p50=30ms（旧 ~1s）；高细节桌面 @60fps ≈2.2Gbps；1GbE 满载下音频 gap 无变化；HEVC 6K 硬编 58.8fps；0.16.0 双端部署 |
 | 2026-12-04 | [r4-handshake-salt](2026-12-04-r4-handshake-salt.md) | R-4 每部署随机盐随握手下发（v0.17.0） | 真机四组合兼容矩阵 + 错口令拒绝全部通过；静态密钥路径不受影响；0.17.0 双端部署 |
 | 2026-12-06 | [wired-lan-fallback](2026-12-06-wired-lan-fallback.md) | 雷雳降级为有线（同一网段）兼容（v0.18.0） | auto 绑定回退有线以太网落地；实测 Wi-Fi 的 ifi_type 报 IFT_ETHER 的坑（改用 SIOCGIFMEDIA 媒体类）；151 单测 + 本机回归/loopback E2E 通过；0.18.0 双端部署、桥路径回归、有线网段传输/认证 E2E 通过；帧级有线流受 GUI 授权模型约束未取得（如实登记）；顺带修复 `--seconds` 不生效 |
+| 2026-12-07 | [m3-spikes](2026-12-07-m3-spikes.md) | M3 QUIC 与脏矩形 Spike 实测（回环） | QUIC 机制层 Go：回环 9.95–10.57 Gbps，Bulk 打满下 Control P95 1.34–1.46 ms、Video 零迟发；脏矩形调整阈值后 Go：建议 15–20% + 迟滞（35% 初设偏高，typing 场景半数帧抖动）；macOS 27 帧附件 key 变更与 dirtyRects 像素空间两事实登记；雷雳桥/1GbE 双端复跑 pending |
