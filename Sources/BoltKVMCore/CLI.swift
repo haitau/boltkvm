@@ -246,6 +246,20 @@ public enum CLI {
 
                 var captureW = width
                 var captureH = height
+                // The streaming size follows the client's quality choice even
+                // when the logical resolution is unchanged: it is computed
+                // BEFORE and OUTSIDE the recreation branch below, so a client
+                // flipping quality=0/1 at one resolution gets the new backing
+                // without needing a display rebuild (T1: the old code only
+                // resized when the resolution changed, silently ignoring the
+                // quality switch).
+                if let req = requested, req.width > 0, req.height > 0, virtualDisplay != nil {
+                    let size = Self.captureSize(logicalWidth: req.width,
+                                                logicalHeight: req.height,
+                                                quality: req.quality)
+                    captureW = size.width
+                    captureH = size.height
+                }
                 if let req = requested, req.width > 0, req.height > 0,
                    let current = virtualDisplay,
                    current.logicalWidth != req.width || current.logicalHeight != req.height {
@@ -264,13 +278,6 @@ public enum CLI {
                             log("virtual display: removed by the system; exiting so the supervisor can recreate it")
                             exit(3)
                         }
-                        captureW = req.quality == 0 ? min(req.width, 3840) : req.width * 2
-                        captureH = req.quality == 0
-                            ? max(2, captureW * req.height / req.width)
-                            : req.height * 2
-                        let even = evenVideoSize(width: captureW, height: captureH)
-                        captureW = even.width
-                        captureH = even.height
                         log("virtual display recreated: logical \(req.width)x\(req.height), streaming \(captureW)x\(captureH)")
                         // Same reason as at startup: a fresh display without user
                         // activity is throttled to ~27 fps.
@@ -279,18 +286,33 @@ public enum CLI {
                         // for the new display, otherwise it enumerates none.
                         try? await Task.sleep(nanoseconds: 1_200_000_000)
                     } else {
-                        log("recreating the virtual display failed; keeping \(current.logicalWidth)x\(current.logicalHeight)")
+                        // previous?.stop() above already destroyed the old
+                        // display and the rebuild failed, so there is no display
+                        // left to capture. Pushing the dead handle into
+                        // Server.start() would fail every session — or, worse,
+                        // invite a fallback onto the operator's physical screen.
+                        // Release the cleanup reference and exit: the host
+                        // watchdog restarts the helper, which rebuilds display,
+                        // port and session from scratch.
+                        log("virtual display: rebuild for \(req.width)x\(req.height) failed; exiting so the supervisor can recreate the helper")
+                        displayToRelease?.stop()
+                        displayToRelease = nil
+                        exit(3)
                     }
                 }
 
                 let desiredColor = requested.flatMap { $0.width > 0 ? $0.color : nil } ?? .standard
+                let preferredDisplayID: CGDirectDisplayID? = argInt(args, "--display-id", 0) != 0
+                    ? CGDirectDisplayID(argInt(args, "--display-id", 0))
+                    : virtualDisplay?.displayID
                 let server = Server(width: captureW, height: captureH, codec: codec, connection: conn,
                             dumpPath: dump.isEmpty ? nil : dump,
                             audioEnabled: audio && audioRequested,
                             audioFormat: requested?.audio ?? .int16,
-                            preferredDisplayID: argInt(args, "--display-id", 0) != 0
-                                ? CGDirectDisplayID(argInt(args, "--display-id", 0))
-                                : virtualDisplay?.displayID,
+                            preferredDisplayID: preferredDisplayID,
+                            allowFallbackDisplay: Self.allowsFallbackDisplay(
+                                isBuiltinVirtualDisplay: virtualDisplay != nil,
+                                preferredDisplayID: preferredDisplayID),
                             colorMode: desiredColor,
                             clipboardEnabled: !args.contains("--no-clipboard"),
                             muteLocalOutput: args.contains("--local-mute")
@@ -326,6 +348,32 @@ public enum CLI {
             log("server error: \(error)")
             exit(1)
         }
+    }
+
+    /// Streaming (capture) size for a client's config request. Kept pure and
+    /// OUTSIDE the "did the logical resolution change" branch: quality decides
+    /// the backing size on its own, so a client that flips quality=0/1 while
+    /// keeping the resolution still gets a new stream size (T1: the old code
+    /// only recomputed when the resolution changed, so the quality switch was
+    /// silently ignored). quality 0 caps the width at 3840 and keeps the
+    /// aspect ratio; quality 1 doubles the logical size. Both go through
+    /// evenVideoSize because VideoToolbox rejects odd dimensions (a 1728×1117
+    /// panel is odd by one row).
+    static func captureSize(logicalWidth: Int, logicalHeight: Int, quality: UInt8) -> (width: Int, height: Int) {
+        let w = quality == 0 ? min(logicalWidth, 3840) : logicalWidth * 2
+        let h = quality == 0
+            ? max(2, w * logicalHeight / logicalWidth)
+            : logicalHeight * 2
+        let even = evenVideoSize(width: w, height: h)
+        return (even.width, even.height)
+    }
+
+    /// T1: a builtin virtual display is the operator's privacy screen — if the
+    /// id we created is missing at capture time, the server must fail (code
+    /// 1002) instead of silently streaming the physical desktop. external mode
+    /// has no preferred id at all and keeps the legacy largest-screen fallback.
+    static func allowsFallbackDisplay(isBuiltinVirtualDisplay: Bool, preferredDisplayID: CGDirectDisplayID?) -> Bool {
+        !(isBuiltinVirtualDisplay && preferredDisplayID != nil)
     }
 
     /// Posts an inert mouse move on a fixed cadence. Used to prove the input

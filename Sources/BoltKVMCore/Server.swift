@@ -20,6 +20,13 @@ final class Server: NSObject, SCStreamOutput {
     /// When the virtual display is ours, capture exactly that one instead of
     /// guessing by area (the machine may also have a physical screen attached).
     let preferredDisplayID: CGDirectDisplayID?
+    /// Whether a missing preferred display may fall back to the largest
+    /// shareable screen. Defaults to `true` for `--virtual-display external`
+    /// (legacy behaviour); the CLI forces `false` for the builtin virtual
+    /// display, because silently streaming the operator's own desktop instead
+    /// of the intended virtual one is exactly the privacy failure T1 exists
+    /// to prevent.
+    let allowFallbackDisplay: Bool
     let audioEnabled: Bool
     /// Clipboard sharing is on by default; `--no-clipboard` turns it off.
     let clipboardEnabled: Bool
@@ -109,7 +116,7 @@ final class Server: NSObject, SCStreamOutput {
 
     init(width: Int, height: Int, codec: VideoCodec, connection: TCPConnection, dumpPath: String?,
          audioEnabled: Bool = false, audioFormat: AudioWireFormat = .int16,
-         preferredDisplayID: CGDirectDisplayID? = nil,
+         preferredDisplayID: CGDirectDisplayID? = nil, allowFallbackDisplay: Bool = true,
          colorMode: ColorMode = .standard, clipboardEnabled: Bool = true,
          muteLocalOutput: Bool = false, clipboardMaxItemBytes: Int = ClipboardSync.defaultMaxItemBytes,
          clipboardMaxTransferBytes: Int64 = 0,
@@ -129,6 +136,7 @@ final class Server: NSObject, SCStreamOutput {
         self.connection = connection
         self.dumpPath = dumpPath
         self.preferredDisplayID = preferredDisplayID
+        self.allowFallbackDisplay = allowFallbackDisplay
         // Injectable so the regression tests can drive the `.command` dispatch
         // with a counting closure and never lock a real screen (A-6).
         self.lockScreen = lockScreenHandler
@@ -138,6 +146,37 @@ final class Server: NSObject, SCStreamOutput {
         self.inFlight = DispatchSemaphore(value: codec == .prores422 ? 2 : 4)
         super.init()
     }
+
+    /// Which screen `start()` may capture. Extracted as a pure decision so the
+    /// tests can pin the T1 guard without ScreenCaptureKit: the fallback to the
+    /// largest display is only legal when `allowFallbackDisplay` says so.
+    enum CaptureDisplayChoice: Equatable {
+        /// The preferred display id is present in SCShareableContent.
+        case preferred(CGDirectDisplayID)
+        /// No preferred id (or fallback explicitly allowed): largest display.
+        case largest
+        /// A builtin virtual display that vanished: refuse loudly instead of
+        /// streaming the operator's physical screen.
+        case refuseFallback
+    }
+
+    static func chooseCaptureDisplay(preferredDisplayID: CGDirectDisplayID?,
+                                     shareableDisplayIDs: [CGDirectDisplayID],
+                                     allowFallbackDisplay: Bool) -> CaptureDisplayChoice {
+        if let id = preferredDisplayID, shareableDisplayIDs.contains(id) {
+            return .preferred(id)
+        }
+        if preferredDisplayID != nil {
+            return allowFallbackDisplay ? .largest : .refuseFallback
+        }
+        return .largest
+    }
+
+    /// Error thrown when the builtin virtual display is gone and fallback is
+    /// forbidden. Domain `boltkvm` like the other start() failures.
+    static let refuseFallbackError = NSError(
+        domain: "boltkvm", code: 1002,
+        userInfo: [NSLocalizedDescriptionKey: "builtin virtual display missing; refusing to fall back to physical screen"])
 
     func start() async throws {
         signal(SIGPIPE, SIG_IGN)
@@ -272,11 +311,26 @@ final class Server: NSObject, SCStreamOutput {
             let m = CGDisplayCopyDisplayMode(d.displayID)
             return (m?.pixelWidth ?? d.width) * (m?.pixelHeight ?? d.height)
         }
-        let chosen = preferredDisplayID.flatMap { id in content.displays.first { $0.displayID == id } }
-        if preferredDisplayID != nil && chosen == nil {
-            log("capture display \(preferredDisplayID!) not in SCShareableContent; falling back to largest")
+        let chosen: SCDisplay?
+        switch Self.chooseCaptureDisplay(preferredDisplayID: preferredDisplayID,
+                                         shareableDisplayIDs: content.displays.map(\.displayID),
+                                         allowFallbackDisplay: allowFallbackDisplay) {
+        case .preferred(let id):
+            chosen = content.displays.first { $0.displayID == id }
+        case .largest:
+            if preferredDisplayID != nil {
+                log("capture display \(preferredDisplayID!) not in SCShareableContent; falling back to largest")
+            }
+            chosen = content.displays.max(by: { area($0) < area($1) })
+        case .refuseFallback:
+            // T1: the builtin virtual display is ours alone — capturing the
+            // operator's physical desktop instead would be a privacy failure,
+            // so fail the session (the helper exits via the display-lost path
+            // or the CLI's rebuild guard) rather than pick any other screen.
+            log("capture display \(preferredDisplayID!) not in SCShareableContent; refusing to fall back to the physical screen")
+            throw Self.refuseFallbackError
         }
-        guard let display = chosen ?? content.displays.max(by: { area($0) < area($1) }) else {
+        guard let display = chosen else {
             throw NSError(domain: "boltkvm", code: 1, userInfo: [NSLocalizedDescriptionKey: "no display"])
         }
         let mode = CGDisplayCopyDisplayMode(display.displayID)
@@ -815,6 +869,11 @@ final class Server: NSObject, SCStreamOutput {
             return
         }
         guard let session else {
+            // T1: the timed-out wait above still took a permit; without this
+            // signal the encoder's concurrency budget shrinks by one for every
+            // frame arriving after stop() cleared the session, until capture
+            // effectively stops delivering.
+            inFlight.signal()
             lock.lock(); feedTimes.removeValue(forKey: Int64(pts.value)); lock.unlock()
             return
         }
