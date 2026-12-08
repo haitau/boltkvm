@@ -123,6 +123,43 @@ func waitForMediaPause(timeout: TimeInterval = 1.5) async -> Bool {
     return false
 }
 
+/// 屏幕上普通窗口的几何快照（排除本进程/桌面元素/过小的窗）。用于验证
+/// Dock 私有通知是否真的产生了视觉效果——新系统上它们可能「返回成功但
+/// 无任何视觉变化」（B1: expose.front 实测；27.2.1 的 showdesktop.set 同
+/// 样如此，2026-12-08 双端实测），只看返回值会误判成功。
+private func onScreenWindowGeometryExcludingOwnProcess() -> [CGRect]? {
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return nil }
+    let ownPID = ProcessInfo.processInfo.processIdentifier
+    return list.compactMap { entry in
+        guard let pid = entry[kCGWindowOwnerPID as String] as? Int32, pid != ownPID,
+              (entry[kCGWindowLayer as String] as? Int) == 0,
+              let bounds = entry[kCGWindowBounds as String] as? [String: NSNumber] else { return nil }
+        let frame = CGRect(x: bounds["X"]?.doubleValue ?? 0,
+                           y: bounds["Y"]?.doubleValue ?? 0,
+                           width: bounds["Width"]?.doubleValue ?? 0,
+                           height: bounds["Height"]?.doubleValue ?? 0)
+        guard frame.width >= 200, frame.height >= 120 else { return nil }
+        return frame
+    }.sorted { ($0.origin.x, $0.origin.y, $0.width, $0.height)
+             < ($1.origin.x, $1.origin.y, $1.width, $1.height) }
+}
+
+/// 触发 Dock 私有通知后 0.45s 比对窗口几何：窗口纹丝不动说明通知被接受但
+/// 无视觉效果，自动落到降级路径（合成快捷键）。异步执行，不阻塞命令分发。
+private func runWithVisualVerification(label: String,
+                                       primary: () -> Bool,
+                                       fallback: @escaping () -> Void) {
+    let before = onScreenWindowGeometryExcludingOwnProcess()
+    guard primary() else { fallback(); return }
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.45) {
+        let after = onScreenWindowGeometryExcludingOwnProcess() ?? []
+        if let before, before == after {
+            log("command: \(label) dock notification accepted but had no visual effect; falling back to shortcut")
+            fallback()
+        }
+    }
+}
+
 @discardableResult
 private func sendDockNotification(_ name: String, argument: Int32 = 0) -> Bool {
     guard let dockNotify else { return false }
@@ -145,32 +182,27 @@ private func setDesktopShown(_ shown: Bool) -> Bool {
 func performRemoteAction(_ action: RemoteAction) {
     switch action {
     case .missionControl:
-        if sendDockNotification("com.apple.expose.awake") {
-            log("command: missionControl via dock notification")
-            return
-        }
-        postShortcut(.missionControl)
+        // expose.awake 在部分系统版本「接受但无效果」——验证级联兜底到 ⌃↑。
+        runWithVisualVerification(label: "missionControl",
+                                  primary: { sendDockNotification("com.apple.expose.awake") },
+                                  fallback: { postShortcut(.missionControl) })
     case .appWindows:
         // B1 实测 expose.front 的 Dock 通知被接受但无视觉效果（App Exposé
         // 工具栏按钮因此移除）。合成 ⌃↓ 在补 SecondaryFn 位后与 ⌃←/→ 同族
         // 可用（2026-12-02 实测），直接走热键路径。
         postShortcut(.appWindows)
     case .showDesktop:
-        if setDesktopShown(true) { return }
-        // Old Dock: fall back to the toggle, which at least shows the desktop
-        // when it was not already shown.
-        if sendDockNotification("com.apple.showdesktop.awake") {
-            log("command: showDesktop via awake toggle")
-            return
-        }
-        postShortcut(.showDesktop)
+        // showdesktop.set 在 27.2.1 上返回成功但无视觉效果（2026-12-08 实
+        // 测）——验证级联：窗口没动就落 F11 切换。
+        runWithVisualVerification(label: "showDesktop",
+                                  primary: { setDesktopShown(true) },
+                                  fallback: { postShortcut(.showDesktop) })
     case .hideDesktop:
-        if setDesktopShown(false) { return }
-        if sendDockNotification("com.apple.showdesktop.awake") {
-            log("command: hideDesktop via awake toggle")
-            return
-        }
-        log("command: hideDesktop unsupported on this Dock")
+        // 同上；F11 本身是 toggle——主路径无效（桌面并未真的收起）时，
+        // 一次 F11 切换正是「还原窗口」所需的效果。
+        runWithVisualVerification(label: "hideDesktop",
+                                  primary: { setDesktopShown(false) },
+                                  fallback: { postShortcut(.showDesktop) })
     case .spaceLeft:
         postShortcut(.spaceLeft)
     case .spaceRight:
