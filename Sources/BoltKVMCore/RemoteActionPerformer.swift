@@ -192,17 +192,15 @@ func performRemoteAction(_ action: RemoteAction) {
         // 可用（2026-12-02 实测），直接走热键路径。
         postShortcut(.appWindows)
     case .showDesktop:
-        // showdesktop.set 在 27.2.1 上返回成功但无视觉效果（2026-12-08 实
-        // 测）——验证级联：窗口没动就落 F11 切换。
-        runWithVisualVerification(label: "showDesktop",
-                                  primary: { setDesktopShown(true) },
-                                  fallback: { postShortcut(.showDesktop) })
+        // 直发 F11(fn)——确定性 toggle：客户端镜像每点一次翻转一次，F11 同
+        // 步翻转一次，永远一致。旧「set → 验证 → F11 兜底」级联在 27.2.1
+        // 上有两个坑：set 静默无效；兜底 F11 延迟 0.45s 才触发，与用户的下
+        // 一次点击/全屏切换竞态，迟到的一次 toggle 让远端实际状态与按钮镜
+        // 像相反（2026-12-08 实测）。set 路径在 27.2.1 上已证实无效，删除。
+        postShortcut(.showDesktop)
     case .hideDesktop:
-        // 同上；F11 本身是 toggle——主路径无效（桌面并未真的收起）时，
-        // 一次 F11 切换正是「还原窗口」所需的效果。
-        runWithVisualVerification(label: "hideDesktop",
-                                  primary: { setDesktopShown(false) },
-                                  fallback: { postShortcut(.showDesktop) })
+        // 同上：F11 toggle 本身就是「还原窗口」。
+        postShortcut(.showDesktop)
     case .spaceLeft:
         postShortcut(.spaceLeft)
     case .spaceRight:
