@@ -350,17 +350,12 @@ final class ClientController: NSWindowController, NSWindowDelegate {
         // ② 本模式先在独立 bundle app 实测通过：过渡后 0.6s 原子替换
         //    [.fullScreen, .hideDock, .hideMenuBar] → 无卡死、菜单栏视觉
         //    消失、退出全屏恢复正常。HUD 悬浮面板层级高于菜单栏，二者双保险。
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-            guard let window = self?.window else { return }
-            let stillFS = window.styleMask.contains(.fullScreen)
-            if stillFS, !NSApp.presentationOptions.contains(.hideMenuBar) {
-                NSApp.presentationOptions = [.fullScreen, .hideDock, .hideMenuBar]
-                log("fs: presentation options → hideMenuBar (menu bar stays hidden in fullscreen)")
-            } else if !stillFS, NSApp.presentationOptions.contains(.hideMenuBar) {
-                NSApp.presentationOptions = []
-                log("fs: presentation options restored")
-            }
-        }
+        assertFullScreenOptions(reason: "transition")
+        // 过渡那次断言只覆盖一次。AppKit 之后还会在它自己的事件上把 options
+        // 重置回 .autoHideMenuBar（应用失活/再激活、显示器重配、窗口成 key），
+        // 顶边一悬停菜单栏就随系统默认行为滑出来盖住 HUD（0.19.0 主控端
+        // 复现：过渡断言早已跑完，无人再改回）。全屏期间挂事件钩子补位。
+        installFullScreenObservers()
         if fullScreen {
             window.toolbar?.isVisible = false
             if hud == nil { installFullScreenHUD() }
@@ -368,6 +363,53 @@ final class ClientController: NSWindowController, NSWindowDelegate {
             removeFullScreenHUD()
             window.toolbar?.isVisible = true
         }
+    }
+
+    /// 过渡后 0.6s 把 presentation options 对齐到「全屏隐藏菜单栏」；已不在
+    /// 全屏则归还系统默认。幂等。0.6s 延迟是教训①：过渡回调栈里碰 options
+    /// 会楔死 AppKit，一律等动画落地；`reason` 进日志，重置事件发生时能
+    /// 对出是哪条路径在跟 AppKit 抢状态。
+    private func assertFullScreenOptions(reason: String) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let window = self?.window else { return }
+            let stillFS = window.styleMask.contains(.fullScreen)
+            if stillFS, !NSApp.presentationOptions.contains(.hideMenuBar) {
+                NSApp.presentationOptions = [.fullScreen, .hideDock, .hideMenuBar]
+                log("fs: presentation options → hideMenuBar (\(reason))")
+            } else if !stillFS, NSApp.presentationOptions.contains(.hideMenuBar) {
+                NSApp.presentationOptions = []
+                log("fs: presentation options restored (\(reason))")
+            }
+        }
+    }
+
+    /// 全屏期间的事件钩子。AppKit 重设 presentation options 的时机不经过
+    /// 任何窗口回调（再激活、显示器重配、窗口成 key），这里逐个补跑断言；
+    /// 仍是事件驱动（无轮询）：有事件才查，无事件零开销。
+    private var fullScreenObservers: [NSObjectProtocol] = []
+    private func installFullScreenObservers() {
+        guard fullScreenObservers.isEmpty, window != nil else { return }
+        let sources: [(NSNotification.Name, String)] = [
+            (NSApplication.didBecomeActiveNotification, "app reactivated"),
+            (NSApplication.didChangeScreenParametersNotification, "screen reconfigured"),
+            (NSWindow.didBecomeKeyNotification, "window became key"),
+        ]
+        let center = NotificationCenter.default
+        for (name, reason) in sources {
+            fullScreenObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                guard let self, let fsWindow = self.window,
+                      fsWindow.styleMask.contains(.fullScreen) else { return }
+                // 成 key 只认会话窗口自己，列表/HUD 面板成 key 不触发。
+                if name == NSWindow.didBecomeKeyNotification,
+                   (note.object as? NSWindow) !== fsWindow { return }
+                self.assertFullScreenOptions(reason: reason)
+            })
+        }
+    }
+
+    private func removeFullScreenObservers() {
+        for observer in fullScreenObservers { NotificationCenter.default.removeObserver(observer) }
+        fullScreenObservers = []
     }
 
     func windowWillEnterFullScreen(_ notification: Notification) {
@@ -398,6 +440,7 @@ final class ClientController: NSWindowController, NSWindowDelegate {
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
+        removeFullScreenObservers()
         reconcileFullScreenChrome()
         layoutVideo()
         log("fs: did exit fullscreen; native toolbar restored")
@@ -502,6 +545,16 @@ final class ClientController: NSWindowController, NSWindowDelegate {
     }
 
     private func hudDidEnterTriggerBand() {
+        // 顶边悬停同时是系统菜单栏的 reveal 手势：如果 AppKit 已把 options
+        // 重置回 .autoHideMenuBar（见 installFullScreenObservers 的注释），
+        // 菜单栏会随这一悬停滑下来盖住 HUD。当场原子改回——此刻离全屏过渡
+        // 已远，不在教训①的过渡回调栈里，同步设置是安全的；日志同时记录了
+        // 「曾被重置」这个事实，方便复盘重置源。
+        if let window, window.styleMask.contains(.fullScreen),
+           !NSApp.presentationOptions.contains(.hideMenuBar) {
+            NSApp.presentationOptions = [.fullScreen, .hideDock, .hideMenuBar]
+            log("fs: menu bar reveal on hover — re-asserted hideMenuBar")
+        }
         cancelHUDHide()
         hudPanel?.ignoresMouseEvents = false
         hud?.show()
@@ -514,6 +567,7 @@ final class ClientController: NSWindowController, NSWindowDelegate {
     deinit {
         reportTimer?.invalidate()
         if let cursorMoveMonitor { NSEvent.removeMonitor(cursorMoveMonitor) }
+        removeFullScreenObservers()
     }
 
     // MARK: - Actions
@@ -758,6 +812,9 @@ final class ClientController: NSWindowController, NSWindowDelegate {
     func shutdown() {
         disconnectRemote()
         session = nil
+        // 角色切换/退出可能不经过退出全屏回调（全屏中直接关窗），钩子随会话
+        // 一并拆掉，别让它们挂在已关闭的窗口后面。
+        removeFullScreenObservers()
         window?.close()
     }
 
