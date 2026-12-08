@@ -14,7 +14,7 @@
 
 ## 下载与安装
 
-最新发布包见 [Releases](https://github.com/haitau/boltkvm/releases)，每次发布附带 `BoltKVM-<版本>.zip` 与同名 `.sha256`。当前最新发布为 **v0.15.0**；**0.17.0** 已完成本地双端部署（评审修复：认证 fail-closed 与每部署 PBKDF2 盐、剪贴板配额与 zip 预扫描、编码器硬件探测、HEVC 客户端丢帧请求 IDR），tag 待确认后推送，发布记录见 [2026-12-04 评审修复报告](docs/reports/2026-12-04-review-fixes.md)。
+最新发布包见 [Releases](https://github.com/haitau/boltkvm/releases)，每次发布附带 `BoltKVM-<版本>.zip` 与同名 `.sha256`。当前最新发布为 **v0.15.0**；**0.19.0** 已完成本地双端部署（10x 升级 T1–T11：传输安全与零拷贝热路径、认证缓存与固定盐默认拒绝、全屏 HUD、门控虚拟屏热切、UDS 控制面、硬件光标同步、脏矩形混合编码 `--codec hybrid`、QUIC 四流与 Bonjour（`--transport quic/auto`，默认仍 TCP）、Promise 懒拉取剪贴板与流式文件），tag 待确认后推送，压测事故与标定记录见 [2026-12-07 Spike 报告](docs/reports/2026-12-07-m3-spikes.md) 与 [热切 panic 报告](docs/reports/2026-12-07-vd-modeswitch-panic.md)。
 
 ```bash
 V=0.15.0
