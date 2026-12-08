@@ -638,7 +638,7 @@ final class QUICTransportTests: XCTestCase {
     func testResolveIPv4Scanning() {
         XCTAssertEqual(BonjourBrowser.resolveIPv4(fromText: "10.0.0.2._boltkvm._udp"), "10.0.0.2")
         XCTAssertEqual(BonjourBrowser.resolveIPv4(fromText: "host mini [fe80::1]:7474"), "")
-        XCTAssertEqual(BonjourBrowser.resolveIPv4(fromText: "192.168.1.7"), "192.168.1.7")
+        XCTAssertEqual(BonjourBrowser.resolveIPv4(fromText: "192.0.2.7"), "192.0.2.7")
         XCTAssertEqual(BonjourBrowser.resolveIPv4(fromText: "999.999.999.999 x"), "")
         XCTAssertEqual(BonjourBrowser.resolveIPv4(fromText: "port 7474 only"), "")
         XCTAssertEqual(BonjourBrowser.resolveIPv4(fromText: "a1.2.3.4"), "1.2.3.4")
