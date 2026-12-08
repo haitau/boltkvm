@@ -344,9 +344,23 @@ final class ClientController: NSWindowController, NSWindowDelegate {
     private func reconcileFullScreenChrome() {
         guard let window else { return }
         let fullScreen = window.styleMask.contains(.fullScreen)
-        // 全屏过渡回调里绝不碰 NSApp.presentationOptions：在 27.2.1 上过渡
-        // 期间插入 .hideMenuBar 会直接楔死 AppKit（2026-12-08 卡死回归，已
-        // 撤销）。防遮挡改由悬浮 HUD Panel 解决——它层级压过菜单栏。
+        // 系统菜单栏：过渡彻底结束后原子替换 presentation options。教训两条：
+        // ① 326 在过渡回调中途 insert .hideMenuBar（与系统已设的
+        //    .autoHideMenuBar 互斥并存）→ AppKit 直接楔死；
+        // ② 本模式先在独立 bundle app 实测通过：过渡后 0.6s 原子替换
+        //    [.fullScreen, .hideDock, .hideMenuBar] → 无卡死、菜单栏视觉
+        //    消失、退出全屏恢复正常。HUD 悬浮面板层级高于菜单栏，二者双保险。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let window = self?.window else { return }
+            let stillFS = window.styleMask.contains(.fullScreen)
+            if stillFS, !NSApp.presentationOptions.contains(.hideMenuBar) {
+                NSApp.presentationOptions = [.fullScreen, .hideDock, .hideMenuBar]
+                log("fs: presentation options → hideMenuBar (menu bar stays hidden in fullscreen)")
+            } else if !stillFS, NSApp.presentationOptions.contains(.hideMenuBar) {
+                NSApp.presentationOptions = []
+                log("fs: presentation options restored")
+            }
+        }
         if fullScreen {
             window.toolbar?.isVisible = false
             if hud == nil { installFullScreenHUD() }
