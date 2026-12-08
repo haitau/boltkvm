@@ -4,18 +4,14 @@ import Compression
 
 // MARK: - Dirty-rect codec (T9)
 //
-// Lossless 4:4:4 direct path: ScreenCaptureKit hands us the frame's dirty
-// rects (macOS 27: buffer-pixel coordinates, attachments array, see the T8
-// spike report), we merge/align them, LZ4-compress the packed BGRA rows of
-// each rect and ship the result as `PacketType.tileFrame`. Everything here is
-// decoupled from SCStream on purpose: the encoder's input is "a CVPixelBuffer
-// plus a list of rects", so the unit tests can drive it with programmatically
-// created buffers and never touch a real capture, a virtual display or a
-// display-mode switch (2026-12-07 panic red line).
+// Lossless 4:4:4 直连路径：拿帧的脏矩形（macOS 27 为 buffer 像素坐标、随
+// sample attachments 下发，见 docs/reports/2026-12-07-m3-spikes.md），合并对齐
+// 后对每块的 BGRA 行做 LZ4，以 `PacketType.tileFrame` 发出。编码器输入刻意
+// 解耦为「一个 CVPixelBuffer + 一组矩形」，单测用程序化 buffer 驱动，不碰真实
+// 采集/虚拟屏/显示模式切换（2026-12-07 panic 红线）。
 
-/// One patch region in capture-buffer pixel space (origin top-left, exactly
-/// the coordinate space ScreenCaptureKit reported in the T8 measurements —
-/// the rects already carry buffer pixels, no display scaling involved).
+/// 一块补丁区域（capture-buffer 像素空间，原点左上，与 ScreenCaptureKit 上报
+/// 的一致——rect 自带 buffer 像素，无显示缩放）。
 struct DirtyRect: Equatable, Hashable {
     var x: Int
     var y: Int
@@ -23,56 +19,42 @@ struct DirtyRect: Equatable, Hashable {
     var height: Int
 
     static let empty = DirtyRect(x: 0, y: 0, width: 0, height: 0)
-
     var isEmpty: Bool { width <= 0 || height <= 0 }
     var area: Int { isEmpty ? 0 : width * height }
     var right: Int { x + width }
     var bottom: Int { y + height }
 
-    /// Clip against `bounds`; nil when the rect lies entirely outside.
+    /// 裁到 bounds 内；整体在外返回 nil。
     func clamped(to bounds: DirtyRect) -> DirtyRect? {
-        let x0 = max(x, bounds.x)
-        let y0 = max(y, bounds.y)
-        let x1 = min(right, bounds.right)
-        let y1 = min(bottom, bounds.bottom)
+        let x0 = max(x, bounds.x), y0 = max(y, bounds.y)
+        let x1 = min(right, bounds.right), y1 = min(bottom, bounds.bottom)
         guard x1 > x0, y1 > y0 else { return nil }
         return DirtyRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
     }
 
-    /// Expand outward onto the 8×8 grid (the compressor and the client-side
-    /// `replace(region:)` both like 8-aligned rows; expansion only ever adds
-    /// unchanged pixels, never loses any).
+    /// 外扩到 8×8 网格（压缩器与客户端 replace(region:) 都喜欢 8 对齐的行；
+    /// 只会多加未变像素，不丢像素），调用方需再 clamp 防出界。
     func aligned8() -> DirtyRect {
-        let x0 = (x / 8) * 8
-        let y0 = (y / 8) * 8
-        let x1 = ((right + 7) / 8) * 8
-        let y1 = ((bottom + 7) / 8) * 8
-        return DirtyRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+        let x0 = (x / 8) * 8, y0 = (y / 8) * 8
+        return DirtyRect(x: x0, y: y0, width: ((right + 7) / 8) * 8 - x0, height: ((bottom + 7) / 8) * 8 - y0)
     }
 
-    /// Overlapping rects merge, and so do rects sharing an edge (相邻).
-    /// Corner-only contact (diagonal) does not merge: the union would drag in
-    /// a quadrant neither rect touched.
+    /// 重叠或共边合并；对角相接不合并（并集会拖进两块都没碰过的象限）。
     func mergeable(with o: DirtyRect) -> Bool {
-        let xTouch = x <= o.right && o.x <= right
-        let yTouch = y <= o.bottom && o.y <= bottom
-        let xStrict = x < o.right && o.x < right
-        let yStrict = y < o.bottom && o.y < bottom
+        let xTouch = x <= o.right && o.x <= right, yTouch = y <= o.bottom && o.y <= bottom
+        let xStrict = x < o.right && o.x < right, yStrict = y < o.bottom && o.y < bottom
         return xTouch && yTouch && (xStrict || yStrict)
     }
 
     func union(_ o: DirtyRect) -> DirtyRect {
-        let x0 = min(x, o.x), y0 = min(y, o.y)
-        let x1 = max(right, o.right), y1 = max(bottom, o.bottom)
-        return DirtyRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+        DirtyRect(x: min(x, o.x), y: min(y, o.y),
+                  width: max(right, o.right) - min(x, o.x), height: max(bottom, o.bottom) - min(y, o.y))
     }
 }
 
 enum DirtyRectMerger {
-    /// Out-of-bounds protection (越界防护): rects are clipped to `bounds`,
-    /// empties and fully-outside rects dropped, then every survivor expands
-    /// to its 8×8 footprint (re-clipped, so a rect at the edge cannot grow
-    /// past the buffer).
+    /// 越界防护：先裁进 bounds（整体在外/空块丢弃），幸存者外扩 8×8 后再裁
+    /// 一次（贴边矩形不会长出 buffer）。
     static func normalize(_ rects: [DirtyRect], bounds: DirtyRect) -> [DirtyRect] {
         var out: [DirtyRect] = []
         out.reserveCapacity(rects.count)
@@ -84,8 +66,7 @@ enum DirtyRectMerger {
         return out
     }
 
-    /// Merge overlapping/adjacent rects until a fixpoint. Output is sorted by
-    /// (y, x) so the wire order is deterministic for identical input.
+    /// 合并重叠/相邻矩形至不动点。输出按 (y, x) 排序——相同输入线序确定。
     static func merge(_ rects: [DirtyRect], bounds: DirtyRect) -> [DirtyRect] {
         var work = normalize(rects, bounds: bounds)
         var changed = true
@@ -108,19 +89,15 @@ enum DirtyRectMerger {
         return work.sorted { ($0.y, $0.x) < ($1.y, $1.x) }
     }
 
-    /// Share of the buffer the (merged) rects cover — the number the
-    /// adaptive mode state machine decides on.
+    /// 合并后矩形覆盖 buffer 的占比——adaptive 模式状态机据它决策。
     static func dirtyFraction(_ rects: [DirtyRect], bounds: DirtyRect) -> Double {
         let total = bounds.area
         guard total > 0 else { return 0 }
         return Double(rects.reduce(0) { $0 + $1.area }) / Double(total)
     }
 
-    /// Full-frame refresh split into horizontal bands (used by the server's
-    /// Lossless Refine): bands keep the encoder's scratch memory bounded and
-    /// let the caller chunk big refreshes into several tileFrame packets.
-    /// Bands already touch, so the caller must skip merging (`mergeRects:
-    /// false`) or they would fuse back into one giant rect.
+    /// 全帧刷新切横带（Lossless Refine 用）：带让编码 scratch 有界、调用方可
+    /// 拆成多个 tileFrame。带与带相接，调用方必须跳过合并（mergeRects: false）。
     static func fullFrameBands(width: Int, height: Int, bandHeight: Int = 256) -> [DirtyRect] {
         guard width > 0, height > 0, bandHeight > 0 else { return [] }
         var bands: [DirtyRect] = []
@@ -134,21 +111,19 @@ enum DirtyRectMerger {
     }
 }
 
-// MARK: - LZ4 (Compression framework)
+// MARK: - LZ4（Compression framework）
 
-/// Thin LZ4 raw-block wrappers. macOS 26/27 removed the Compression.framework
-/// bundle; `import Compression` auto-links libcompression (T8 spike,
-/// docs/reports/2026-12-07-m3-spikes.md).
+/// LZ4 raw-block 薄封装。macOS 26/27 移除了 Compression.framework 的 bundle；
+/// `import Compression` 自动链 libcompression（T8 探针实测口径）。
 enum DirtyRectLZ4 {
-    /// Worst-case LZ4 output is bounded by roughly srcSize + srcSize/255 + 16
-    /// per block; a quarter of headroom plus 256 covers every block layout
-    /// libcompression emits, including fully incompressible input.
+    /// LZ4 最坏输出 ≈ srcSize + srcSize/255 + 16；1/4 余量 + 256 覆盖全部块布局
+    /// （含完全不可压输入）。
     static func capacity(for sourceLength: Int) -> Int {
         sourceLength + sourceLength / 4 + 256
     }
 
-    /// Compress `source` into `dst` (grown as needed); returns the compressed
-    /// byte count, nil when libcompression reports failure.
+    /// 压缩 `source` 到 dst（按需扩容）；返回压缩字节数，libcompression 报失败
+    /// 返回 nil。
     static func compress(_ source: UnsafeRawBufferPointer, dst: inout [UInt8]) -> Int? {
         guard !source.isEmpty else { return nil }
         let cap = capacity(for: source.count)
@@ -158,12 +133,11 @@ enum DirtyRectLZ4 {
                   let srcBase = source.bindMemory(to: UInt8.self).baseAddress else { return 0 }
             return compression_encode_buffer(dstBase, cap, srcBase, source.count, nil, COMPRESSION_LZ4)
         }
-        guard n > 0 else { return nil }
-        return n
+        return n > 0 ? n : nil
     }
 
-    /// Inverse of `compress`; returns exactly `rawLen` bytes or nil on any
-    /// mismatch (corrupt input must fail closed, never produce short data).
+    /// compress 的逆运算：恰好返回 rawLen 字节，任何不符返回 nil（坏输入必须
+    /// fail closed，绝不产出短数据）。
     static func decompress(_ source: ArraySlice<UInt8>, rawLen: Int) -> [UInt8]? {
         guard rawLen > 0 else { return source.isEmpty ? [] : nil }
         var out = [UInt8](repeating: 0, count: rawLen)
@@ -174,30 +148,41 @@ enum DirtyRectLZ4 {
                 return compression_decode_buffer(dst, rawLen, srcBase, src.count, nil, COMPRESSION_LZ4)
             } ?? 0
         }
-        guard n == rawLen else { return nil }
-        return out
+        return n == rawLen ? out : nil
+    }
+
+    /// Data 变体（tileFrame 解码用，Data 切片安全）；ArraySlice 版供测试与
+    /// 字节数组使用。
+    static func decompress(_ source: Data, rawLen: Int) -> [UInt8]? {
+        guard rawLen > 0 else { return source.isEmpty ? [] : nil }
+        var out = [UInt8](repeating: 0, count: rawLen)
+        let n = out.withUnsafeMutableBytes { raw -> Int in
+            guard let dst = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+            return source.withUnsafeBytes { src in
+                guard let srcBase = src.baseAddress, !src.isEmpty else { return 0 }
+                return compression_decode_buffer(dst, rawLen, srcBase, src.count, nil, COMPRESSION_LZ4)
+            }
+        }
+        return n == rawLen ? out : nil
     }
 }
 
 // MARK: - tileFrame wire format
 //
-// tileFrame payload (all integers UInt32 big-endian):
-//   rectCount(4)
-//   rectCount × { x(4) y(4) w(4) h(4) rawLen(4) compLen(4) compLen bytes }
-//
-// Each rect's `rawLen` bytes are the rect's BGRA rows packed tightly
-// (bytesPerRow = w*4, top row first); `compLen` bytes are one LZ4 raw block
-// of them. The decoder validates every field before applying anything: any
-// inconsistency rejects the whole payload (no partial patching).
+// tileFrame 载荷（全部 UInt32 大端）：rectCount(4) +
+// rectCount × { x(4) y(4) w(4) h(4) rawLen(4) compLen(4) compLen bytes }。
+// 每块 rawLen 字节是该矩形紧排的 BGRA 行（bytesPerRow = w*4，首行在前），
+// compLen 字节是它们的单个 LZ4 raw block。解码端逐字段校验，任何不一致整个
+// 载荷拒收（绝不部分应用）。
 
 enum TileFrameLayout {
     static let rectCountBytes = 4
     static let rectHeaderBytes = 24
-    static let bytesPerPixel = 4      // BGRA8 (10-bit is a reserved future variant)
-    static let maxRectCount = 1024    // decoder-side cap: real frames carry < 20
+    static let bytesPerPixel = 4      // BGRA8（10-bit 是预留的未来变体）
+    static let maxRectCount = 1024    // 解码侧上限：真实帧 < 20 块
 }
 
-/// One decoded patch: raw BGRA rows packed at `rect.width * 4`.
+/// 一块解码出的补丁：raw BGRA 行按 rect.width * 4 紧排。
 struct TilePatch: Equatable {
     let rect: DirtyRect
     let bgra: [UInt8]
@@ -205,14 +190,10 @@ struct TilePatch: Equatable {
 }
 
 enum DirtyRectCodec {
-    /// Encode the dirty rects of one BGRA8 buffer into one or more tileFrame
-    /// payloads. Rows are packed out of the source using `bytesPerRow`, so a
-    /// padded stride is honoured without touching the padding bytes. With
-    /// `mergeRects: false` the rects are used as-is (already normalized by
-    /// the caller — the Lossless Refine bands rely on that). A rect whose
-    /// compressed form alone exceeds `maxChunkBytes` still gets its own
-    /// payload (a rect is never split across payloads).
-    /// Returns [] when nothing survives normalization.
+    /// 把一个 BGRA8 buffer 的脏矩形编成一个或多个 tileFrame 载荷。行打包按
+    /// bytesPerRow 走，stride padding 不进线。mergeRects: false 时矩形原样使用
+    /// （Lossless Refine 的带已由调用方归一）。单个矩形压缩后超 maxChunkBytes
+    /// 也独占一个载荷（矩形绝不跨载荷拆分）。无可编码内容返回 []。
     static func encode(width: Int, height: Int,
                        base: UnsafeRawBufferPointer, bytesPerRow: Int,
                        rects: [DirtyRect], mergeRects: Bool = true,
@@ -221,52 +202,40 @@ enum DirtyRectCodec {
         let bounds = DirtyRect(x: 0, y: 0, width: width, height: height)
         let work = mergeRects ? DirtyRectMerger.merge(rects, bounds: bounds)
                               : DirtyRectMerger.normalize(rects, bounds: bounds)
-        guard !work.isEmpty else { return [] }
-        guard width > 0, height > 0, bytesPerRow >= width * TileFrameLayout.bytesPerPixel else { return [] }
+        guard !work.isEmpty, width > 0, height > 0,
+              bytesPerRow >= width * TileFrameLayout.bytesPerPixel else { return [] }
 
-        // Phase 1: one encoded entry per rect (header + LZ4 bytes).
+        // Phase 1：每矩形一条编码条目（24B 头 + LZ4 块）；逐行 memcpy 只读脏区。
         var entries: [Data] = []
         entries.reserveCapacity(work.count)
         for rect in work {
             let packedLen = rect.area * TileFrameLayout.bytesPerPixel
             if scratch.count < packedLen { scratch = [UInt8](repeating: 0, count: packedLen) }
-            // Pack the rect's rows tightly (one memcpy per row of just the
-            // dirty area; the stride padding is never read).
             let rowBytes = rect.width * TileFrameLayout.bytesPerPixel
             scratch.withUnsafeMutableBytes { raw in
-                guard let dstBase = raw.baseAddress else { return }
-                var row = 0
-                while row < rect.height {
-                    let srcOffset = (rect.y + row) * bytesPerRow + rect.x * TileFrameLayout.bytesPerPixel
-                    let dstOffset = row * rowBytes
-                    base.copyBytes(to: UnsafeMutableRawBufferPointer(start: dstBase.advanced(by: dstOffset), count: rowBytes),
-                                   from: srcOffset..<(srcOffset + rowBytes))
-                    row += 1
+                guard let dst = raw.baseAddress else { return }
+                for row in 0..<rect.height {
+                    let src = (rect.y + row) * bytesPerRow + rect.x * TileFrameLayout.bytesPerPixel
+                    base.copyBytes(to: UnsafeMutableRawBufferPointer(start: dst.advanced(by: row * rowBytes), count: rowBytes),
+                                   from: src..<(src + rowBytes))
                 }
             }
-            let compLen = scratch.withUnsafeBytes { raw -> Int? in
+            guard let compLen = scratch.withUnsafeBytes({ raw -> Int? in
                 DirtyRectLZ4.compress(UnsafeRawBufferPointer(rebasing: raw.prefix(packedLen)), dst: &compressed)
-            }
-            guard let compLen, compLen > 0 else { return [] }
+            }), compLen > 0 else { return [] }
             var entry = Data(capacity: TileFrameLayout.rectHeaderBytes + compLen)
-            entry.appendUInt32BE(UInt32(rect.x))
-            entry.appendUInt32BE(UInt32(rect.y))
-            entry.appendUInt32BE(UInt32(rect.width))
-            entry.appendUInt32BE(UInt32(rect.height))
-            entry.appendUInt32BE(UInt32(packedLen))
-            entry.appendUInt32BE(UInt32(compLen))
-            compressed.withUnsafeBytes { raw in
-                entry.append(contentsOf: UnsafeRawBufferPointer(rebasing: raw.prefix(compLen)))
+            for v in [rect.x, rect.y, rect.width, rect.height, packedLen, compLen] {
+                entry.appendUInt32BE(UInt32(v))
+            }
+            compressed.withUnsafeBytes {
+                entry.append(contentsOf: UnsafeRawBufferPointer(rebasing: $0.prefix(compLen)))
             }
             entries.append(entry)
         }
 
-        // Phase 2: group entries into payloads of at most `maxChunkBytes`
-        // (plus the 4-byte rectCount). Each payload is an independent, valid
-        // tileFrame payload the decoder can apply on its own.
-        var chunks: [Data] = []
-        var current: [Data] = []
-        var currentBytes = 0
+        // Phase 2：按 maxChunkBytes 组包（加 4B rectCount）；每个载荷都是解码端
+        // 可以独立应用的合法 tileFrame 载荷。
+        var chunks: [Data] = [], current: [Data] = [], currentBytes = 0
         func flush() {
             guard !current.isEmpty else { return }
             var payload = Data(capacity: TileFrameLayout.rectCountBytes + currentBytes)
@@ -285,100 +254,80 @@ enum DirtyRectCodec {
         return chunks
     }
 
-    /// Convenience wrapper that allocates its own scratch (tests, one-off use).
+    /// 便捷封装：自配 scratch（测试与一次性使用）。
     static func encode(width: Int, height: Int,
                        base: UnsafeRawBufferPointer, bytesPerRow: Int,
                        rects: [DirtyRect], mergeRects: Bool = true,
                        maxChunkBytes: Int = 8 << 20) -> [Data] {
-        var scratch: [UInt8] = []
-        var compressed: [UInt8] = []
+        var scratch: [UInt8] = [], compressed: [UInt8] = []
         return encode(width: width, height: height, base: base, bytesPerRow: bytesPerRow,
                       rects: rects, mergeRects: mergeRects, maxChunkBytes: maxChunkBytes,
                       scratch: &scratch, compressed: &compressed)
     }
 
-    /// Decode a tileFrame payload. Fails closed: any bad field, any rect that
-    /// does not fit `expectedWidth/Height`, any LZ4 length mismatch rejects
-    /// the entire payload.
+    /// 解码 tileFrame。fail closed：任何坏字段、任何越出 expectedWidth/Height 的
+    /// 矩形（坐标空间是协商的流尺寸，越界即伪造/损坏载荷）、任何 LZ4 长度不符
+    /// 都拒绝整个载荷。
     static func decode(_ payload: Data, expectedWidth: Int, expectedHeight: Int) -> [TilePatch]? {
-        let bytes = [UInt8](payload)
-        guard bytes.count >= TileFrameLayout.rectCountBytes else { return nil }
-        let rectCount = Int(readUInt32BE(bytes, 0))
-        guard rectCount >= 0, rectCount <= TileFrameLayout.maxRectCount else { return nil }
-        guard expectedWidth > 0, expectedHeight > 0 else { return nil }
+        let d = Data(payload)   // 重定基：payload 可能是切片；readUInt*BE 按绝对索引
+        guard d.count >= TileFrameLayout.rectCountBytes,
+              Int(d.readUInt32BE(0)) <= TileFrameLayout.maxRectCount,
+              expectedWidth > 0, expectedHeight > 0 else { return nil }
+        let rectCount = Int(d.readUInt32BE(0))
         let bounds = DirtyRect(x: 0, y: 0, width: expectedWidth, height: expectedHeight)
         var offset = TileFrameLayout.rectCountBytes
         var patches: [TilePatch] = []
         patches.reserveCapacity(rectCount)
         for _ in 0..<rectCount {
-            guard offset + TileFrameLayout.rectHeaderBytes <= bytes.count else { return nil }
-            let x = Int(readUInt32BE(bytes, offset))
-            let y = Int(readUInt32BE(bytes, offset + 4))
-            let w = Int(readUInt32BE(bytes, offset + 8))
-            let h = Int(readUInt32BE(bytes, offset + 12))
-            let rawLen = Int(readUInt32BE(bytes, offset + 16))
-            let compLen = Int(readUInt32BE(bytes, offset + 20))
+            guard offset + TileFrameLayout.rectHeaderBytes <= d.count else { return nil }
+            let rect = DirtyRect(x: Int(d.readUInt32BE(offset)), y: Int(d.readUInt32BE(offset + 4)),
+                                 width: Int(d.readUInt32BE(offset + 8)), height: Int(d.readUInt32BE(offset + 12)))
+            let rawLen = Int(d.readUInt32BE(offset + 16))
+            let compLen = Int(d.readUInt32BE(offset + 20))
             offset += TileFrameLayout.rectHeaderBytes
-            let rect = DirtyRect(x: x, y: y, width: w, height: h)
-            // 越界防护：the encoder's coordinate space is the negotiated stream
-            // size; anything outside is a corrupt/forged payload, not a patch.
-            guard !rect.isEmpty, rect.clamped(to: bounds) == rect else { return nil }
-            guard rawLen == w * h * TileFrameLayout.bytesPerPixel else { return nil }
-            guard offset + compLen <= bytes.count else { return nil }
-            guard let raw = DirtyRectLZ4.decompress(bytes[offset..<(offset + compLen)], rawLen: rawLen) else { return nil }
+            guard !rect.isEmpty, rect.clamped(to: bounds) == rect,
+                  rawLen == rect.area * TileFrameLayout.bytesPerPixel,
+                  offset + compLen <= d.count,
+                  let raw = DirtyRectLZ4.decompress(d[offset..<(offset + compLen)], rawLen: rawLen) else { return nil }
             offset += compLen
             patches.append(TilePatch(rect: rect, bgra: raw))
         }
-        guard offset == bytes.count else { return nil }  // trailing garbage → reject
+        guard offset == d.count else { return nil }   // 尾随垃圾 → 拒收
         return patches
-    }
-
-    /// Big-endian UInt32 reader over a plain byte array (the Data helpers in
-    /// Protocol.swift do not extend [UInt8]).
-    private static func readUInt32BE(_ bytes: [UInt8], _ offset: Int) -> UInt32 {
-        (UInt32(bytes[offset]) << 24) | (UInt32(bytes[offset + 1]) << 16)
-            | (UInt32(bytes[offset + 2]) << 8) | UInt32(bytes[offset + 3])
     }
 }
 
-/// Reusable encoder with persistent scratch buffers (avoids a per-frame
-/// allocation of the dirty-area packing buffer).
+/// 可复用编码器：持久 scratch，避免每帧为脏区打包重新分配。
 final class DirtyRectEncoder {
     private var scratch: [UInt8] = []
     private var compressed: [UInt8] = []
 
-    /// nil unless the buffer really is BGRA8 and lockable — the caller then
-    /// falls back to the video path instead of sending garbage.
+    /// 非 BGRA8 或锁不上 base address 时返回 nil——调用方回退视频路，不发垃圾。
     func encode(pixelBuffer: CVPixelBuffer, rects: [DirtyRect], mergeRects: Bool = true,
                 maxChunkBytes: Int = 8 << 20) -> [Data]? {
-        guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA else { return nil }
-        guard CVPixelBufferGetPlaneCount(pixelBuffer) == 0 else { return nil }
-        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return nil }
+        guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferGetPlaneCount(pixelBuffer) == 0,
+              CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess,
+              let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
         let w = CVPixelBufferGetWidth(pixelBuffer)
         let h = CVPixelBufferGetHeight(pixelBuffer)
         let stride = CVPixelBufferGetBytesPerRow(pixelBuffer)
-        let raw = UnsafeRawBufferPointer(start: base.assumingMemoryBound(to: UInt8.self),
-                                         count: stride * h)
+        let raw = UnsafeRawBufferPointer(start: base.assumingMemoryBound(to: UInt8.self), count: stride * h)
         return DirtyRectCodec.encode(width: w, height: h, base: raw, bytesPerRow: stride,
-                                     rects: rects, mergeRects: mergeRects,
-                                     maxChunkBytes: maxChunkBytes,
+                                     rects: rects, mergeRects: mergeRects, maxChunkBytes: maxChunkBytes,
                                      scratch: &scratch, compressed: &compressed)
     }
 }
 
-// MARK: - ScreenCaptureKit attachment reader (macOS 27)
+// MARK: - ScreenCaptureKit attachment reader（macOS 27）
 //
-// T8 platform facts (docs/reports/2026-12-07-m3-spikes.md): the frame
-// attachment keys were renamed to `SCStreamUpdateFrame*`, CMGetAttachment
-// does NOT see them — the sample attachments array must be read directly —
-// and the rect payloads are `{X, Y, Width, Height}` dictionaries.
+// T8 平台事实（docs/reports/2026-12-07-m3-spikes.md）：帧 attachment 键改名
+// SCStreamUpdateFrame*，CMGetAttachment 看不到它们——必须直接读 sample
+// attachments 数组，rect 载荷是 {X, Y, Width, Height} 字典。
 
 enum DirtyRectsAttachment {
-    /// New spelling first (macOS 27, T8-verified), then the pre-rename and
-    /// short spellings so the reader also works where the SDK still ships
-    /// the old keys. Lookup order matters only when several keys exist.
+    /// macOS 27 新拼写优先，其后是改名前与短拼写（旧 SDK 也能读）。
     static let keys: [String] = [
         "SCStreamUpdateFrameDirtyRect",
         "SCStreamFrameInfoDirtyRects",
@@ -397,106 +346,69 @@ enum DirtyRectsAttachment {
         return []
     }
 
-    /// Accepts both observed shapes: the macOS 27 array of `{X, Y, Width,
-    /// Height}` dictionaries and the legacy NSValue-CGRect array.
+    /// 接受两种实测形态：macOS 27 的 {X, Y, Width, Height} 字典数组与旧版
+    /// NSValue-CGRect 数组。原点向下取整、远边向上取整——不丢像素。
     static func rects(fromValue value: Any?) -> [DirtyRect] {
         guard let list = value as? [Any] else { return [] }
         var out: [DirtyRect] = []
-        out.reserveCapacity(min(list.count, 64))
+        func push(_ x: Double, _ y: Double, _ w: Double, _ h: Double) {
+            guard x.isFinite, y.isFinite, w.isFinite, h.isFinite, w > 0, h > 0 else { return }
+            let x0 = Int(x.rounded(.down)), y0 = Int(y.rounded(.down))
+            let x1 = Int((x + w).rounded(.up)), y1 = Int((y + h).rounded(.up))
+            if x1 > x0, y1 > y0 { out.append(DirtyRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)) }
+        }
         for item in list.prefix(256) {
             if let dict = item as? [CFString: Any] {
-                guard let x = number(dict["X" as CFString]),
-                      let y = number(dict["Y" as CFString]),
-                      let w = number(dict["Width" as CFString]),
-                      let h = number(dict["Height" as CFString]),
-                      x.isFinite, y.isFinite, w.isFinite, h.isFinite,
-                      w > 0, h > 0 else { continue }
-                let x0 = Int(x.rounded(.down))
-                let y0 = Int(y.rounded(.down))
-                let x1 = Int((x + w).rounded(.up))
-                let y1 = Int((y + h).rounded(.up))
-                if x1 > x0, y1 > y0 {
-                    out.append(DirtyRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0))
-                }
+                push(number(dict["X" as CFString]) ?? .nan, number(dict["Y" as CFString]) ?? .nan,
+                     number(dict["Width" as CFString]) ?? .nan, number(dict["Height" as CFString]) ?? .nan)
             } else if let v = item as? NSValue, String(cString: v.objCType).hasPrefix("{CGRect") {
-                // macOS: CGRect == NSRect; the geometry accessor is rectValue.
-                let r = v.rectValue
-                guard r.width > 0, r.height > 0,
-                      r.origin.x.isFinite, r.origin.y.isFinite,
-                      r.size.width.isFinite, r.size.height.isFinite else { continue }
-                let x0 = Int(r.origin.x.rounded(.down))
-                let y0 = Int(r.origin.y.rounded(.down))
-                let x1 = Int((r.origin.x + r.size.width).rounded(.up))
-                let y1 = Int((r.origin.y + r.size.height).rounded(.up))
-                if x1 > x0, y1 > y0 {
-                    out.append(DirtyRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0))
-                }
+                let r = v.rectValue    // macOS: CGRect == NSRect，几何访问器是 rectValue
+                push(r.origin.x, r.origin.y, r.size.width, r.size.height)
             }
         }
         return out
     }
 
-    /// NSNumber/CFNumber covers what CoreMedia hands over (it boxes scalars
-    /// as NSNumber); the typed extra cases are belt-and-braces for bridges.
-    static func number(_ any: Any?) -> Double? {
-        switch any {
-        case let n as NSNumber: return n.doubleValue
-        case let d as Double: return d
-        case let i as Int: return Double(i)
-        case let f as Float: return Double(f)
-        case let cg as CGFloat: return Double(cg)
-        default: return nil
-        }
-    }
+    /// NSNumber 覆盖 CoreMedia 装箱的全部标量（Double/Int/CGFloat…）。
+    static func number(_ any: Any?) -> Double? { (any as? NSNumber)?.doubleValue }
 }
 
-// MARK: - Adaptive mode state machine (T8-calibrated)
+// MARK: - Adaptive mode state machine（T8 校准，lead 裁定）
 //
-// Lead ruling on top of the task book: the 35% initial threshold was rejected
-// by the T8 data (typing oscillated around it — p50 29.4%, p95 58.6%). The
-// shipped parameters are: enter tiles below 15% dirty sustained 0.5 s, exit
-// to video immediately above 30%, and a lossless refine once the picture has
-// been quiet for 200 ms after lossy (HEVC) output.
+// 35% 初版阈值被 T8 数据否决（打字在它附近振荡：p50 29.4%、p95 58.6%）。
+// 落地参数：脏区 <15% 持续 0.5 s 进 tiles，>30% 立即回 video，有损（HEVC）
+// 输出后静默 200 ms 触发一次 lossless refine。
 
-/// Adaptive dual-mode decision, extracted pure so the unit tests drive it
-/// with synthetic timestamps and never touch a capture.
+/// 双模决策（抽成纯结构体，单测用合成时间戳驱动，不碰采集）。
 struct DirtyAreaModeStateMachine {
     enum Mode: Equatable {
-        /// HEVC Low-Latency video path (lossy, full frames).
-        case video
-        /// Lossless dirty-rect direct path (tileFrame packets).
-        case tiles
+        case video    /// HEVC 低延迟视频路（有损、整帧）
+        case tiles    /// 无损脏矩形直连（tileFrame）
     }
 
-    /// What the caller should do with the frame that produced the decision.
+    /// 调用方对产生决策的这一帧该做什么。
     enum Transition: Equatable {
         case none
-        /// Switched to tile mode this frame: encode its dirty rects losslessly.
-        case enterTiles
-        /// Switched back to video this frame: encode via HEVC and force a
-        /// keyframe so the client re-anchors after the lossless tiles.
-        case exitToVideo
+        case enterTiles   /// 本帧切进 tiles：把它的脏矩形无损编码
+        case exitToVideo  /// 切回 video：HEVC 编码并强制关键帧，客户端重新锚定
     }
 
     struct Params: Equatable {
-        /// Enter tile mode below this dirty-area share (T8: 15%; configurable
-        /// via BOLTKVM_DIRTYRECT_ENTER_PCT).
+        /// 可用 BOLTKVM_DIRTYRECT_{ENTER_PCT,EXIT_PCT,HOLD_MS,REFINE_MS} 覆写；
+        /// 默认 = T8 校准值。
         var enterThreshold: Double = 0.15
-        /// Exit immediately above this share (lead ruling: 30%).
         var exitThreshold: Double = 0.30
-        /// The enter threshold must hold this long before switching (0.5 s).
         var enterHoldNanos: UInt64 = 500_000_000
-        /// Quiet time after lossy output that triggers a Lossless Refine.
         var refineQuietNanos: UInt64 = 200_000_000
 
         static func fromEnvironment(_ env: [String: String] = ProcessInfo.processInfo.environment) -> Params {
-            func number(_ key: String) -> Double? { env[key].flatMap { Double($0) } }
+            func num(_ key: String) -> Double? { env[key].flatMap { Double($0) } }
             func percent(_ key: String, _ def: Double) -> Double {
-                guard let raw = number(key), raw.isFinite else { return def }
+                guard let raw = num(key), raw.isFinite else { return def }
                 return min(max(raw / 100, 0), 1)
             }
             func millis(_ key: String, _ def: UInt64) -> UInt64 {
-                guard let raw = number(key), raw.isFinite, raw >= 0 else { return def }
+                guard let raw = num(key), raw.isFinite, raw >= 0 else { return def }
                 return UInt64(raw * 1_000_000)
             }
             return Params(enterThreshold: percent("BOLTKVM_DIRTYRECT_ENTER_PCT", 0.15),
@@ -508,17 +420,14 @@ struct DirtyAreaModeStateMachine {
 
     let params: Params
     private(set) var mode: Mode = .video
-    /// Set whenever a lossy (HEVC) frame was produced; cleared once a full
-    /// lossless refresh went out. In tile mode the output is lossless, so no
-    /// refine is owed.
+    /// 有损（HEVC）帧出门即置位；整幅无损刷新发出后清除。tiles 输出无损，不欠。
     private(set) var needsLosslessRefine = false
     private var belowSince: UInt64?
     private var lastFrameAt: UInt64 = 0
 
     init(params: Params = .fromEnvironment()) { self.params = params }
 
-    /// Feed one frame's merged dirty-area fraction. Timestamps are uptime
-    /// nanos supplied by the caller (monotonic, injectable in tests).
+    /// 喂一帧合并后的脏区占比；时间戳由调用方注入（单调、可测）。
     mutating func observe(dirtyFraction: Double, nowNanos: UInt64) -> Transition {
         lastFrameAt = nowNanos
         switch mode {
@@ -531,13 +440,11 @@ struct DirtyAreaModeStateMachine {
                     return .enterTiles
                 }
             } else {
-                belowSince = nil
+                belowSince = nil    // 高于阈值重置保持计时（瞬时帧不切换）
             }
             return .none
         case .tiles:
-            // Immediate exit above the exit threshold (lead ruling: > 30%
-            // never lingers on the tile path — full-screen motion is cheaper
-            // and better-looking as HEVC).
+            // > exit 阈值立即切回：无保持、无防抖（全屏运动 HEVC 更省更好看）。
             if dirtyFraction > params.exitThreshold {
                 mode = .video
                 belowSince = nil
@@ -547,35 +454,26 @@ struct DirtyAreaModeStateMachine {
         }
     }
 
-    /// Call after an HEVC frame went out: it may have introduced lossy
-    /// artefacts that a later static picture must wash away.
+    /// HEVC 帧出门记一笔：可能引入的有损伪影要靠后续静止画面的 refine 冲掉。
     mutating func noteEncodedVideoFrame(nowNanos: UInt64) {
         lastFrameAt = max(lastFrameAt, nowNanos)
         needsLosslessRefine = true
     }
 
-    /// True exactly when a Lossless Refine is due right now: lossy output
-    /// happened since the last refresh, we are on the video path (tile output
-    /// is lossless), and the picture has been quiet for
-    /// `refineQuietNanos`. Does not clear the flag — `noteRefineSent` does,
-    /// so a failed send retries on the next tick.
+    /// Lossless Refine 是否到期：有损输出过、当前在 video 路（tiles 输出无损）、
+    /// 画面静默 ≥ refineQuietNanos。不清 flag——发送失败下个 tick 重试。
     mutating func refineDue(nowNanos: UInt64) -> Bool {
-        guard mode == .video, needsLosslessRefine else { return false }
-        guard lastFrameAt != 0 else { return false }
-        guard nowNanos >= lastFrameAt else { return false }
+        guard mode == .video, needsLosslessRefine, lastFrameAt != 0, nowNanos >= lastFrameAt else { return false }
         return nowNanos - lastFrameAt >= params.refineQuietNanos
     }
 
     mutating func noteRefineSent() { needsLosslessRefine = false }
 }
 
-/// Wire-compatibility contract (lead ruling): `PacketType.tileFrame` may only
-/// be produced by a session negotiated as `hybrid444` through the format
-/// packet's codec field. Sessions running `hevc` or `prores422` must keep
-/// emitting exactly the packets they emitted before T9 — byte for byte — so
-/// old clients never see a tileFrame at all. The server checks this before
-/// every tile send; the client mirrors it by dropping tileFrames until a
-/// hybrid444 format packet configured its decoder.
+/// 线兼容契约（lead 裁定）：`PacketType.tileFrame` 只允许发给协商为 hybrid444
+/// 的会话；hevc/prores422 会话必须逐字节保持 T9 之前的发包形状，老客户端根本
+/// 不会见到 tileFrame。服务端每次发 tiles 前检查；客户端同样按 format 包落地
+/// 的 codec 决定是否丢弃 tileFrame。
 enum DirtyRectPathGuard {
     static func tileEmissionAllowed(negotiatedCodec: VideoCodec) -> Bool {
         negotiatedCodec == .hybrid444

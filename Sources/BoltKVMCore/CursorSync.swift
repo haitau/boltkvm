@@ -4,55 +4,30 @@ import Foundation
 
 // MARK: - T7 硬件光标同步
 //
-// 视频流里被控端的光标是刻意抹掉的（`SCStreamConfiguration.showsCursor = false`，
-// 画进画面会拖出第二个滞后光标），所以主控端一直只有一根本地箭头。T7 把
-// 「当前光标长什么样」拆成独立的轻量信道：被控端 30 Hz 比对硬件光标 seed
-// （整数比对，常态 < 5 µs），形态变化时抓一次位图 + hotspot，编码成一个
-// `PacketType.cursor` 包；主控端用像素重建 `NSCursor` 并在指针位于远端画面
-// 内时原生应用——移动零滞后（光标是本地画的），形态实时切换（I-beam / 缩放
-// / 手型只在变化时发一次包）。
-//
-// CGS 私有符号按任务书用 dlsym 运行时解析。2026-12-07 在本机（macOS 27.2，
-// SDK 27.0）实测：
-//   - `CGSCurrentCursorSeed` 解析并可用：GUI 上下文里返回稳定非零值
-//     （~65400）；无 GUI 上下文的裸进程里恒为 0——后者按退化处理，自动
-//     落到 NSCursor 指纹轮询（见 trackerHooks）；
-//   - `CGSGetCursorData`（5 参）在本版直接段错误（探针实测，SLS 帧内空解
-//     引），因此**从不**调用它；其余 SLS 变体（GetCursorScale 等）签名未
-//     稳定，同样不碰。
-//   - `CGSGetGlobalCursorData`：**2026-12-08 起彻底停用**。Pro 上探针表现
-//     为「err=0 但数据无效」，当时判定可校验降级；双端部署 0.19.0 后 mini
-//     实机在调用中直接栈溢出（`__stack_chk_fail`）→ SIGABRT，helper 每次
-//     会话启动即崩、监督器重启、连接循环中断。教训：对无稳定 ABI 的私有
-//     API，调用后校验防不了调用中的内存破坏——此类函数一律不调用。
-// 也就是说：seed 轮询是真实的 30 Hz 硬件 seed（GUI 会话内）；位图一律走
-// `NSCursor.currentSystem`，链路其余部分（协议、去重、客户端应用）完全
-// 一致。seed 与形态变化的对应关系属雷雳桥双端实测的待验证项。
+// 被控端 30 Hz 比对硬件光标 seed，形态变化才抓位图编码成 `.cursor` 包；主控端
+// 重建 NSCursor 在指针位于远端画面内时原生应用。CGS 私有符号 dlsym 运行时解析；
+// `CGSGetGlobalCursorData` 一族有栈溢出前科、从不调用（事故复盘见
+// docs/reports/2026-12-07-vd-modeswitch-panic.md）：位图一律走
+// NSCursor.currentSystem，seed 解析不到时降级为 NSCursor 指纹轮询。
 
-/// `PacketType.cursor` 的载荷。
-///
-/// 二进制布局（大端，与全线协议一致）：
-/// `seed(4) width(2) height(2) hotX(2) hotY(2) scale(1) visible(1) pngLength(4) + pngBytes`
-/// 全部是「形态变化才发」的稳态数据，通常 1–8 KB。
+/// `PacketType.cursor` 载荷（大端）：seed(4) width(2) height(2) hotX(2) hotY(2)
+/// scale(1) visible(1) pngLength(4) + png。
 struct CursorPacket: Equatable {
-    /// 被控端硬件光标代数（CGSCurrentCursorSeed）。按它去重与缓存。
+    /// 被控端硬件光标代数（CGSCurrentCursorSeed），按它去重与缓存。
     let seed: UInt32
-    /// 位图尺寸（像素）。`visible == false` 时为 0。
     let width: UInt16
     let height: UInt16
-    /// 热点（像素，位图坐标系，y 向下）。客户端按 scale 换算回 pt。
+    /// 热点（位图坐标系，y 向下）；客户端按 scale 折回 pt。
     let hotX: UInt16
     let hotY: UInt16
-    /// 位图的后备缩放（1 = 1x，2 = Retina 2x）。客户端用它把像素尺寸折算成
-    /// pt，避免 2x 光标在主控端放大一倍。
+    /// 位图后备缩放（1 = 1x，2 = Retina 2x）。
     let scale: UInt8
-    /// 远端此刻是否显示光标（false：编辑器打字隐藏等场景，主控端还原箭头）。
+    /// false = 远端此刻隐藏光标（主控端还原箭头）。
     let visible: Bool
     let png: Data
 
     static let headerSize = 18
-    /// 真实光标位图最大 ~128 px（2x Retina 的 I-beam/手型也不超过）；上限放宽
-    /// 到 1024 仍远高于合法值——超过即按畸形/恶意包拒收（超大宽高拒收）。
+    /// 真实光标 ≤128 px；1024 上限只防畸形/恶意包（超大宽高拒收）。
     static let maxDimension: UInt16 = 1024
     /// 光标 PNG 实际 1–8 KB；1 MiB 上限只为防御畸形包。
     static let maxPNGBytes = 1 << 20
@@ -71,9 +46,8 @@ struct CursorPacket: Equatable {
         return d
     }
 
-    /// 解码即校验：任何字段不合法（超大宽高、pngLength 与实际不符、热点出界、
-    /// visible 却没有位图）都返回 nil，由调用方按 unknown/坏包丢弃，绝不让
-    /// 一个损坏的载荷把会话或客户端 UI 带崩。
+    /// 解码即校验：任何字段不合法都返回 nil，由调用方按坏包丢弃——绝不让一个
+    /// 损坏的载荷把会话或客户端 UI 带崩。
     static func decode(_ raw: Data) -> CursorPacket? {
         guard raw.count >= headerSize else { return nil }
         let b = raw.startIndex
@@ -85,14 +59,12 @@ struct CursorPacket: Equatable {
         let scale = raw[b + 12]
         let visible = raw[b + 13] != 0
         let pngLength = raw.readUInt32BE(b + 14)
-        guard width <= maxDimension, height <= maxDimension else { return nil }
-        guard pngLength <= maxPNGBytes else { return nil }
+        guard width <= maxDimension, height <= maxDimension, pngLength <= maxPNGBytes else { return nil }
         // 长度必须严丝合缝：recvFrame 给出的载荷没有尾随字节，多或少都是错帧。
         guard raw.count == headerSize + Int(pngLength) else { return nil }
         let png = raw.subdata(in: (b + headerSize)..<(b + headerSize + Int(pngLength)))
         if visible {
-            guard width >= 1, height >= 1, !png.isEmpty else { return nil }
-            guard hotX < width, hotY < height else { return nil }
+            guard width >= 1, height >= 1, !png.isEmpty, hotX < width, hotY < height else { return nil }
         } else {
             // 隐藏光标：无位图、几何字段必须归零，防止半残状态进客户端缓存。
             guard width == 0, height == 0, hotX == 0, hotY == 0, png.isEmpty else { return nil }
@@ -104,16 +76,14 @@ struct CursorPacket: Equatable {
 
 // MARK: - CGS 符号解析
 
-/// dlsym 解析 SkyLight 的 `CGSCurrentCursorSeed`（`CGSGetGlobalCursorData`
-/// 已停用，见文件头事故记录）。解析结果进程内缓存一次；解析不到就逐级
-/// 降级：CGS seed → NSCursor 指纹 → 完全不发包，任何一步都不会让进程崩溃。
+/// dlsym 解析 SkyLight 的 `CGSCurrentCursorSeed`（位图抓取 API 已停用，见文件头）。
+/// 解析结果进程内缓存一次；解析不到逐级降级，任何一步都不会让进程崩溃。
 enum CGSCursorSupport {
     typealias SeedFn = @convention(c) () -> UInt32
     typealias MainCIDFn = @convention(c) () -> Int32
+
     enum Mode: Equatable {
         /// seed 解析到：seed 轮询真实，位图一律走 NSCursor。
-        /// （曾有的 `.skyLightSeedAndBitmap` 已随 `CGSGetGlobalCursorData`
-        /// 停用而移除——见文件头 2026-12-08 事故记录。）
         case skyLightSeedNSCursorBitmap
         /// 没有 seed 符号：NSCursor 指纹轮询（低频降级路径）。
         case nsCursorFallback
@@ -124,73 +94,35 @@ enum CGSCursorSupport {
         let mainConnectionID: MainCIDFn?
     }
 
-    private static let resolveLock = NSLock()
-    private static var resolvedSymbols: Symbols?
-    private static var resolvedMode: Mode?
+    /// 进程内解析一次（static let 自带线程安全 lazy）。GUI 进程通常已加载
+    /// SkyLight，RTLD_LAZY dlopen 只是幂等拿句柄。
+    private static let symbols: Symbols? = {
+        guard let h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
+              let seedPtr = dlsym(h, "CGSCurrentCursorSeed") else { return nil }
+        // CGSGetGlobalCursorData 不解析、不调用（见文件头 2026-12-08 事故）。
+        return Symbols(seed: unsafeBitCast(seedPtr, to: SeedFn.self),
+                       mainConnectionID: dlsym(h, "CGSMainConnectionID").map { unsafeBitCast($0, to: MainCIDFn.self) })
+    }()
 
-    /// 进程内解析一次。显式 dlopen 私有框架路径（已加载时是幂等的句柄获取）。
-    /// 自带加锁，调用方不得再持有 resolveLock。
-    private static func symbols() -> Symbols? {
-        resolveLock.lock()
-        defer { resolveLock.unlock() }
-        if let resolvedSymbols { return resolvedSymbols }
-        // GUI 进程通常已加载 SkyLight，RTLD_LAZY 显式 dlopen 只是幂等地拿到
-        // 同一个句柄；失败说明环境里没有这个框架，走 NSCursor 降级。
-        guard let h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY) else {
-            resolvedSymbols = nil
-            return nil
-        }
-        func sym(_ name: String) -> UnsafeMutableRawPointer? { dlsym(h, name) }
-        guard let seedPtr = sym("CGSCurrentCursorSeed") else {
-            resolvedSymbols = nil
-            return nil
-        }
-        let seedFn = unsafeBitCast(seedPtr, to: SeedFn.self)
-        // `CGSGetGlobalCursorData` 不解析、不调用（见文件头 2026-12-08 事故）。
-        let cidFn = sym("CGSMainConnectionID").map { unsafeBitCast($0, to: MainCIDFn.self) }
-        let s = Symbols(seed: seedFn, mainConnectionID: cidFn)
-        resolvedSymbols = s
-        return s
-    }
-
-    /// 当前降级档位。`Server.start` 用它决定是否装 tracker 并写日志。
-    ///
-    /// 判定只用 dlsym 结果，不在这里碰 NSCursor：start() 跑在会话任务线程
-    /// 上，AppKit 光标查询不该发生在主线程之外。
-    static var mode: Mode {
-        if symbols() != nil {
-            // globalData 已停用（见文件头），seed 可用即 NSCursor 位图档。
-            return .skyLightSeedNSCursorBitmap
-        }
-        resolveLock.lock()
-        defer { resolveLock.unlock() }
-        if let resolvedMode { return resolvedMode }
-        // 符号缺失才落到这条（仅判定一次）；真实可用性由 hooks 在抓取时
-        // 决定——NSCursor 拿不到位图时 tracker 静默不发包。
-        let m = Mode.nsCursorFallback
-        resolvedMode = m
-        return m
-    }
+    /// 当前降级档位（Server.start 用它决定是否装 tracker 并写日志）。判定只用
+    /// dlsym 结果，不碰 NSCursor：AppKit 光标查询不该发生在会话任务线程上。
+    static var mode: Mode { symbols != nil ? .skyLightSeedNSCursorBitmap : .nsCursorFallback }
 
     /// 给启动日志与测试输出的一句话描述。
     static func describe() -> String {
         switch mode {
-        case .skyLightSeedNSCursorBitmap:
-            return "CGS seed resolved; bitmap via NSCursor.currentSystem"
+        case .skyLightSeedNSCursorBitmap: return "CGS seed resolved; bitmap via NSCursor.currentSystem"
         case .nsCursorFallback:
             return "CGS symbols missing; NSCursor fingerprint polling fallback (silent if no cursor)"
         }
     }
 
-    /// 组装 tracker 的钩子。
+    /// 组装 tracker 的钩子：seed 来自 CGS（0 = 无 GUI 上下文，探针实测恒 0，
+    /// 不可信），缺失时落到 NSCursor 实例身份 + 几何指纹（AppKit 形态变化时
+    /// 通常返回不同实例；万一不变只是降级不够灵敏，不影响主路径）。
     static func trackerHooks() -> ServerCursorTracker.Hooks {
-        // 位图一律 NSCursor（CGS 位图抓取已停用——见文件头 2026-12-08 事故）。
-        let s = symbols()
-        let fallbackSeedSource = { () -> UInt32? in
-            // NSCursor 档位的"seed"：实例身份 + 几何指纹。AppKit 在形态变化
-            // 时通常返回不同实例；万一不变，只是这一路降级不够灵敏，不影响
-            // 主路径。只在 CGS seed 缺失的进程里才会走到（罕见）；读查询在
-            // 后台线程可用，真正的 set/pop 一律在客户端主线程。
+        let seedFn = symbols?.seed
+        let fallbackSeed = { () -> UInt32? in
             guard let cursor = NSCursor.currentSystem else { return nil }
             var hash = ObjectIdentifier(cursor).hashValue
             hash = hash &* 31 &+ Int(cursor.hotSpot.x)
@@ -199,29 +131,20 @@ enum CGSCursorSupport {
             hash = hash &* 31 &+ Int(cursor.image.size.height)
             return UInt32(truncatingIfNeeded: hash)
         }
-        let seedFn = s?.seed
         return ServerCursorTracker.Hooks(
             currentSeed: {
-                // seed == 0：本进程没有可用的全局光标代数（无 GUI 上下文时
-                // 探针实测恒为 0），这一路不可信，落到 NSCursor 指纹源兜底；
-                // 两次探测仍是整数比对，30 Hz 成本不变。
                 if let fn = seedFn {
                     let value = fn()
                     if value != 0 { return value }
                 }
-                return fallbackSeedSource()
+                return fallbackSeed()
             },
-            snapshot: { seed in
-                captureWithNSCursor(seed: seed)
-            }
-        )
+            snapshot: { captureWithNSCursor(seed: $0) })
     }
 
-    /// NSCursor 回退位图：`currentSystem` 的图像 + hotspot。hotspot 是 pt，
-    /// 位图是 px，按实际像素宽折算。scale 取位图自身的 px/pt 比例——
-    /// 不用 NSScreen.backingScaleFactor 推断：helper 辅助进程里它不可靠，
-    /// 报 1 时 2x 位图会在主控端以原像素尺寸渲染，指针大一圈
-    /// （2026-12-08 双端实测）。位图自带比例是自描述的，与屏幕无关。
+    /// NSCursor 回退位图：`currentSystem` 图像 + hotspot。scale 取位图自身的
+    /// px/pt 比例——不用 NSScreen.backingScaleFactor 推断（helper 进程里它报 1
+    /// 时 2x 位图在主控端放大一圈）；位图自带比例是自描述的，与屏幕无关。
     private static func captureWithNSCursor(seed: UInt32) -> ServerCursorTracker.Frame? {
         guard let cursor = NSCursor.currentSystem else { return nil }
         let image = cursor.image
@@ -229,30 +152,22 @@ enum CGSCursorSupport {
               let rep = NSBitmapImageRep(data: tiff),
               rep.pixelsWide >= 1, rep.pixelsHigh >= 1,
               let png = rep.representation(using: .png, properties: [:]), !png.isEmpty else { return nil }
-        let pixelW = Double(rep.pixelsWide)
-        let pixelH = Double(rep.pixelsHigh)
-        // NSBitmapImageRep 的尺寸是像素；NSCursor 图像的 size 是 pt。两者比例
-        // 就是这张位图的真实缩放（Retina 上 tiffRepresentation 给 2x 位图）。
+        let pixelW = Double(rep.pixelsWide), pixelH = Double(rep.pixelsHigh)
         let sx = pixelW / max(1, Double(image.size.width))
         let sy = pixelH / max(1, Double(image.size.height))
         let scale = UInt8(max(1, min(4, ((sx + sy) / 2).rounded())))
         let hotX = max(0, min(Int(pixelW) - 1, Int((Double(cursor.hotSpot.x) * sx).rounded())))
         let hotY = max(0, min(Int(pixelH) - 1, Int((Double(cursor.hotSpot.y) * sy).rounded())))
-        return ServerCursorTracker.Frame(
-            seed: seed, width: Int(pixelW), height: Int(pixelH),
-            hotX: hotX, hotY: hotY,
-            scale: scale, visible: true, png: png)
+        return ServerCursorTracker.Frame(seed: seed, width: Int(pixelW), height: Int(pixelH),
+                                         hotX: hotX, hotY: hotY, scale: scale, visible: true, png: png)
     }
 }
 
 // MARK: - 服务端光标追踪
 
-/// 被控端 30 Hz seed 轮询 + 形态变化时的一次性抓取与发送。
-///
-/// 常态路径只有 `currentSeed()`（一次 dlsym 后的函数调用 + 整数比对），seed
-/// 未变直接返回；变化才走 `snapshot(seed)`（位图抓取 + PNG 编码，毫秒级）
-/// 并把包交给 `sendHandler`。按 seed 去重：每颗 seed 至多发一个包，同一
-/// seed 的重复轮询不再抓位图。
+/// 被控端 30 Hz seed 轮询：常态只有一次整数比对；seed 变化才走 snapshot
+/// （位图抓取 + PNG 编码），按 seed 去重——失败的那颗 seed 不在 30 Hz 里重试
+/// （重试只会烧 CPU），下一颗 seed 恢复发送。
 final class ServerCursorTracker {
     struct Frame {
         let seed: UInt32
@@ -264,37 +179,32 @@ final class ServerCursorTracker {
         let visible: Bool
         let png: Data
 
+        /// UInt16 放不下的几何拒绝构造（解码侧同样拒收）。
         var packet: CursorPacket? {
-            guard width >= 0, width <= Int(UInt16.max),
-                  height >= 0, height <= Int(UInt16.max),
-                  hotX >= 0, hotX <= Int(UInt16.max),
-                  hotY >= 0, hotY <= Int(UInt16.max) else { return nil }
+            func fits(_ v: Int) -> Bool { v >= 0 && v <= Int(UInt16.max) }
+            guard fits(width), fits(height), fits(hotX), fits(hotY) else { return nil }
             return CursorPacket(seed: seed, width: UInt16(width), height: UInt16(height),
-                                hotX: UInt16(hotX), hotY: UInt16(hotY),
-                                scale: scale, visible: visible, png: png)
+                                hotX: UInt16(hotX), hotY: UInt16(hotY), scale: scale, visible: visible, png: png)
         }
     }
 
     struct Hooks {
-        /// 轻量 seed 读取；nil 表示当前没有可信来源（本 tick 直接跳过）。
+        /// 轻量 seed 读取；nil = 当前没有可信来源（本 tick 跳过）。
         var currentSeed: () -> UInt32?
-        /// 重量抓取，仅在 seed 变化后调用。nil/失败 = 这颗 seed 不发包，
-        /// 等下一次形态变化再试。
+        /// 重量抓取，仅在 seed 变化后调用；nil/失败 = 这颗 seed 不发包。
         var snapshot: (UInt32) -> Frame?
     }
 
-    /// 定时器队列：所有 tracker 状态只在它上面变动（测试直接调 pollOnce
-    /// 时由锁保护）。
     private let queue: DispatchQueue
     private let lock = NSLock()
     private var lastSentSeed: UInt32?
     private var stopped = false
     private var timer: DispatchSourceTimer?
     let hooks: Hooks
-    /// 生产路径发 `PacketType.cursor`；测试注入收集器。发送失败由生产实现
-    /// 停表（会话已在拆除，heartbeat 会先于它报错）。
+    /// 生产路径发 `.cursor`；测试注入收集器。发送失败即停表（会话已在拆除，
+    /// heartbeat 会先于它报错）。
     var sendHandler: ((CursorPacket) -> Void)?
-    // 测试/日志自省（锁内更新）。
+    /// 测试/日志自省（锁内更新）。
     private(set) var snapshotCalls = 0
     private(set) var sentPackets = 0
 
@@ -304,9 +214,8 @@ final class ServerCursorTracker {
         self.queue = queue
     }
 
-    /// 生产入口：真实钩子 + 真实发送。面向 SessionTransport：TCP 与 QUIC
-    /// 会话走同一构造器（send 语义一致），T10 遗留的「QUIC 会话没有光标
-    /// 同步」缺口由这次解耦补齐——不再有按 tcpConnection 的降级分支。
+    /// 生产入口：真实钩子 + 真实发送。面向 SessionTransport——TCP 与 QUIC 会话
+    /// 走同一构造器（send 语义一致），不再有按 tcpConnection 的降级分支。
     convenience init(transport: SessionTransport) {
         self.init(hooks: CGSCursorSupport.trackerHooks())
         var sendFailed = false
@@ -316,7 +225,6 @@ final class ServerCursorTracker {
                 try transport.send(packet(type: .cursor, payload: pkt.encode()))
                 self.noteSent()
             } catch {
-                // 首次失败即停表：连接已在拆除，30 Hz 的报错没有意义。
                 sendFailed = true
                 log("cursor: send failed (\(error.localizedDescription)); tracker stopped")
                 self.stop()
@@ -325,24 +233,18 @@ final class ServerCursorTracker {
     }
 
     private func noteSent() {
-        lock.lock()
-        sentPackets += 1
-        lock.unlock()
+        lock.lock(); sentPackets += 1; lock.unlock()
     }
 
-    /// 一次轻量检查。30 Hz 由 start() 的定时器驱动；测试直接调用。
-    ///
-    /// 锁只护状态读写，不护抓取：snapshot 是毫秒级操作（位图 + PNG 编码），
-    /// 握着锁会卡住 stop()。生产路径只有定时器一个线程会进来，锁天然无
-    /// 争用；测试顺序调用，同样安全。
+    /// 一次轻量检查（30 Hz 由 start() 驱动；测试直接调用）。锁只护状态读写、
+    /// 不护抓取：snapshot 是毫秒级操作，握着锁会卡住 stop()。
     func pollOnce() {
         lock.lock()
         guard !stopped else { lock.unlock(); return }
         let seed = hooks.currentSeed()
         // 常态路径：seed 未变（整数比对）→ 立即返回，不碰位图。
         guard let seed, seed != lastSentSeed else { lock.unlock(); return }
-        // 记下 seed 再抓取：抓取失败也不在 30 Hz 里重试同一颗 seed（抓取是
-        // 毫秒级操作，失败通常意味着本环境拿不到位图，重试只会烧 CPU）。
+        // 先记 seed 再抓取：抓取失败不在 30 Hz 里重试同一颗 seed。
         lastSentSeed = seed
         snapshotCalls += 1
         lock.unlock()
@@ -352,9 +254,7 @@ final class ServerCursorTracker {
         lock.lock()
         let alive = !stopped
         lock.unlock()
-        if alive {
-            sendHandler?(pkt)
-        }
+        if alive { sendHandler?(pkt) }
     }
 
     func start() {
@@ -365,9 +265,7 @@ final class ServerCursorTracker {
         t.schedule(deadline: .now() + 0.2, repeating: 1.0 / 30.0, leeway: .milliseconds(5))
         t.setEventHandler { [weak self] in self?.pollOnce() }
         t.resume()
-        lock.lock()
-        timer = t
-        lock.unlock()
+        lock.lock(); timer = t; lock.unlock()
     }
 
     func stop() {
@@ -382,16 +280,14 @@ final class ServerCursorTracker {
 
 // MARK: - 客户端光标应用
 
-/// 主控端：把 `CursorPacket` 重建为 `NSCursor`，按 seed 缓存最近 32 个；指针
-/// 在远端画面内且不悬在 HUD 上时在主线程原生应用，移出画面 / 悬停 HUD /
-/// 远端隐藏光标时还原箭头。
-///
-/// NSCursor 是 push/pop 语义：进入画面 push 远端光标，离开 pop（回落到本地
-/// UI 自己的箭头/I-beam），同一颗 seed 在画面内移动不重复 push。所有可变
-/// 状态只在主线程变动；`handle(packet:)` 由 pump 线程调用，内部跳主线程。
+/// 主控端：把 CursorPacket 重建为 NSCursor，按 seed 缓存最近 32 个；指针在远端
+/// 画面内且不悬在 HUD 上时主线程原生应用，移出画面/悬停 HUD/远端隐藏时还原
+/// 箭头。NSCursor 是 push/pop 语义：同一 seed 不重复 push，换 seed 先 pop 再
+/// push，光标栈永远只多一层。可变状态全部主线程专用；handle(packet:) 由 pump
+/// 线程调用，内部跳主线程。
 final class ClientCursorApplier {
     struct PointerContext: Equatable {
-        /// 指针位于远端画面（按图像宽高比扣掉黑边后的 fitted 矩形）内。
+        /// 指针位于远端画面（letterbox 扣黑边后的 fitted 矩形）内。
         var inVideo = false
         /// 指针悬停在可见的 FullScreenHUDView 上。
         var overHUD = false
@@ -399,14 +295,12 @@ final class ClientCursorApplier {
         static let outside = PointerContext()
     }
 
-    /// 任务书要求的缓存容量：最近 32 个 seed。
     static let cacheCapacity = 32
 
     /// 指针上下文来源（ClientController 注入）。缺省视为画面外（还原箭头）。
     var pointerContextProvider: (() -> PointerContext)?
-    /// 包 → NSCursor。可注入以便测试统计重建次数。
+    /// 包 → NSCursor；push/pop 可注入，测试据此断言重建次数与光标栈行为。
     var cursorBuilder: (CursorPacket) -> NSCursor? = ClientCursorApplier.makeCursor
-    /// push/pop 可注入（默认真 set/pop），测试据此断言光标栈行为。
     var pushHandler: (NSCursor) -> Void = { $0.set() }
     var popHandler: () -> Void = { NSCursor.pop() }
 
@@ -424,12 +318,12 @@ final class ClientCursorApplier {
     private var appliedSeed: UInt32?
     private var pushed = false
 
-    /// pump 线程入口：光标包只在新形态变化时到达，跳主线程的开销可忽略。
+    /// pump 线程入口：光标包只在新形态变化时到达，跳主线程开销可忽略。
     func handle(packet: CursorPacket) {
         DispatchQueue.main.async { [weak self] in self?.apply(packet) }
     }
 
-    /// 主线程：缓存命中直接换，未命中才解码构建；然后按指针上下文刷新。
+    /// 主线程：缓存命中直接换，未命中才构建；坏 PNG 不缓存失败结果。
     func apply(_ packet: CursorPacket) {
         let seed = packet.seed
         if let cursor = cache[seed] {
@@ -442,39 +336,28 @@ final class ClientCursorApplier {
             cache[seed] = cursor
             touch(seed)
             while lruOrder.count > Self.cacheCapacity {
-                let evicted = lruOrder.removeFirst()
-                cache.removeValue(forKey: evicted)
+                cache.removeValue(forKey: lruOrder.removeFirst())
             }
             latestSeed = seed
             latestCursor = cursor
         } else {
-            // 解码失败（坏 PNG 等）：这颗 seed 不可用，还原箭头且不缓存失败结果。
             latestSeed = nil
             latestCursor = nil
         }
         refresh()
     }
 
-    /// 主线程：按指针上下文维护 push/pop 平衡。同一 seed 不重复 push；
-    /// 换 seed 先 pop 旧的再 push 新的，光标栈永远只多一层。
+    /// 主线程：按指针上下文维护 push/pop 平衡。
     func refresh() {
         let ctx = pointerContextProvider?() ?? .outside
         let wantRemote = ctx.inVideo && !ctx.overHUD && latestCursor != nil
         if wantRemote {
-            if pushed {
-                if appliedSeed != latestSeed {
-                    popHandler()
-                    pushHandler(latestCursor!)
-                    popCount += 1
-                    pushCount += 1
-                    appliedSeed = latestSeed
-                }
-            } else {
-                pushHandler(latestCursor!)
-                pushCount += 1
-                pushed = true
-                appliedSeed = latestSeed
-            }
+            if pushed, appliedSeed == latestSeed { return }
+            if pushed { popHandler(); popCount += 1 }
+            pushHandler(latestCursor!)
+            pushCount += 1
+            pushed = true
+            appliedSeed = latestSeed
         } else if pushed {
             popHandler()
             popCount += 1
@@ -483,9 +366,8 @@ final class ClientCursorApplier {
         }
     }
 
-    /// 会话结束（任何线程调用）：还原本地光标并清空缓存。新会话从干净状态
-    /// 开始，远端服务端会在首 tick 重新推送当前形态。已在主线程时同步执行
-    /// （disconnect() 正是主线程调用，箭头立即还原，不等下一轮 runloop）。
+    /// 会话结束（任何线程调用）：还原本地光标并清空缓存；已在主线程时同步
+    /// 执行（disconnect() 正是主线程调用，箭头立即还原）。
     func endSession() {
         let work = { [weak self] in
             guard let self else { return }
@@ -500,11 +382,7 @@ final class ClientCursorApplier {
             self.cache.removeAll()
             self.lruOrder.removeAll()
         }
-        if Thread.isMainThread {
-            work()
-        } else {
-            DispatchQueue.main.async(execute: work)
-        }
+        Thread.isMainThread ? work() : DispatchQueue.main.async(execute: work)
     }
 
     private func touch(_ seed: UInt32) {
@@ -512,23 +390,22 @@ final class ClientCursorApplier {
         lruOrder.append(seed)
     }
 
-    /// PNG → NSCursor。`scale` 把位图 px 折算回 pt（2x 位图显示成 1x pt 尺寸），
-    /// hotspot 同步折算。位图实际像素与声明的 width/height 以实际像素为准。
+    /// PNG → NSCursor：scale 把位图 px 折回 pt（2x 位图显示成 1x pt 尺寸），
+    /// hotspot 同步折算；位图实际像素以 representations 为准。
     static func makeCursor(_ packet: CursorPacket) -> NSCursor? {
-        guard packet.visible, !packet.png.isEmpty else { return nil }
-        guard let image = NSImage(data: packet.png) else { return nil }
+        guard packet.visible, !packet.png.isEmpty, let image = NSImage(data: packet.png) else { return nil }
         let scale = Double(max(1, min(4, packet.scale)))
         let pixels = image.representations.first.map { NSSize(width: CGFloat($0.pixelsWide), height: CGFloat($0.pixelsHigh)) } ?? image.size
         guard pixels.width >= 1, pixels.height >= 1 else { return nil }
         image.size = NSSize(width: CGFloat(Double(pixels.width) / scale),
                             height: CGFloat(Double(pixels.height) / scale))
-        let hotX = CGFloat(Double(packet.hotX) / scale)
-        let hotY = CGFloat(Double(packet.hotY) / scale)
-        return NSCursor(image: image, hotSpot: NSPoint(x: hotX, y: hotY))
+        return NSCursor(image: image,
+                        hotSpot: NSPoint(x: CGFloat(Double(packet.hotX) / scale),
+                                         y: CGFloat(Double(packet.hotY) / scale)))
     }
 
     /// 画面内「实际是远端画面」的矩形：与 WindowInputCapture 同一套 letterbox
-    /// 数学（居中、等比、黑边不算画面）。抽出来复用 + 可测。
+    /// 数学（居中、等比、黑边不算画面）。
     static func fittedRect(in bounds: CGRect, aspect: CGFloat) -> CGRect {
         guard aspect > 0.01, bounds.width > 0, bounds.height > 0 else { return bounds }
         let viewAspect = bounds.width / bounds.height
