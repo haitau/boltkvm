@@ -34,9 +34,13 @@ static uint32_t BKVSerialFor(NSString *identity) {
 }
 
 /// The six T5 preset logical sizes. Every display registers each preset's 1:1
-/// and 2x backing mode (deduped by backing size), so the client's quality and
-/// resolution choices can be reached with an in-place mode switch instead of a
-/// destroy-and-recreate round trip.
+/// and 2x backing mode (deduped by backing size) at creation. The bank is part
+/// of the normal creation path: it is what the HiDPI negotiation selects from
+/// when the system starts the display on a different preset, and what keeps
+/// the common sizes available without changing the display afterwards —
+/// resolution changes take the destroy-and-recreate path (2026-12-07 panic
+/// red line: in-place mode switching is removed, see
+/// docs/reports/2026-12-07-vd-modeswitch-panic.md).
 static const int BKVPresets[][2] = {
     {3008, 1692}, {1728, 1117}, {1920, 1080},
     {2560, 1440}, {2880, 1620}, {3840, 2160},
@@ -52,30 +56,6 @@ static const int BKVPresetCount = (int)(sizeof(BKVPresets) / sizeof(BKVPresets[0
 /// for them.
 static const int BKPresetMaxPixelsWide = 7680;
 static const int BKPresetMaxPixelsHigh = 4320;
-
-/// Presets the T5 spike (tools/vd-modeswitch-probe.swift, 2026-12-07,
-/// macOS 27.2.1 / M5 Pro) switched in place while holding the 2x backing
-/// store before the session's repeated create/destroy + switch cycles wedged
-/// WindowServer twice and panicked the kernel — see
-/// docs/reports/2026-12-07-vd-modeswitch-panic.md. The verdict for automated
-/// switching is NO-GO; this list only bounds what the explicit
-/// BOLTKVM_VD_HOT_SWITCH=1 path may attempt (single switches, never loops).
-/// 1920x1080 is additionally excluded because its scaled mode (1920x1080 on
-/// a 3840x2160 backing) was refused with CGError 1001 whenever the full
-/// preset family was registered — the backing size is then also a standalone
-/// preset mode, and the WindowServer will not re-interpret it as a scaled
-/// mode. Transitions to/from 1920x1080 (and to any custom size) always take
-/// the destroy-and-recreate path.
-static BOOL BKVHotSwitchablePreset(int w, int h) {
-    static const int verified[][2] = {
-        {3008, 1692}, {1728, 1117}, {2560, 1440}, {2880, 1620}, {3840, 2160},
-    };
-    const int count = (int)(sizeof(verified) / sizeof(verified[0]));
-    for (int i = 0; i < count; i++) {
-        if (verified[i][0] == w && verified[i][1] == h) return YES;
-    }
-    return NO;
-}
 
 /// Dumps every advertised mode so a missing HiDPI variant is distinguishable
 /// from a present-but-unapplicable one.
@@ -143,8 +123,9 @@ static CGVirtualDisplay *BKVMakeDisplay(NSString *name, int w, int h, BOOL hiDPI
     // system tends to start on the first registered mode), then every preset's
     // 2x and 1:1 backing. Dedupe matters beyond tidiness - 1920x1080's 2x
     // backing IS 3840x2160's 1:1 backing; the probe showed 11 distinct sizes
-    // for the six presets. Registering the preset sizes is what lets an
-    // operator request a different resolution without a display rebuild (T5).
+    // for the six presets. The preset bank is creation-path equipment: the
+    // HiDPI negotiation selects the requested mode from it, and resolution
+    // changes rebuild the display (no in-place switching since T4).
     NSMutableArray<CGVirtualDisplayMode *> *modes = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     void (^addMode)(int, int) = ^(int bw, int bh) {
@@ -219,8 +200,8 @@ static BOOL BKVShapeMatches(CGVirtualDisplay *display, int w, int h, BOOL hiDPI)
 ///
 /// For HiDPI only a proper scaled pair (GetWidth==w, pixel==2w) is acceptable:
 /// on macOS 27 the plain enumeration carries raw backing sizes only, and
-/// applying a raw entry lands 1:1 — exactly the degradation a switch must not
-/// silently produce. The scaled pairs are therefore enumerated with
+/// applying a raw entry lands 1:1 — exactly the silent degradation creation
+/// must avoid. The scaled pairs are therefore enumerated with
 /// kCGDisplayShowDuplicateLowResolutionModes (T5 spike finding; the plain
 /// enumeration never contains them on 27.2.1).
 static BOOL BKVSelectMode(CGVirtualDisplay *display, int w, int h, BOOL hiDPI) {
@@ -346,42 +327,6 @@ uint32_t BKVVirtualDisplayID(const BKVVirtualDisplay *handle) {
 
 int BKVVirtualDisplayIsHiDPI(const BKVVirtualDisplay *handle) {
     return handle ? handle->hiDPI : 0;
-}
-
-int BKVVirtualDisplayIsHotSwitchablePreset(int width, int height) {
-    return BKVHotSwitchablePreset(width, height) ? 1 : 0;
-}
-
-int BKVVirtualDisplaySwitchMode(BKVVirtualDisplay *handle, int width, int height, int hiDPI) {
-    if (!handle || !handle->display) return 0;
-    if (width <= 0 || height <= 0) return 0;
-    // Spike gate: only attempt the sizes the T5 probe verified. A refused
-    // attempt is harmless (the current mode stays untouched), but pointless —
-    // the caller owns a well-defined destroy-and-recreate fallback for the
-    // unverified sizes, and skipping straight to it keeps the switch latency
-    // predictable (~0.4 s attempt + rebuild vs rebuild alone).
-    if (hiDPI && !BKVHotSwitchablePreset(width, height)) {
-        fprintf(stderr,
-                "virtual display: hot switch to %dx%d not attempted (outside the spike-verified presets; caller rebuilds)\n",
-                width, height);
-        return 0;
-    }
-    CGVirtualDisplay *display = (__bridge CGVirtualDisplay *)handle->display;
-    if (BKVShapeMatches(display, width, height, hiDPI != 0)) {
-        handle->width = width;
-        handle->height = height;
-        handle->hiDPI = hiDPI ? 1 : 0;
-        return 1;
-    }
-    if (!BKVSelectMode(display, width, height, hiDPI != 0)) {
-        fprintf(stderr, "virtual display: hot switch to %dx%d hiDPI=%d did not verify; caller rebuilds\n",
-                width, height, hiDPI ? 1 : 0);
-        return 0;
-    }
-    handle->width = width;
-    handle->height = height;
-    handle->hiDPI = hiDPI ? 1 : 0;
-    return 1;
 }
 
 int BKVVirtualDisplayBackingPixels(const BKVVirtualDisplay *handle, int *outWidth, int *outHeight) {

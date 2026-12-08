@@ -87,27 +87,16 @@ final class HelperControlPlaneIntegrationTests: XCTestCase {
     /// `HelperControlClient` deliberately filters unknown methods (acks) out
     /// of `onEvent`, so ack frames are verified byte-level through this peer
     /// instead — which is also exactly what an app older than T6b would see.
+    /// Fixture-local plumbing since the T4 slim-down made the production
+    /// sockaddr helpers private: `HelperIPCPosix.connect` (send timeout
+    /// included) + raw writes + inline poll, same behavior.
     private final class RawPeer {
         let fd: Int32
         private let lock = NSLock()
         private var buffer = Data()
 
         init?(path: String) {
-            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-            guard fd >= 0 else { return nil }
-            guard let address = HelperIPCPosix.UNIXAddress(path: path) else {
-                close(fd)
-                return nil
-            }
-            var connected = false
-            address.withSockAddr { sa, len in
-                connected = Darwin.connect(fd, sa, len) == 0
-            }
-            guard connected else {
-                close(fd)
-                return nil
-            }
-            HelperIPCPosix.applySendTimeout(fd: fd)
+            guard let fd = HelperIPCPosix.connect(path: path) else { return nil }
             self.fd = fd
         }
 
@@ -119,7 +108,8 @@ final class HelperControlPlaneIntegrationTests: XCTestCase {
         /// Drains whatever the helper has sent within a short poll window.
         func pump() {
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            guard poll(&pfd, 1, 100) > 0, HelperIPCPosix.readable(pfd) else { return }
+            guard poll(&pfd, 1, 100) > 0,
+                  pfd.revents & (Int16(POLLIN) | Int16(POLLERR) | Int16(POLLHUP) | Int16(POLLNVAL)) != 0 else { return }
             var buf = [UInt8](repeating: 0, count: 65536)
             let n = read(fd, &buf, buf.count)
             guard n > 0 else { return }
@@ -306,10 +296,10 @@ final class HelperControlPlaneIntegrationTests: XCTestCase {
 
     // MARK: - Display request decisions without touching a display
 
-    /// Red-line test (2026-12-07 panic): with hot switching off and a session
-    /// alive, a display request is parked for the idle path. The context has
-    /// NO virtual display at all, so any create/destroy/switch attempt would
-    /// crash or fail loudly instead of silently passing.
+    /// Red-line test (2026-12-07 panic): with a session alive, a display
+    /// request is parked for the idle path. The context has NO virtual display
+    /// at all, so any create/destroy/switch attempt would crash or fail loudly
+    /// instead of silently passing.
     func testMidSessionDisplayRequestQueuesInsteadOfTouchingTheDisplay() async throws {
         let (server, client) = try makeConnectedPair()
         defer {
@@ -327,7 +317,7 @@ final class HelperControlPlaneIntegrationTests: XCTestCase {
                              dumpPath: nil, allowFallbackDisplay: false)
         defer { conn.close() }
 
-        let ctx = HelperServerControlContext(hotSwitchEnabled: false)
+        let ctx = HelperServerControlContext()
         ctx.server = session  // and deliberately no ctx.virtualDisplay
 
         let request = HelperDisplayRequest(width: 2560, height: 1440, quality: 1)
@@ -340,7 +330,7 @@ final class HelperControlPlaneIntegrationTests: XCTestCase {
     /// Same red line on the idle path: without a builtin virtual display the
     /// request is refused with an ack — none may be conjured (external mode).
     func testIdleDisplayRequestWithoutVirtualDisplayIsRefusedGracefully() async throws {
-        let ctx = HelperServerControlContext(hotSwitchEnabled: true)
+        let ctx = HelperServerControlContext()
         await CLI.applyDisplayRequest(HelperDisplayRequest(width: 1920, height: 1080, quality: 1),
                                       ctx: ctx, control: nil)
         XCTAssertNil(ctx.pendingDisplay)

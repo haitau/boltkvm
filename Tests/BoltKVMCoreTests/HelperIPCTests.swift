@@ -161,12 +161,22 @@ final class HelperIPCTests: XCTestCase {
 
     func testStaleSocketFileIsClearedBeforeListen() throws {
         // A helper killed before cleanup leaves the socket file behind; bind(2)
-        // would refuse to reuse the path forever.
+        // would refuse to reuse the path forever. Fixture binds through a
+        // local sockaddr builder since the T4 slim-down made the production
+        // sockaddr helper private.
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         XCTAssertGreaterThanOrEqual(fd, 0)
         defer { close(fd) }
-        HelperIPCPosix.UNIXAddress(path: socketPath)!.withSockAddr { sa, len in
-            XCTAssertEqual(Darwin.bind(fd, sa, len), 0, "fixture bind failed: errno \(errno)")
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &addr.sun_path) {
+            strncpy($0.baseAddress!.assumingMemoryBound(to: CChar.self), socketPath, 103)
+        }
+        withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                XCTAssertEqual(Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size)), 0,
+                               "fixture bind failed: errno \(errno)")
+            }
         }
         XCTAssertTrue(FileManager.default.fileExists(atPath: socketPath))
 

@@ -88,16 +88,11 @@ struct HelperDisplayRequest: Equatable {
 /// - `pendingDisplay`: control-plane worker writes, accept loop drains once
 ///   the current session ends.
 final class HelperServerControlContext {
-    /// T5's experimental in-place mode-switch gate, shared verbatim with the
-    /// accept loop so commands and client requests see the same env flag.
-    let hotSwitchEnabled: Bool
     var virtualDisplay: BuiltinVirtualDisplay?
     weak var server: Server?
     var pendingDisplay: HelperDisplayRequest?
 
-    init(hotSwitchEnabled: Bool) {
-        self.hotSwitchEnabled = hotSwitchEnabled
-    }
+    init() {}
 }
 
 /// Runs control-plane display work strictly one request at a time. Two rapid
@@ -246,7 +241,6 @@ public enum CLI {
             }
             try? await Task.sleep(nanoseconds: 200_000_000)
         }
-        let virtualDisplayHotSwitchEnabled = ProcessInfo.processInfo.environment["BOLTKVM_VD_HOT_SWITCH"] == "1"
         defer { slot.release() }
 
     log("client connected")
@@ -291,74 +285,50 @@ public enum CLI {
     if let req = requested, req.width > 0, req.height > 0,
        let current = ctx.virtualDisplay,
        current.logicalWidth != req.width || current.logicalHeight != req.height {
-        // T5: the in-place mode switch is EXPERIMENTAL and off by
-        // default. During the 2026-12-07 spike, automated mode
-        // switching on macOS 27.2.1 wedged WindowServer twice and
-        // tripped the userspace watchdog into a kernel panic (see
-        // docs/reports/2026-12-07-vd-modeswitch-panic.md), so the
-        // DEFAULT path stays the proven destroy-and-recreate flow
-        // below, with its T1 privacy gates intact. Setting
-        // BOLTKVM_VD_HOT_SWITCH=1 opts into single hot switches
-        // (never a loop); even then only the sizes recorded in
-        // BKVHotSwitchablePreset are attempted — 1920x1080 and
-        // custom sizes always take the rebuild path.
-        var switched = false
-        if virtualDisplayHotSwitchEnabled {
-            switched = await MainActor.run {
-                current.switchMode(width: req.width, height: req.height, hiDPI: true)
-            }
+        // Resolution changes take the proven destroy-and-recreate flow, with
+        // its T1 privacy gates intact. In-place mode switching is gone for
+        // good: the 2026-12-07 spike wedged WindowServer twice and tripped the
+        // userspace watchdog into a kernel panic on macOS 27.2.1
+        // (docs/reports/2026-12-07-vd-modeswitch-panic.md), and the
+        // BOLTKVM_VD_HOT_SWITCH experiment that survived it was retired in T4.
+        log("client requested \(req.width)x\(req.height) (quality \(req.quality)); recreating virtual display")
+        let previous = ctx.virtualDisplay
+        await MainActor.run { previous?.stop() }
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        let made = await MainActor.run {
+            BuiltinVirtualDisplay(name: "boltKVM-\(req.width)x\(req.height)",
+                                  width: req.width, height: req.height, hiDPI: true)
         }
-        if switched {
-            log("virtual display: hot-switched to \(req.width)x\(req.height) (quality \(req.quality)); streaming \(captureW)x\(captureH)")
-            // Same reason as at startup: a mode flip without user
-            // activity can leave the display throttled.
-            await MainActor.run { wakeDisplay() }
-            // Let WindowServer settle before ScreenCaptureKit looks
-            // at the display again. Shorter than the rebuild path's
-            // 1.2 s because the display never left the screen.
-            try? await Task.sleep(nanoseconds: 400_000_000)
-            // T6b: the mode flip changed logical/backing — republish.
-            CLI.emitVirtualDisplayEvent(current, to: controlServer)
-        } else {
-            log("client requested \(req.width)x\(req.height) (quality \(req.quality)); recreating virtual display")
-            let previous = ctx.virtualDisplay
-            await MainActor.run { previous?.stop() }
-            try? await Task.sleep(nanoseconds: 400_000_000)
-            let made = await MainActor.run {
-                BuiltinVirtualDisplay(name: "boltKVM-\(req.width)x\(req.height)",
-                                      width: req.width, height: req.height, hiDPI: true)
-            }
-            if let made {
-                ctx.virtualDisplay = made
-                installDisplayCleanup(made)
-                made.onLost = {
-                    log("virtual display: removed by the system; exiting so the supervisor can recreate it")
-                    exit(3)
-                }
-                log("virtual display recreated: logical \(req.width)x\(req.height), streaming \(captureW)x\(captureH)")
-                // T6b: republish the display event — a newer app
-                // shows it, an older one keeps scraping the line.
-                CLI.emitVirtualDisplayEvent(made, to: controlServer)
-                // Same reason as at startup: a fresh display without user
-                // activity is throttled to ~27 fps.
-                await MainActor.run { wakeDisplay() }
-                // Let WindowServer settle before ScreenCaptureKit looks
-                // for the new display, otherwise it enumerates none.
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
-            } else {
-                // previous?.stop() above already destroyed the old
-                // display and the rebuild failed, so there is no display
-                // left to capture. Pushing the dead handle into
-                // Server.start() would fail every session — or, worse,
-                // invite a fallback onto the operator's physical screen.
-                // Release the cleanup reference and exit: the host
-                // watchdog restarts the helper, which rebuilds display,
-                // port and session from scratch.
-                log("virtual display: rebuild for \(req.width)x\(req.height) failed; exiting so the supervisor can recreate the helper")
-                displayToRelease?.stop()
-                displayToRelease = nil
+        if let made {
+            ctx.virtualDisplay = made
+            installDisplayCleanup(made)
+            made.onLost = {
+                log("virtual display: removed by the system; exiting so the supervisor can recreate it")
                 exit(3)
             }
+            log("virtual display recreated: logical \(req.width)x\(req.height), streaming \(captureW)x\(captureH)")
+            // T6b: republish the display event — a newer app
+            // shows it, an older one keeps scraping the line.
+            CLI.emitVirtualDisplayEvent(made, to: controlServer)
+            // Same reason as at startup: a fresh display without user
+            // activity is throttled to ~27 fps.
+            await MainActor.run { wakeDisplay() }
+            // Let WindowServer settle before ScreenCaptureKit looks
+            // for the new display, otherwise it enumerates none.
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+        } else {
+            // previous?.stop() above already destroyed the old
+            // display and the rebuild failed, so there is no display
+            // left to capture. Pushing the dead handle into
+            // Server.start() would fail every session — or, worse,
+            // invite a fallback onto the operator's physical screen.
+            // Release the cleanup reference and exit: the host
+            // watchdog restarts the helper, which rebuilds display,
+            // port and session from scratch.
+            log("virtual display: rebuild for \(req.width)x\(req.height) failed; exiting so the supervisor can recreate the helper")
+            displayToRelease?.stop()
+            displayToRelease = nil
+            exit(3)
         }
     }
 
@@ -388,36 +358,6 @@ public enum CLI {
     }
     server.onPermissionWarning = { message in
         controlServer?.send(.permissionWarning(message: message))
-    }
-    // T5: with the display owned by this process, a mid-session
-    // `.config` from the client can hot-switch capture instead of
-    // needing a reconnect — but only with the experimental flag on
-    // (see the panic report); without it no handler is installed
-    // and mid-session config frames are ignored, exactly as before.
-    if virtualDisplayHotSwitchEnabled, let vd = ctx.virtualDisplay {
-        server.sessionConfigHandler = { cfg in
-            let size = Self.captureSize(logicalWidth: cfg.width,
-                                        logicalHeight: cfg.height,
-                                        quality: cfg.quality)
-            if cfg.width == vd.logicalWidth && cfg.height == vd.logicalHeight {
-                // Same logical size: quality/colour flip only, no
-                // display mode change involved.
-                return (size.width, size.height, cfg.color)
-            }
-            let switched = await MainActor.run {
-                vd.switchMode(width: cfg.width, height: cfg.height, hiDPI: true)
-            }
-            guard switched else {
-                log("config: hot switch to \(cfg.width)x\(cfg.height) unavailable (outside the spike-verified presets)")
-                return nil
-            }
-            log("config: display hot-switched to \(cfg.width)x\(cfg.height); streaming \(size.width)x\(size.height)")
-            await MainActor.run { wakeDisplay() }
-            // Let WindowServer settle before the next captured frame
-            // is expected at the new shape.
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            return (size.width, size.height, cfg.color)
-        }
     }
     do {
         try await server.start()
@@ -473,11 +413,6 @@ public enum CLI {
         }
         installTerminationSignalHandling()
         exitWhenParentGoesAway()
-        // T5's experimental in-place mode switch. Computed before the control
-        // plane below so command handling shares the exact gate the accept
-        // loop uses; the EXPERIMENTAL warning stays logged on its original
-        // line further down.
-        let virtualDisplayHotSwitchEnabled = ProcessInfo.processInfo.environment["BOLTKVM_VD_HOT_SWITCH"] == "1"
         // T6b: the helper half of the control plane. The app hands us
         // --control-socket <path> and speaks HelperCommand/HelperEvent NDJSON
         // over it. This is attached equipment, never a dependency: when the
@@ -485,7 +420,7 @@ public enum CLI {
         // keeps scraping this process's stderr, the pre-T6 transport), so any
         // failure here degrades to a log line and the stream server continues
         // untouched.
-        let ctx = HelperServerControlContext(hotSwitchEnabled: virtualDisplayHotSwitchEnabled)
+        let ctx = HelperServerControlContext()
         var controlServer: HelperControlServer?
         // All display work runs through one serialized gate, whether it comes
         // from a command or from the accept loop draining a parked request:
@@ -535,16 +470,6 @@ public enum CLI {
         }
         let width = argInt(args, "--width", 3840)
         let height = argInt(args, "--height", 2160)
-        // T5: in-place mode switching is opt-in and off by default — the
-        // 2026-12-07 spike wedged WindowServer twice and panicked the kernel
-        // (docs/reports/2026-12-07-vd-modeswitch-panic.md). With the flag unset
-        // every resolution change takes the proven destroy-and-recreate path.
-        // (`virtualDisplayHotSwitchEnabled` is read at the top of runServer,
-        // before the control plane, so commands and client requests share the
-        // same gate.)
-        if virtualDisplayHotSwitchEnabled {
-            log("virtual display: EXPERIMENTAL hot switch enabled (BOLTKVM_VD_HOT_SWITCH=1); single-switch safety is unverified — do not loop switches, see docs/reports/2026-12-07-vd-modeswitch-panic.md")
-        }
         let port = UInt16(argInt(args, "--port", 7474))
         let seconds = Double(argInt(args, "--seconds", 0))
         let dump = argValue(args, "--dump", "")
@@ -882,13 +807,13 @@ public enum CLI {
     ///   release from `installDisplayCleanup` runs, because exit() skips
     ///   Swift deinits);
     /// - `updateDisplay` reuses the client-requested-size logic: the T1
-    ///   `captureSize` path, the T5 hot path only when
-    ///   BOLTKVM_VD_HOT_SWITCH=1 (see applyDisplayRequest);
+    ///   `captureSize` path; while a session is live the request is parked
+    ///   for the idle accept loop (see applyDisplayRequest);
     /// - `updateAudio`/`updateClipboard` have no runtime toggle on the helper
     ///   (audio capture and clipboard are fixed per session when the
-    ///   SCStream/ClipboardSync are created, and T5's reconfigure covers size
-    ///   and colour only) — answered with a not-supported ack that keeps the
-    ///   connection; the App's restart path remains how a real toggle lands.
+    ///   SCStream/ClipboardSync are created) — answered with a not-supported
+    ///   ack that keeps the connection; the App's restart path remains how a
+    ///   real toggle lands.
     static func handleControlCommand(_ command: HelperCommand,
                                      ctx: HelperServerControlContext,
                                      control: HelperControlServer,
@@ -928,18 +853,13 @@ public enum CLI {
         }
     }
 
-    /// Applies one control-plane display request. Branch by branch:
+    /// Applies one control-plane display request:
     ///
-    /// - live session + BOLTKVM_VD_HOT_SWITCH=1 + preset size → the T5
-    ///   in-place path (`switchMode` + `reconfigureCapture`), the same shape
-    ///   as the sessionConfigHandler a client's mid-session `.config` takes;
-    /// - live session without the flag, no builtin display to switch, or a
-    ///   size outside the preset list → parked in `ctx.pendingDisplay` and
-    ///   applied by the accept loop once the session ends. A streaming
-    ///   display is NEVER torn down under a client here — the destroy-and-
-    ///   rebuild branch belongs to the idle accept loop, exactly as before
-    ///   (and as the 2026-12-07 panic report demands, mode switching stays
-    ///   behind the experimental gate in every path);
+    /// - live session → parked in `ctx.pendingDisplay` and applied by the
+    ///   accept loop once the session ends. A streaming display is NEVER torn
+    ///   down or mode-switched under a client here — the destroy-and-rebuild
+    ///   branch belongs to the idle accept loop, exactly as before (and as the
+    ///   2026-12-07 panic report demands: no automated mode switching, ever);
     /// - idle → the accept loop's destroy-and-recreate branch (T1), minus
     ///   the 1.2 s capture settle: nothing captures yet, the next session
     ///   start re-enumerates displays with its own retries.
@@ -948,46 +868,10 @@ public enum CLI {
                                     control: HelperControlServer?) async {
         let size = captureSize(logicalWidth: request.width, logicalHeight: request.height,
                                quality: request.quality)
-        // Live session: only the in-place paths may run, and the rebuild path
-        // must stay out of reach entirely.
+        // Live session: the rebuild path must stay out of reach entirely —
+        // the request waits for the idle accept loop instead.
         if let server = ctx.server, !server.isDisconnected {
-            if ctx.hotSwitchEnabled, let vd = ctx.virtualDisplay {
-                let switched: Bool
-                if vd.logicalWidth == request.width && vd.logicalHeight == request.height {
-                    // Same logical size: quality flip only, no display mode
-                    // change involved (same shortcut as sessionConfigHandler).
-                    switched = true
-                } else {
-                    switched = await MainActor.run {
-                        vd.switchMode(width: request.width, height: request.height, hiDPI: true)
-                    }
-                }
-                if switched {
-                    log("control: display hot-switched to \(request.width)x\(request.height); streaming \(size.width)x\(size.height)")
-                    // Same as the client-driven hot path: wake the display and
-                    // let WindowServer settle before reconfiguring capture.
-                    await MainActor.run { wakeDisplay() }
-                    try? await Task.sleep(nanoseconds: 400_000_000)
-                    do {
-                        try await server.reconfigureCapture(width: size.width, height: size.height,
-                                                            colorMode: server.colorMode)
-                    } catch {
-                        log("control: reconfigure to \(size.width)x\(size.height) failed: \(error); the stream continues unchanged")
-                        control?.sendAck(command: "updateDisplay", applied: false,
-                                         detail: "hot switch failed; stream continues unchanged")
-                        return
-                    }
-                    emitVirtualDisplayEvent(vd, to: control)
-                    control?.sendAck(command: "updateDisplay", applied: true,
-                                     detail: "\(request.width)x\(request.height)")
-                    return
-                }
-                log("control: hot switch to \(request.width)x\(request.height) unavailable (outside the spike-verified presets); queued until the session ends")
-            } else {
-                // Flag off, or no builtin display to switch in place: both
-                // leave the parked path as the only safe move.
-                log("control: session in use, no in-place path available (BOLTKVM_VD_HOT_SWITCH unset or no builtin display); display request queued until the session ends")
-            }
+            log("control: session in use; display request queued until the session ends")
             ctx.pendingDisplay = request  // last request wins
             control?.sendAck(command: "updateDisplay", applied: false,
                              detail: "queued; applied when the current session ends")

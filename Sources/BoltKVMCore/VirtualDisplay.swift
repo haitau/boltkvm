@@ -14,9 +14,9 @@ enum VirtualDisplayMode: String {
 /// alive: the private API ties its lifetime to the creating process.
 final class BuiltinVirtualDisplay {
     let displayID: CGDirectDisplayID
-    /// Logical size and HiDPI state as currently in effect. `switchMode` keeps
-    /// them in sync with the read-back mode, so callers compare against these
-    /// when deciding whether a client's request needs a switch at all.
+    /// Logical size and HiDPI state as created. Resolution changes always
+    /// destroy-and-recreate the display (2026-12-07 panic red line: no mode
+    /// switching), so these never change in place.
     private(set) var logicalWidth: Int
     private(set) var logicalHeight: Int
     private(set) var isHiDPI: Bool
@@ -35,30 +35,6 @@ final class BuiltinVirtualDisplay {
         logicalWidth = width
         logicalHeight = height
         BKVVirtualDisplaySetLostHandler(created, bkvDisplayLost, Unmanaged.passUnretained(self).toOpaque())
-    }
-
-    /// T5: flips the display in place to another pre-registered preset's mode,
-    /// without the destroy-and-recreate round trip. Must run on the main thread
-    /// (the C side pumps the main run loop while the system applies the mode).
-    /// Returns true only when the read-back mode matches, so a false means the
-    /// caller falls back to the rebuild path.
-    ///
-    /// **Experimental.** The production server only reaches this with
-    /// BOLTKVM_VD_HOT_SWITCH=1 set: the 2026-12-07 spike session wedged
-    /// WindowServer twice and panicked the kernel while switching modes in a
-    /// loop (docs/reports/2026-12-07-vd-modeswitch-panic.md), so single-switch
-    /// safety on real displays is unverified. Never call this in a loop; do
-    /// not call it from tests against real displays.
-    @discardableResult
-    func switchMode(width: Int, height: Int, hiDPI: Bool) -> Bool {
-        guard let handle else { return false }
-        guard BKVVirtualDisplaySwitchMode(handle, Int32(width), Int32(height), hiDPI ? 1 : 0) != 0 else {
-            return false
-        }
-        logicalWidth = width
-        logicalHeight = height
-        isHiDPI = hiDPI
-        return true
     }
 
     /// Backing store actually in effect, read back from the system.
