@@ -199,6 +199,16 @@ final class ClientSession: @unchecked Sendable {
                         log("audio: wire format \(fmt == .int24 ? "int24" : "int16") at 48 kHz")
                     }
                     link.onClipboardCreated = { [weak self] sync in self?.clipboard = sync }
+                    link.onAuthenticated = { derivedKey in
+                        // 指纹前缀与服务端广播的 TXT `fp` 同源（见
+                        // ClientConnector.onAuthenticated）：归到匹配的保存主机上，
+                        // 列表的「发现行 vs 保存行」对账从此有据可依。
+                        let prefix = String(PSK.fingerprint(derivedKey).prefix(8))
+                        DispatchQueue.main.async {
+                            HostStore.shared.rememberFingerprint(prefix, endpointHost: host,
+                                                                 endpointPort: port)
+                        }
+                    }
                     let pump = SessionPump(transport: c, decoder: decoder)
                     link.install(on: pump)
                     pump.onNotice = { [weak self] text in

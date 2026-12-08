@@ -20,11 +20,17 @@ struct SavedHost: Codable, Identifiable, Equatable {
     /// default, so hosts written by older builds keep working.
     var color: UInt8?
     var lastConnected: Date?
+    /// 最近一次握手成功时派生密钥的指纹前缀（前 8 hex，与被控端 Bonjour 广播
+    /// 的 TXT `fp` 同源同格式）。列表用它做「发现行 vs 保存行」的同机对账：
+    /// mDNS 解析出的接口 IP 与保存的 IP 不一致时，指纹仍能并成一行。nil =
+    /// 还没成功连过（旧列表升级后也是 nil）。
+    var lastSeenFingerprint: String?
 
     init(id: UUID = UUID(), name: String, host: String, port: UInt16 = 7474,
          pskAccount: String? = nil, width: Int? = nil, height: Int? = nil,
          forwardInput: Bool? = nil, audio: Bool? = nil,
-         color: UInt8? = nil, lastConnected: Date? = nil) {
+         color: UInt8? = nil, lastConnected: Date? = nil,
+         lastSeenFingerprint: String? = nil) {
         self.id = id
         self.name = name
         self.host = host
@@ -36,11 +42,13 @@ struct SavedHost: Codable, Identifiable, Equatable {
         self.audio = audio
         self.color = color
         self.lastConnected = lastConnected
+        self.lastSeenFingerprint = lastSeenFingerprint
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, host, port, width, height, forwardInput, audio, color, lastConnected
         case pskAccount
+        case lastSeenFingerprint
         /// Written by the earlier Keychain-backed build; read once, then re-encoded
         /// under the new name.
         case legacyPSK = "pskKeychainAccount"
@@ -60,6 +68,7 @@ struct SavedHost: Codable, Identifiable, Equatable {
         lastConnected = try c.decodeIfPresent(Date.self, forKey: .lastConnected)
         pskAccount = try c.decodeIfPresent(String.self, forKey: .pskAccount)
             ?? c.decodeIfPresent(String.self, forKey: .legacyPSK)
+        lastSeenFingerprint = try c.decodeIfPresent(String.self, forKey: .lastSeenFingerprint)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -75,6 +84,7 @@ struct SavedHost: Codable, Identifiable, Equatable {
         try c.encodeIfPresent(color, forKey: .color)
         try c.encodeIfPresent(lastConnected, forKey: .lastConnected)
         try c.encodeIfPresent(pskAccount, forKey: .pskAccount)
+        try c.encodeIfPresent(lastSeenFingerprint, forKey: .lastSeenFingerprint)
     }
 }
 
@@ -136,6 +146,21 @@ final class HostStore {
     func touch(id: UUID, at date: Date = Date()) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].lastConnected = date
+        persist()
+    }
+
+    /// 握手成功后由会话回填（主线程调用，与列表其余读写同队列）：把派生密钥
+    /// 指纹前缀记到匹配的保存主机上。归属口径与列表去重一致——host:port 相等，
+    /// 或已记过同一指纹（IP 换了但仍认得出同一台机器）。找不到可归属的保存行
+    /// （附近直连还没存过主机、CLI 会话没有列表）就静默丢弃。
+    func rememberFingerprint(_ prefix: String, endpointHost: String, endpointPort: UInt16) {
+        guard !prefix.isEmpty else { return }
+        let index = items.firstIndex { host in
+            if host.host == endpointHost, host.port == endpointPort { return true }
+            return host.lastSeenFingerprint == prefix
+        }
+        guard let index, items[index].lastSeenFingerprint != prefix else { return }
+        items[index].lastSeenFingerprint = prefix
         persist()
     }
 

@@ -119,6 +119,9 @@ final class ClientConnector: @unchecked Sendable {
     /// allowKeepAlive 之后的一次性钩子（CLI 的 mid-session config 切换，
     /// T5 验证路径；触发时机与旧实现一致）。
     var afterHandshake: ((SessionTransport) throws -> Void)?
+    /// 握手成功、本端派生密钥确立后回调一次（参数是该派生密钥）。GUI 用它
+    /// 把指纹前缀记到保存主机上做发现行对账；CLI 不关心。
+    var onAuthenticated: ((Data) -> Void)?
 
     init(transport: SessionTransport, options: ClientConnectOptions) {
         self.transport = transport
@@ -159,6 +162,10 @@ final class ClientConnector: @unchecked Sendable {
             forwardSecrecy: authOkFlags(payload) & FLAG_SUPPORTS_KEY_EXCHANGE != 0)
         guard transport.hasSessionCipher else { throw POSIXError(.EPROTO) }
         log("auth ok")
+        // 认证通过 = 本端派生密钥与被控端同一把：它的指纹前缀与被控端
+        // Bonjour 广播的 TXT `fp` 同源，GUI 靠这一条做「发现行 vs 保存行」
+        // 的同机对账（mDNS 解析出的 IP 与保存 IP 不一致也能并成一行）。
+        onAuthenticated?(challengeKey)
         // 音频格式在服务端开始采集前协商：老服务端不发能力位、不认 config，
         // 双方维持 int16；config 发送失败也只降级，不结束会话。
         let flags = authOkFlags(payload)

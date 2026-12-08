@@ -1,0 +1,114 @@
+import XCTest
+@testable import BoltKVMCore
+
+/// 主机列表的「发现行 vs 保存行」对账：同一台机器只能占一行。
+/// 2026-12-08 主控端乌龙：手动加的 mini 与（附近）shawn-mini 并排出现，
+/// 而（附近）那行还写着「地址待解析」，双击连不上。判据两条——host:port
+/// 相等，或握手记下的 PSK 指纹前缀相等（与服务端 Bonjour 广播同源）。
+final class HostListDedupTests: XCTestCase {
+    private func nearby(_ name: String, host: String, fp: String = "",
+                        port: UInt16 = 7474, link: LinkKind = .thunderboltBridge) -> DiscoveredHost {
+        DiscoveredHost(name: name, host: host, port: port,
+                       fingerprintPrefix: fp, link: link, quic: true)
+    }
+
+    // MARK: - isSameMachine
+
+    func testSameMachineByEndpoint() {
+        let saved = SavedHost(name: "mini", host: "192.0.2.20", port: 7474)
+        XCTAssertTrue(HostListController.isSameMachine(saved, nearby("shawn-mini", host: "192.0.2.20")),
+                      "host:port 相等就是同一台机器，名字不同不影响")
+        XCTAssertFalse(HostListController.isSameMachine(saved, nearby("mini", host: "192.0.2.21")),
+                       "不同地址又没有指纹佐证：不能并")
+        XCTAssertFalse(HostListController.isSameMachine(saved, nearby("mini", host: "192.0.2.20", port: 7475)),
+                       "端口不同不是同一个端点")
+    }
+
+    /// 乌龙原型：发现行地址还没解析出来（host 为空），保存行记过指纹——
+    /// 指纹对得上就并成一行，列表不再出现两条一模一样的机器。
+    func testSameMachineByFingerprintWhenAddressUnresolved() {
+        let saved = SavedHost(name: "mini", host: "192.0.2.20", port: 7474,
+                              pskAccount: "192.0.2.20:7474", lastSeenFingerprint: "A1B2 C3D")
+        let pending = nearby("shawn-mini", host: "", fp: "A1B2 C3D")
+        XCTAssertTrue(HostListController.isSameMachine(saved, pending))
+
+        // 解析出的地址是另一个接口（桥/Wi-Fi 两个 IP 指向同一台机器）也认得出。
+        let otherInterface = nearby("shawn-mini", host: "198.51.100.7", fp: "A1B2 C3D")
+        XCTAssertTrue(HostListController.isSameMachine(saved, otherInterface))
+    }
+
+    /// 宁可多一行，也不能把两台机器并成一台：缺指纹、指纹为空、指纹不等都
+    /// 必须各自成行。
+    func testMissingOrMismatchedFingerprintKeepsRowsSeparate() {
+        let noFingerprint = SavedHost(name: "mini", host: "192.0.2.20", port: 7474)
+        XCTAssertFalse(HostListController.isSameMachine(noFingerprint, nearby("mini", host: "", fp: "A1B2 C3D")),
+                       "保存行没记过指纹（从没成功连过）时没有依据")
+
+        let saved = SavedHost(name: "mini", host: "192.0.2.20", port: 7474,
+                              lastSeenFingerprint: "A1B2 C3D")
+        XCTAssertFalse(HostListController.isSameMachine(saved, nearby("mini", host: "", fp: "")),
+                       "广播不带指纹（--insecure）时不能凭空并")
+        XCTAssertFalse(HostListController.isSameMachine(saved, nearby("other", host: "", fp: "BBBB 2222")),
+                       "指纹不同就是另一把钥匙，也就是另一台机器/另一份部署")
+    }
+
+    // MARK: - 地址补齐
+
+    func testMergingResolvedAddressUpdatesOnlyUnresolvedRow() {
+        let pending = nearby("shawn-mini", host: "")
+        let resolved = nearby("other", host: "192.0.2.20")
+        let key = pending.id
+        let merged = BonjourBrowser.merging(address: "192.0.2.20", forID: key, into: [pending, resolved])
+        XCTAssertEqual(merged[0].host, "192.0.2.20")
+        XCTAssertEqual(merged[0].name, "shawn-mini", "只补地址，其余字段原样")
+        XCTAssertEqual(merged[0].fingerprintPrefix, pending.fingerprintPrefix)
+        XCTAssertEqual(merged[1], resolved, "别的行不动")
+
+        XCTAssertEqual(BonjourBrowser.merging(address: "192.0.2.20", forID: "不存在的行", into: [pending]),
+                       [pending], "id 不在列表里（服务已下线）原样返回")
+        XCTAssertEqual(BonjourBrowser.merging(address: "", forID: key, into: [pending]), [pending],
+                       "没解析出地址不写空值")
+    }
+
+    // MARK: - 指纹落盘
+
+    func testSavedHostWithoutFingerprintFieldStillDecodes() throws {
+        let json = """
+        [{"id":"11111111-1111-1111-1111-111111111111","name":"mini",
+          "host":"192.0.2.20","port":7474,"width":3008,"height":1692}]
+        """
+        let decoded = try JSONDecoder().decode([SavedHost].self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.count, 1)
+        XCTAssertNil(decoded[0].lastSeenFingerprint, "旧 hosts.json 没有这个字段，不能解码失败")
+
+        var host = decoded[0]
+        host.lastSeenFingerprint = "A1B2 C3D"
+        let round = try JSONDecoder().decode(SavedHost.self, from: JSONEncoder().encode(host))
+        XCTAssertEqual(round.lastSeenFingerprint, "A1B2 C3D")
+    }
+
+    func testRememberFingerprintAttribution() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("boltkvm-dedup-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = HostStore(directory: directory)
+        store.add(SavedHost(name: "mini", host: "192.0.2.20", port: 7474))
+        store.add(SavedHost(name: "有指纹的另一台", host: "192.0.2.9", port: 7474,
+                            lastSeenFingerprint: "BBBB 2222"))
+
+        store.rememberFingerprint("A1B2 C3D", endpointHost: "192.0.2.20", endpointPort: 7474)
+        XCTAssertEqual(store.hosts[0].lastSeenFingerprint, "A1B2 C3D", "按端点归属")
+
+        // 换 IP 后仍按既有指纹认同一台机器（回填的是同一个指纹，内容不变）。
+        store.rememberFingerprint("BBBB 2222", endpointHost: "198.51.100.7", endpointPort: 7474)
+        XCTAssertEqual(store.hosts[1].lastSeenFingerprint, "BBBB 2222")
+
+        // 找不到可归属的保存行：谁都不动。
+        store.rememberFingerprint("CCCC 3333", endpointHost: "203.0.113.5", endpointPort: 7474)
+        XCTAssertEqual(store.hosts.map(\.lastSeenFingerprint), ["A1B2 C3D", "BBBB 2222"])
+
+        // 落盘：重启后列表仍能拿指纹对账。
+        let reopened = HostStore(directory: directory)
+        XCTAssertEqual(reopened.hosts.map(\.lastSeenFingerprint), ["A1B2 C3D", "BBBB 2222"])
+    }
+}

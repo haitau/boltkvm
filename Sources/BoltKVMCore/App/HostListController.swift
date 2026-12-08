@@ -26,8 +26,10 @@ final class HostListController: NSWindowController, NSTableViewDataSource, NSTab
     private let linkMonitor = LinkPathMonitor()
     private var discovered: [DiscoveredHost] = []
     /// Table rows: saved hosts first, then the discovered ones. nil/nil never
-    /// occurs (the empty state is handled by emptyLabel).
-    private var rows: [(saved: SavedHost?, nearby: DiscoveredHost?)] = []
+    /// occurs (the empty state is handled by emptyLabel). `online` 是并到保存行
+    /// 上的发现信息（同一台机器只出现一行，见 `isSameMachine`）。
+    private var rows: [(saved: SavedHost?, nearby: DiscoveredHost?,
+                        online: (link: LinkKind, quic: Bool)?)] = []
     /// Guard for programmatic selection changes: `reload()`'s restore must not
     /// be persisted back as if the user had selected (or deselected) a row.
     private var restoringSelection = false
@@ -76,15 +78,31 @@ final class HostListController: NSWindowController, NSTableViewDataSource, NSTab
     }
 
     private func rebuildRows() {
-        var r: [(saved: SavedHost?, nearby: DiscoveredHost?)] = []
-        for h in store.hosts { r.append((saved: h, nearby: nil)) }
-        for d in DiscoveredHost.displayOrder(discovered) {
-            // 已保存的 host:port 不重复出现（保存行才是正主）。
-            if !store.hosts.contains(where: { $0.host == d.host && $0.port == d.port }) {
-                r.append((saved: nil, nearby: d))
-            }
+        var r: [(saved: SavedHost?, nearby: DiscoveredHost?, online: (link: LinkKind, quic: Bool)?)] = []
+        let nearby = DiscoveredHost.displayOrder(discovered)
+        for h in store.hosts {
+            // 同一台机器的发现行并到保存行上（不再多出第二行），保存行借用
+            // 发现到的链路/QUIC 信息显示「在线」。用户看到的永远是「一台机器
+            // 一行」，不会再有「手动加过的那台又出现在附近」的乌龙。
+            let online = nearby.first { Self.isSameMachine(h, $0) }
+            r.append((saved: h, nearby: nil, online: online.map { ($0.link, $0.quic) }))
+        }
+        for d in nearby where !store.hosts.contains(where: { Self.isSameMachine($0, d) }) {
+            r.append((saved: nil, nearby: d, online: nil))
         }
         rows = r
+    }
+
+    /// 发现行与保存行是否同一台机器。判据两条，任一成立即同机：
+    /// ① host:port 精确相等（发现行解析出了地址时）；
+    /// ② PSK 指纹前缀相等——指纹由握手成功时记下的派生密钥算出，与被控端
+    ///    广播的 TXT `fp` 同源，与「解析出哪个接口的 IP」无关（地址待解析、
+    ///    或桥/Wi-Fi 两个 IP 指向同一台机器时仍然认得出）。纯函数，单测直喂。
+    static func isSameMachine(_ saved: SavedHost, _ nearby: DiscoveredHost) -> Bool {
+        if saved.host == nearby.host, saved.port == nearby.port { return true }
+        guard let seen = saved.lastSeenFingerprint, !seen.isEmpty,
+              !nearby.fingerprintPrefix.isEmpty else { return false }
+        return seen == nearby.fingerprintPrefix
     }
 
     private func buildUI() {
@@ -183,7 +201,14 @@ final class HostListController: NSWindowController, NSTableViewDataSource, NSTab
             name = NSTextField(labelWithString: host.name)
             name.font = .systemFont(ofSize: 13, weight: .medium)
             let size = host.width.flatMap { w in host.height.map { "\(w)×\($0)" } } ?? "—"
-            detail = NSTextField(labelWithString: "\(host.host):\(host.port) · \(size)")
+            var detailText = "\(host.host):\(host.port) · \(size)"
+            // 发现行已并到这一行：把「在线」写在这里，用户就不会再去找那条
+            // 已经消失的（附近）行。
+            if let online = entry.online {
+                let quicMark = online.quic ? "QUIC · " : ""
+                detailText += " · 在线 \(quicMark)\(online.link.displayName)"
+            }
+            detail = NSTextField(labelWithString: detailText)
         } else if let d = entry.nearby {
             // 发现行：名字带（附近）标记，链路类型 + QUIC 能力随行展示。
             // Wi-Fi/未知链路不参与自动直连，列表里照样显示（用户自己判断）。
@@ -257,11 +282,14 @@ final class HostListController: NSWindowController, NSTableViewDataSource, NSTab
     }
 
     @objc private func addHost() {
-        // 选中的是附近行：+ 把它存成正式主机（预填 host/port/名字）。
+        // 选中的是附近行：+ 把它存成正式主机（预填 host/port/名字）。广播里
+        // 带的指纹一并记下——它就是这台机器的身份，存完立刻能对账去重，不必
+        // 等一次握手。
         if let d = selectedNearby, !d.host.isEmpty {
             let account = "\(d.host):\(d.port)"
             let added = store.add(SavedHost(name: d.name, host: d.host, port: d.port,
-                                            pskAccount: HostSecrets.get(account: account) != nil ? account : nil))
+                                            pskAccount: HostSecrets.get(account: account) != nil ? account : nil,
+                                            lastSeenFingerprint: d.fingerprintPrefix.isEmpty ? nil : d.fingerprintPrefix))
             Prefs.lastSelectedHostID = added.id.uuidString
             reload()
             return
@@ -424,6 +452,8 @@ final class HostListController: NSWindowController, NSTableViewDataSource, NSTab
         let keyText = PSK.isGeneratedPassword(keyField.stringValue)
             ? PSK.normalize(keyField.stringValue)
             : keyField.stringValue
+        // 改密钥前的旧钥匙（指纹作废判定用；下面的 HostSecrets.set 会覆盖它）。
+        let previousKey = host?.pskAccount.flatMap { HostSecrets.get(account: $0) } ?? ""
         let hasKey = !keyText.isEmpty
         if hasKey {
             HostSecrets.set(keyText, account: account)
@@ -437,6 +467,12 @@ final class HostListController: NSWindowController, NSTableViewDataSource, NSTab
         Prefs.lockOnDisconnect = lockCheck.state == .on
         let color = colorPopUp.indexOfSelectedItem == 1 ? ColorMode.wide.rawValue : ColorMode.standard.rawValue
         if var existing = host {
+            // 端点或密钥变了，旧指纹不再代表这台机器（可能已指到另一台、
+            // 或对端换了钥匙）——清掉，等下一次握手成功再回填，免得拿旧
+            // 指纹把别的发现行误并进来。
+            if existing.host != hostField.stringValue || existing.port != port || previousKey != keyText {
+                existing.lastSeenFingerprint = nil
+            }
             existing.name = name
             existing.host = hostField.stringValue
             existing.port = port

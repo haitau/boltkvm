@@ -160,6 +160,13 @@ final class BonjourBrowser: @unchecked Sendable {
     private let lock = NSLock()
     private var current: [DiscoveredHost] = []
     private(set) var browsing = false
+    /// 服务 id → 端点与解析探针。只在本类私有队列上读写（浏览回调与探针
+    /// 回调都排在这条队列上），不与 lock 交叉。
+    private var endpoints: [String: NWEndpoint] = [:]
+    private var resolvers: [String: NWConnection] = [:]
+    /// 单条解析探针的放弃时限：解析不出来（服务已下线/权限未给）就保持
+    /// 「地址待解析」原样，不再挂连接。
+    static let resolveTimeout: TimeInterval = 2
 
     init() {
         queue = DispatchQueue(label: "boltkvm.discovery.browse")
@@ -190,6 +197,21 @@ final class BonjourBrowser: @unchecked Sendable {
             let snapshot = DiscoveredHost.displayOrder(hosts)
             self.lock.unlock()
             self.onChange?(snapshot)
+            // 回调本身就跑在 queue 上：这里同步维护端点表并给没解析出地址的
+            // 发现行补真实解析（修复「地址待解析」死行，见 resolveMissing）。
+            let ids = Set(hosts.map(\.id))
+            for result in results {
+                guard case .service(let name, _, _, _) = result.endpoint else { continue }
+                let key = DiscoveredHost(name: name, host: "", port: 7474,
+                                         fingerprintPrefix: "", link: .unknown, quic: false).id
+                self.endpoints[key] = result.endpoint
+            }
+            self.endpoints = self.endpoints.filter { ids.contains($0.key) }
+            for (key, connection) in self.resolvers where !ids.contains(key) {
+                connection.cancel()
+                self.resolvers[key] = nil
+            }
+            for host in hosts where host.host.isEmpty { self.resolveMissing(host) }
         }
     }
 
@@ -238,12 +260,89 @@ final class BonjourBrowser: @unchecked Sendable {
         browser.start(queue: queue)
     }
 
+    // MARK: 未解析端点的地址补齐
+
+    /// 解析出的 IPv4 并回发现列表（纯函数，单测直接喂）：命中同一 id 且仍无
+    /// 地址的行更新地址，其余行原样保留；id 不在列表里（服务已下线）原样返回。
+    static func merging(address ip: String, forID id: String,
+                        into hosts: [DiscoveredHost]) -> [DiscoveredHost] {
+        guard !ip.isEmpty else { return hosts }
+        var hosts = hosts
+        guard let index = hosts.firstIndex(where: { $0.id == id && $0.host.isEmpty }) else { return hosts }
+        let host = hosts[index]
+        hosts[index] = DiscoveredHost(name: host.name, host: ip, port: host.port,
+                                      fingerprintPrefix: host.fingerprintPrefix,
+                                      link: host.link, quic: host.quic)
+        return hosts
+    }
+
+    /// 给「地址待解析」的发现在补真实解析。浏览结果端点只带服务名，描述文本
+    /// 里没有数字 IP（resolveIPv4 扫不到）→ 这行既不能直连，也进不了
+    /// host:port 对账去重，就是列表里的死行。起一条只为解析而设的 UDP 连接
+    /// 逼 NW 框架把 mDNS 名字解出来：就绪后读路径远端拿 IPv4，回填并重发
+    /// onChange；解析不出/超时/失败则保持原样，2s 放弃。探针不发送任何
+    /// 应用层数据，对被控端零打扰。跑在本类私有队列上。
+    private func resolveMissing(_ host: DiscoveredHost) {
+        let key = host.id
+        guard resolvers[key] == nil, let endpoint = endpoints[key] else { return }
+        let params = NWParameters.udp
+        params.includePeerToPeer = true
+        let connection = NWConnection(to: endpoint, using: params)
+        resolvers[key] = connection
+        let timeout = DispatchWorkItem { [weak self] in
+            self?.finishResolution(key: key, ip: "", connection: connection)
+        }
+        queue.asyncAfter(deadline: .now() + Self.resolveTimeout, execute: timeout)
+        connection.stateUpdateHandler = { [weak self] (state: NWConnection.State) in
+            switch state {
+            case .ready:
+                let remote = connection.currentPath?.remoteEndpoint ?? endpoint
+                let ip = Self.resolveIPv4(remote)
+                timeout.cancel()
+                self?.finishResolution(key: key, ip: ip, connection: connection)
+            case .failed, .cancelled:
+                timeout.cancel()
+                self?.finishResolution(key: key, ip: "", connection: connection)
+            default:
+                break
+            }
+        }
+        connection.start(queue: queue)
+    }
+
+    /// 探针收尾：撤表、取消连接；拿到地址且回调仍在位时回填并重发 onChange
+    /// （HostListController 拿新地址做去重，保存行从此并成一行）。
+    private func finishResolution(key: String, ip: String, connection: NWConnection?) {
+        connection?.cancel()
+        guard resolvers[key] != nil else { return }
+        resolvers[key] = nil
+        guard !ip.isEmpty else { return }
+        lock.lock()
+        let updated = Self.merging(address: ip, forID: key, into: current)
+        guard updated != current else {
+            lock.unlock()
+            return
+        }
+        current = updated
+        let snapshot = DiscoveredHost.displayOrder(updated)
+        lock.unlock()
+        onChange?(snapshot)
+    }
+
     func stop() {
         lock.lock()
         guard browsing else { lock.unlock(); return }
         browsing = false
         lock.unlock()
         browser.cancel()
+        // 解析探针一并拆：挂起的 finishResolution 看到 resolvers 已空会自行
+        // 放弃，不会在 stop 之后改写 current。
+        queue.async { [weak self] in
+            guard let self else { return }
+            for (_, connection) in self.resolvers { connection.cancel() }
+            self.resolvers.removeAll()
+            self.endpoints.removeAll()
+        }
         lock.lock(); current = []; lock.unlock()
         onChange?([])
     }
