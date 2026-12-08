@@ -135,4 +135,19 @@ final class HostListDedupTests: XCTestCase {
         let reopened = HostStore(directory: directory)
         XCTAssertEqual(reopened.hosts.map(\.lastSeenFingerprint), ["A1B2 C3D", "BBBB 2222"])
     }
+
+/// dnssd 解析结果的择优：雷雳桥优先（与保存行对账命中的主路径），链路
+/// 本地与 0.0.0.0 不用，全不可用不编地址。
+func testAddressPickPrefersBridge() {
+    let bridge = ServiceAddressResolver.Address(ip: "192.0.2.20", ifName: "bridge0")
+    let wifi = ServiceAddressResolver.Address(ip: "198.51.100.7", ifName: "en0")
+    let linkLocal = ServiceAddressResolver.Address(ip: "169.254.223.35", ifName: "en4")
+    XCTAssertEqual(ServiceAddressResolver.pick([linkLocal, wifi, bridge]), "192.0.2.20")
+    XCTAssertEqual(ServiceAddressResolver.pick([linkLocal, wifi]), "198.51.100.7",
+                   "没有桥接口取第一条可用地址")
+    XCTAssertNil(ServiceAddressResolver.pick([linkLocal]), "只剩链路本地时不编地址")
+    XCTAssertEqual(ServiceAddressResolver.pick([ServiceAddressResolver.Address(ip: "0.0.0.0", ifName: "en0"), wifi]),
+                   "198.51.100.7", "占位 0.0.0.0 不参与")
+    XCTAssertNil(ServiceAddressResolver.pick([]))
+}
 }
