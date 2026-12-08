@@ -2,6 +2,7 @@ import XCTest
 @testable import BoltKVMCore
 import AppKit
 import Darwin
+import Metal
 
 /// T7 硬件光标同步：CursorPacket 编解码（含超大宽高/坏长度拒收）、服务端
 /// 30 Hz seed 去重、客户端 32 seed 缓存与 push/pop 决策、SessionPump 分发。
@@ -385,6 +386,29 @@ final class CursorSyncTests: XCTestCase {
         XCTAssertEqual(pushes, 1)
     }
 
+    /// T4：默认 push/pop handler 下的端到端配平，用内置 `private(set)`
+    /// pushCount/popCount 自省计数器（首次使用，不注入局部计数替身）：
+    /// 画面内 apply 恰好 push 一次；endSession pop 一次；缓存清空后
+    /// refresh 不再重推旧光标。
+    func testApplierBuiltinCountersTrackPushPopAcrossEndSession() {
+        let applier = ClientCursorApplier()
+        let fake = fakeCursor()
+        applier.cursorBuilder = { _ in fake }
+        applier.pointerContextProvider = { ClientCursorApplier.PointerContext(inVideo: true, overHUD: false) }
+
+        applier.apply(makePacket(seed: 5))
+        XCTAssertEqual(applier.pushCount, 1)
+        XCTAssertEqual(applier.popCount, 0)
+
+        applier.endSession()
+        XCTAssertEqual(applier.popCount, 1)
+
+        // provider 仍说“在画面内”，但 endSession 已清缓存 → 不重推旧光标。
+        applier.refresh()
+        XCTAssertEqual(applier.pushCount, 1)
+        XCTAssertEqual(applier.popCount, 1)
+    }
+
     // MARK: SessionPump 分发
 
     /// `.cursor` 经 pump 解码后回调 onCursor，载荷逐字段一致。
@@ -497,5 +521,33 @@ final class CursorSyncTests: XCTestCase {
         let (header, payload) = try peer.recvFrame()
         XCTAssertEqual(header.type, .cursor)
         XCTAssertEqual(CursorPacket.decode(payload), pkt)
+    }
+
+    // MARK: T4 主动断连还原光标（ClientSession.disconnect）
+
+    /// 全仓首个构造 Renderer 的测试（真 Metal device：MTKView + 运行时
+    /// shader 编译；拿不到 device 直接失败，不用替身）：未连接会话上把
+    /// 远端光标 push 上去再 disconnect——主动断开路径走不到 finish(gen:)，
+    /// disconnect 本体必须显式 endSession，否则指针卡死在远端光标。
+    /// disconnect 全链 nil 守卫，未连接会话上安全。
+    func testDisconnectRestoresCursorOnUnconnectedSession() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            return XCTFail("测试机拿不到 Metal device：本测试需要真实 Renderer，禁止替身")
+        }
+        let renderer = try Renderer(device: device)
+        let session = ClientSession(renderer: renderer)
+        let fake = fakeCursor()
+        session.cursorApplier.cursorBuilder = { _ in fake }
+        session.cursorApplier.pointerContextProvider = {
+            ClientCursorApplier.PointerContext(inVideo: true, overHUD: false)
+        }
+
+        session.cursorApplier.apply(makePacket(seed: 9))
+        XCTAssertEqual(session.cursorApplier.pushCount, 1, "前提：远端光标已 push")
+        XCTAssertEqual(session.cursorApplier.popCount, 0)
+
+        session.disconnect(pauseRemoteMedia: false)
+        XCTAssertEqual(session.cursorApplier.popCount, 1,
+                       "主动断开必须在 disconnect 本体还原本地光标")
     }
 }

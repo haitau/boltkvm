@@ -299,9 +299,12 @@ final class ClientCursorApplier {
 
     /// 指针上下文来源（ClientController 注入）。缺省视为画面外（还原箭头）。
     var pointerContextProvider: (() -> PointerContext)?
-    /// 包 → NSCursor；push/pop 可注入，测试据此断言重建次数与光标栈行为。
+    /// 包 → NSCursor；可注入，测试据此断言重建次数。
     var cursorBuilder: (CursorPacket) -> NSCursor? = ClientCursorApplier.makeCursor
-    var pushHandler: (NSCursor) -> Void = { $0.set() }
+    /// 远端光标上屏与还原的落点，默认走 NSCursor 的 push/pop 栈语义，与
+    /// popHandler = { NSCursor.pop() } 严格配对。.set() 不入栈：配 pop()
+    /// 既还原不了远端光标，还可能误弹 AppKit 自己的光标栈。
+    var pushHandler: (NSCursor) -> Void = { $0.push() }
     var popHandler: () -> Void = { NSCursor.pop() }
 
     // 测试自省。

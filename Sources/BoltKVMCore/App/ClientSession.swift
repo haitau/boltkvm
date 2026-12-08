@@ -474,6 +474,11 @@ final class ClientSession: @unchecked Sendable {
         }
         decoder?.report()
         decoder = nil
+        // 主动断开（关窗/切主机/shutdown、connect 复用会话前）走不到
+        // finish(gen:)：连接 task 已被 cancel，恢复循在代际检查处直接
+        // return，每轮 teardown 里的 endSession 对这条路径不可达。这里
+        // 显式 pop 远端光标并清空 seed 缓存，把指针还给本地 UI。
+        cursorApplier.endSession()
         // Presentation is a separate leg from decoding: report it too, otherwise
         // "connected, frames arriving" can hide a black window.
         renderer.report()
