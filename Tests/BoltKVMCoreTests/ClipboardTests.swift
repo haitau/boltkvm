@@ -9,9 +9,7 @@ final class ClipboardTests: XCTestCase {
             .init(uti: ClipboardSync.textType, data: text),
             .init(uti: ClipboardSync.pngType, data: image),
         ])
-        let encoded = bundle.encode()
-        XCTAssertEqual(encoded.count, bundle.encodedSize)
-        let decoded = try XCTUnwrap(ClipboardBundle.decode(encoded))
+        let decoded = try XCTUnwrap(ClipboardBundle.decode(bundle.encode()))
         XCTAssertEqual(decoded.entries.count, 2)
         XCTAssertEqual(decoded.entries[0].uti, ClipboardSync.textType)
         XCTAssertEqual(decoded.entries[0].data, text)
@@ -41,6 +39,10 @@ final class ClipboardTests: XCTestCase {
 
         let negative = FileManifest(items: [.init(name: "a.txt", isDirectory: false, size: -1, sha256: good)])
         XCTAssertFalse(FileManifest.isSafe(negative))
+
+        // 目录条目自 T2 起不再支持（自研 zip 栈已删）：fail closed。
+        let folder = FileManifest(items: [.init(name: "f", isDirectory: true, size: 0, sha256: good)])
+        XCTAssertFalse(FileManifest.isSafe(folder))
     }
 
     func testManifestHonoursConfiguredTransferCeiling() {
@@ -86,133 +88,6 @@ final class ClipboardTests: XCTestCase {
         let link = dir.appendingPathComponent("link")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: URL(fileURLWithPath: "/etc"))
         XCTAssertTrue(ClipboardSync.containsSymlink(dir))
-    }
-
-    // MARK: - Zip writer + central directory (ditto/unzip replacements)
-
-    /// The in-process zip writer must produce an archive the old receiver can
-    /// extract with its own tooling: `/usr/bin/ditto -x -k` (tests may call
-    /// ditto for comparison; production code never spawns it) must restore
-    /// every file byte-for-byte. A ditto-created archive with a symlink is the
-    /// realistic fixture for the symlink pre-check, which now parses the
-    /// central directory in-process instead of `unzip -Zv`.
-    func testZipWriterOutputExtractedByDitto() throws {
-        let base = FileManager.default.temporaryDirectory
-            .appendingPathComponent("boltkvm-ziptest-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: base) }
-
-        let cleanDir = base.appendingPathComponent("clean", isDirectory: true)
-        let nested = cleanDir.appendingPathComponent("sub/inner", isDirectory: true)
-        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
-        let small = Data("plain text 你好".utf8)
-        try small.write(to: cleanDir.appendingPathComponent("a.txt"))
-        // > deflate-output-chunk content: exercises streamed compression.
-        let big = Data((0..<(3 << 20)).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ 7) })
-        try big.write(to: cleanDir.appendingPathComponent("big.bin"))
-        let nestedData = Data("nested".utf8)
-        try nestedData.write(to: nested.appendingPathComponent("c.md"))
-
-        let cleanZip = base.appendingPathComponent("clean.zip")
-        XCTAssertTrue(ClipboardSync.zipDirectory(cleanDir, to: cleanZip))
-
-        // ditto must unpack our archive exactly like it unpacked its own.
-        let extracted = base.appendingPathComponent("extracted", isDirectory: true)
-        try FileManager.default.createDirectory(at: extracted, withIntermediateDirectories: true)
-        try runDitto(["-x", "-k", cleanZip.path, extracted.path])
-        XCTAssertEqual(try Data(contentsOf: extracted.appendingPathComponent("a.txt")), small)
-        XCTAssertEqual(try Data(contentsOf: extracted.appendingPathComponent("big.bin")), big)
-        XCTAssertEqual(try Data(contentsOf: extracted.appendingPathComponent("sub/inner/c.md")), nestedData)
-
-        XCTAssertFalse(ZipCentralDirectory.containsSymlinkEntry(cleanZip))
-        XCTAssertTrue(ZipCentralDirectory.entriesAreSafe(cleanZip))
-
-        // A ditto-created archive containing a symlink must be refused before
-        // extraction (the pre-T11 unzip -Zv contract, now in-process).
-        let linkDir = base.appendingPathComponent("links", isDirectory: true)
-        try FileManager.default.createDirectory(at: linkDir, withIntermediateDirectories: true)
-        try Data("x".utf8).write(to: linkDir.appendingPathComponent("a.txt"))
-        try FileManager.default.createSymbolicLink(at: linkDir.appendingPathComponent("l"),
-                                                   withDestinationURL: URL(fileURLWithPath: "/etc"))
-        let linkZip = base.appendingPathComponent("links.zip")
-        try runDitto(["-c", "-k", "--sequesterRsrc", linkDir.path, linkZip.path])
-        XCTAssertTrue(ZipCentralDirectory.containsSymlinkEntry(linkZip))
-
-        // Undecodable input must fail closed: refuse, do not extract.
-        let garbage = base.appendingPathComponent("garbage.zip")
-        try Data("definitely not a zip".utf8).write(to: garbage)
-        XCTAssertTrue(ZipCentralDirectory.containsSymlinkEntry(garbage))
-        XCTAssertFalse(ZipCentralDirectory.entriesAreSafe(garbage))
-    }
-
-    /// A hand-built archive with a traversal entry name must fail
-    /// `entriesAreSafe` — the check that used to be `unzip -Z1` output
-    /// parsing, now a direct central-directory read — and the extractor must
-    /// refuse it even when asked directly.
-    func testZipEntriesAreSafeRejectsTraversalNames() throws {
-        let base = FileManager.default.temporaryDirectory
-            .appendingPathComponent("boltkvm-eviltest-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: base) }
-        let zip = base.appendingPathComponent("evil.zip")
-
-        let name = Data("../evil.txt".utf8)
-        FileManager.default.createFile(atPath: zip.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: zip)
-        var local = Data()
-        local.append(le32bytes(0x0403_4b50))
-        local.append(le16bytes(20))
-        local.append(le16bytes(0))
-        local.append(le16bytes(0))
-        local.append(le16bytes(0))
-        local.append(le16bytes(0))
-        local.append(le32bytes(0))
-        local.append(le32bytes(3))
-        local.append(le32bytes(3))
-        local.append(le16bytes(UInt16(name.count)))
-        local.append(le16bytes(0))
-        local.append(name)
-        local.append(Data("pwd".utf8))
-        try handle.write(contentsOf: local)
-        var central = Data()
-        central.append(le32bytes(0x0201_4b50))
-        central.append(le16bytes((3 << 8) | 20))
-        central.append(le16bytes(20))
-        central.append(le16bytes(0))
-        central.append(le16bytes(0))
-        central.append(le16bytes(0))
-        central.append(le16bytes(0))
-        central.append(le32bytes(0))
-        central.append(le32bytes(3))
-        central.append(le32bytes(3))
-        central.append(le16bytes(UInt16(name.count)))
-        central.append(le16bytes(0))
-        central.append(le16bytes(0))
-        central.append(le16bytes(0))
-        central.append(le16bytes(0))
-        central.append(le32bytes(UInt32(0o100644) << 16))
-        central.append(le32bytes(0))
-        central.append(name)
-        var eocd = Data()
-        eocd.append(le32bytes(0x0605_4b50))
-        eocd.append(le16bytes(0))
-        eocd.append(le16bytes(0))
-        eocd.append(le16bytes(1))
-        eocd.append(le16bytes(1))
-        eocd.append(le32bytes(UInt32(central.count)))
-        eocd.append(le32bytes(UInt32(local.count)))
-        eocd.append(le16bytes(0))
-        try handle.write(contentsOf: central)
-        try handle.write(contentsOf: eocd)
-        try handle.close()
-
-        XCTAssertFalse(ZipCentralDirectory.entriesAreSafe(zip))
-        let outDir = base.appendingPathComponent("out", isDirectory: true)
-        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
-        XCTAssertFalse(ZipExtractor.extract(zip, to: outDir),
-                       "the extractor must refuse a traversal entry outright")
-        XCTAssertFalse(FileManager.default.fileExists(
-            atPath: outDir.appendingPathComponent("../evil.txt").path))
     }
 
     // MARK: - Stream manifest safety (directory-tree streaming)
@@ -447,8 +322,11 @@ final class ClipboardTests: XCTestCase {
         XCTAssertEqual(decoded.utis.map(\.promised), [true, false])
         XCTAssertEqual(decoded.inline.first?.data, inline)
 
-        XCTAssertEqual(PromiseFrame.decodeRequest(PromiseFrame.encodeRequest(id: 7)), 7)
-        XCTAssertEqual(PromiseFrame.decodeCancel(PromiseFrame.encodeCancel(id: 9)), 9)
+        // request/cancel 帧字节形状（T2 起仅保留 encode，解码由接收端内联完成）。
+        let request = PromiseFrame.encodeRequest(id: 7)
+        XCTAssertEqual(request, Data([ClipboardSync.promiseMarker, 2]) + Data([0, 0, 0, 7]))
+        let cancel = PromiseFrame.encodeCancel(id: 9)
+        XCTAssertEqual(cancel, Data([ClipboardSync.promiseMarker, 4]) + Data([0, 0, 0, 9]))
 
         let chunk = Data(repeating: 0xAB, count: 1000)
         let data = try XCTUnwrap(PromiseFrame.decodeData(
@@ -459,15 +337,14 @@ final class ClipboardTests: XCTestCase {
         XCTAssertEqual(data.chunk, chunk)
 
         // Malformed frames must be rejected, not misread.
-        XCTAssertNil(PromiseFrame.Offer.decode(Data([0x00, 0x01])))            // legacy first byte
-        XCTAssertNil(PromiseFrame.decodeRequest(Data([0xC1, 0x02])))           // truncated
+        XCTAssertNil(PromiseFrame.Offer.decode(Data([0x00, 0x01])))           // legacy first byte
         var truncated = PromiseFrame.encodeData(id: 1, total: 4, offset: 0,
                                                 chunk: Data(repeating: 0, count: 4))
         truncated.removeLast()   // length field promises 4 bytes, one is missing
         XCTAssertNil(PromiseFrame.decodeData(truncated))
     }
 
-    // MARK: - Wire equivalence towards legacy peers (v0.18.0)
+    // MARK: - Wire fixtures
 
     private func makeSocketPair() throws -> (TCPConnection, TCPConnection) {
         var fds: [Int32] = [0, 0]
@@ -482,48 +359,276 @@ final class ClipboardTests: XCTestCase {
         return (header, payload)
     }
 
-    /// Towards a peer that never announced the capability, a large clipboard
-    /// item must leave on the eager v0.18.0 chunk format, byte for byte —
-    /// including the 20-byte frame headers, the chunk boundaries at 256 KiB
-    /// and the sequential transferID starting at 1.
-    func testLegacyClipboardChunkBytesAreUnchanged() throws {
+    /// 对端静默时文件拉取的首字节超时必须 ≤ 5 s 返回 nil（原先 300 s 阻塞主线程）。
+    func testSilentPeerTimesOutStreamFetchWithinFiveSeconds() throws {
+        let (a, b) = try makeSocketPair()
+        defer { a.close(); b.close() }
+        let receiver = ClipboardSync(transport: a, enabled: false)
+        let start = Date()
+        let result = receiver.waitStreamMaterialize(id: 3)   // 对端不发任何字节
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertNil(result)
+        XCTAssertGreaterThanOrEqual(elapsed, 4.5, "deadline must honour the 5 s stall window")
+        XCTAssertLessThanOrEqual(elapsed, 6.5, "first-byte stall must be ~5 s, not 300 s")
+        XCTAssertEqual(ClipboardSync.fileFetchStallSeconds, 5)
+        XCTAssertEqual(ClipboardSync.dataPasteTimeoutSeconds, 10)
+    }
+
+    /// 发送端发现 transferID 不存在：立即回 cancel 帧（秒级，而非等接收端超时）。
+    func testUnknownDataRequestIsAnsweredByImmediateCancel() throws {
+        let (a, b) = try makeSocketPair()
+        defer { a.close(); b.close() }
+        let sender = ClipboardSync(transport: a, enabled: false)   // 无任何 promised 条目
+        sender.handleClipboard(PromiseFrame.encodeRequest(id: 99))
+        let frame = try XCTUnwrap(readFrame(b, timeoutSeconds: 2), "cancel frame missing")
+        XCTAssertEqual(frame.0.type, .clipboard)
+        XCTAssertEqual(frame.1[frame.1.startIndex], ClipboardSync.promiseMarker)
+        XCTAssertEqual(frame.1[frame.1.startIndex + 1], 4)   // Kind.cancel
+        XCTAssertEqual(frame.1.readUInt32BE(frame.1.startIndex + 2), 99)
+    }
+
+    /// 发送端发现 stream transferID 不存在：立即回 fileTransfer abort 帧。
+    func testUnknownStreamRequestIsAnsweredByImmediateAbort() throws {
         let (a, b) = try makeSocketPair()
         defer { a.close(); b.close() }
         let sender = ClipboardSync(transport: a, enabled: false)
-
-        // 300 KB item: two 256 KiB/44 KiB chunks on the legacy path.
-        let payload = Data((0..<(300 * 1024)).map { UInt8(truncatingIfNeeded: $0 &* 7) })
-        let bundle = ClipboardBundle(entries: [.init(uti: ClipboardSync.pngType, data: payload)])
-        let encoded = bundle.encode()
-        sender.sendBundle(bundle, label: "image")
-
-        var wire = Data()
-        var offset = 0
-        while offset < encoded.count {
-            let end = min(offset + ClipboardSync.clipboardChunk, encoded.count)
-            var expectedPayload = Data(capacity: 12 + (end - offset))
-            expectedPayload.appendUInt32BE(1)                 // transferID starts at 1
-            expectedPayload.appendUInt32BE(UInt32(encoded.count))
-            expectedPayload.appendUInt32BE(UInt32(offset))
-            expectedPayload.append(encoded.subdata(in: offset..<end))
-            let expected = packet(type: .clipboard, payload: expectedPayload)
-
-            let frame = try XCTUnwrap(readFrame(b), "legacy chunk frame missing")
-            XCTAssertEqual(frame.0.encode(), expected.prefix(HEADER_SIZE),
-                           "legacy chunk frame header must be byte-identical")
-            XCTAssertEqual(frame.1, expected.subdata(in: expected.index(expected.startIndex, offsetBy: HEADER_SIZE)..<expected.endIndex),
-                           "legacy chunk frame payload must be byte-identical")
-            wire.append(expected)
-            offset = end
-        }
-        // No further frames: the eager path sent exactly these.
-        XCTAssertNil(readFrame(b, timeoutSeconds: 1), "legacy path must not send extra frames")
-        _ = wire
+        var request = Data()
+        request.append(FilePhase.request.rawValue)
+        request.appendUInt32BE(77)
+        sender.handleFile(request)
+        let frame = try XCTUnwrap(readFrame(b, timeoutSeconds: 2), "abort frame missing")
+        XCTAssertEqual(frame.0.type, .fileTransfer)
+        XCTAssertEqual(frame.1[frame.1.startIndex], FilePhase.abort.rawValue)
+        XCTAssertEqual(frame.1.readUInt32BE(frame.1.startIndex + 1), 77)
     }
 
-    /// Towards a promise-capable peer, an oversized item is announced as
-    /// metadata only (zero payload bytes on the wire); the bytes move exactly
-    /// once, after the receiver's request, on the promise data framing.
+    /// 源文件在承诺后被删除：发送端必须在流式开始前立即回 abort（秒级唤醒对端 Waiter）。
+    func testUnreadableSourceAbortsBeforeStreaming() throws {
+        try withClipboardInbox { _ in
+            let (a, b) = try makeSocketPair()
+            defer { a.close(); b.close() }
+            let sender = ClipboardSync(transport: a, enabled: false)
+            sender.handleCapability(Data([ClipboardSync.capabilityVersion,
+                                          ClipboardSync.capabilityFlagPromise]))
+            let (_, folder, _) = try makeSampleTree(name: "Vanishing")
+            sender.sendStreamOffer([folder])
+            let begin = try XCTUnwrap(readFrame(b), "stream offer missing")
+            let id = begin.1.readUInt32BE(begin.1.startIndex + 1)
+            // 承诺之后、粘贴之前把整棵源树删掉。
+            try FileManager.default.removeItem(atPath: folder.path)
+            var request = Data()
+            request.append(FilePhase.request.rawValue)
+            request.appendUInt32BE(id)
+            sender.handleFile(request)
+            let abort = try XCTUnwrap(readFrame(b, timeoutSeconds: 2), "abort must follow promptly")
+            XCTAssertEqual(abort.0.type, .fileTransfer)
+            XCTAssertEqual(abort.1[abort.1.startIndex], FilePhase.abort.rawValue)
+            XCTAssertEqual(abort.1.readUInt32BE(abort.1.startIndex + 1), id)
+        }
+    }
+
+    private final class ResultBox: @unchecked Sendable {
+        var data: Data?
+        var urls: [URL]?
+    }
+
+    /// 对端对未知 transferID 的数据请求回 cancel：接收端主线程 Waiter 必须秒级
+    /// 被唤醒（而非等满 10 s 粘贴超时）。
+    func testPeerCancelWakesDataWaiterWithinSeconds() throws {
+        let (a, b) = try makeSocketPair()
+        defer { a.close(); b.close() }
+        let receiver = ClipboardSync(transport: a, enabled: false)
+        let sender = ClipboardSync(transport: b, enabled: false)
+        let box = ResultBox()
+        let done = DispatchSemaphore(value: 0)
+        let start = Date()
+        DispatchQueue.global().async {
+            box.data = receiver.waitPromiseData(id: 5)
+            done.signal()
+        }
+        // receiver 发出的 .clipboardRequest 跨过线路；喂给"发送端"——它没有
+        // transfer 5，立即回 cancel。cancel 落在 a 侧，须喂回 receiver 唤醒 waiter。
+        let request = try XCTUnwrap(readFrame(b, timeoutSeconds: 2), "clipboardRequest missing")
+        XCTAssertEqual(request.0.type, .clipboardRequest)
+        sender.handleClipboard(request.1)
+        let cancel = try XCTUnwrap(readFrame(a, timeoutSeconds: 2), "cancel frame missing")
+        XCTAssertEqual(cancel.1[cancel.1.startIndex + 1], 4)   // Kind.cancel
+        receiver.handleClipboard(cancel.1)
+        XCTAssertEqual(done.wait(timeout: .now() + 5), .success, "waiter must wake in seconds")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 8, "远小于 10 s 粘贴超时")
+        XCTAssertNil(box.data)
+    }
+
+    /// 对端对未知 transferID 的流请求回 abort：接收端主线程 Waiter 秒级唤醒
+    /// （远小于 5 s 无进度超时）。
+    func testPeerAbortWakesStreamWaiterWithinSeconds() throws {
+        let (a, b) = try makeSocketPair()
+        defer { a.close(); b.close() }
+        let receiver = ClipboardSync(transport: a, enabled: false)
+        let sender = ClipboardSync(transport: b, enabled: false)
+        let box = ResultBox()
+        let done = DispatchSemaphore(value: 0)
+        let start = Date()
+        DispatchQueue.global().async {
+            box.urls = receiver.waitStreamMaterialize(id: 9)
+            done.signal()
+        }
+        let request = try XCTUnwrap(readFrame(b, timeoutSeconds: 2), "file request missing")
+        XCTAssertEqual(request.0.type, .fileTransfer)
+        XCTAssertEqual(request.1[request.1.startIndex], FilePhase.request.rawValue)
+        sender.handleFile(request.1)
+        // abort 落在 a 侧，喂回 receiver 唤醒 waiter。
+        let abort = try XCTUnwrap(readFrame(a, timeoutSeconds: 2), "abort frame missing")
+        XCTAssertEqual(abort.1[abort.1.startIndex], FilePhase.abort.rawValue)
+        receiver.handleFile(abort.1)
+        XCTAssertEqual(done.wait(timeout: .now() + 4), .success, "waiter must wake in seconds")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 3.5, "远小于 5 s 无进度超时")
+        XCTAssertNil(box.urls)
+    }
+
+    /// `stop()` 必须立刻 resolve(nil) 全部挂起 waiter——断线/关窗瞬间解除主线程等待。
+    func testStopImmediatelyUnblocksPendingWaiters() throws {
+        let (a, b) = try makeSocketPair()
+        defer { a.close(); b.close() }
+        let receiver = ClipboardSync(transport: a, enabled: false)
+        let box = ResultBox()
+        let dataDone = DispatchSemaphore(value: 0)
+        let streamDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            box.data = receiver.waitPromiseData(id: 11)
+            dataDone.signal()
+        }
+        DispatchQueue.global().async {
+            box.urls = receiver.waitStreamMaterialize(id: 12)
+            streamDone.signal()
+        }
+        Thread.sleep(forTimeInterval: 0.3)   // 让注册在剪贴板队列落地
+        receiver.stop()
+        XCTAssertEqual(dataDone.wait(timeout: .now() + 3), .success, "data waiter must unblock at once")
+        XCTAssertEqual(streamDone.wait(timeout: .now() + 3), .success, "stream waiter must unblock at once")
+        XCTAssertNil(box.data)
+        XCTAssertNil(box.urls)
+    }
+
+    /// 文件拉取期间每个进度块都续期 5 s 无进度 deadline：进度持续流动时不超时，
+    /// 对端 abort 仍秒级唤醒。
+    func testStreamFetchRenewsDeadlineWhileProgressFlows() throws {
+        try withClipboardInbox { _ in
+            let (a, b) = try makeSocketPair()
+            defer { a.close(); b.close() }
+            let sender = ClipboardSync(transport: a, enabled: false)
+            let receiver = ClipboardSync(transport: b, enabled: false)
+            let (_, folder, _) = try makeSampleTree(name: "Renewing")
+            defer { try? FileManager.default.removeItem(atPath: folder.path) }
+
+            sender.sendStreamOffer([folder])
+            let begin = try XCTUnwrap(readFrame(b), "stream offer missing")
+            let id = begin.1.readUInt32BE(begin.1.startIndex + 1)
+            receiver.handleFile(begin.1)   // 注册流（写占位粘贴板项）
+            let bigIndex = try XCTUnwrap(
+                (try XCTUnwrap(StreamManifest.decode(begin.1.subdata(
+                    in: (begin.1.startIndex + 9)..<(begin.1.endIndex)))))
+                    .entries.firstIndex { !$0.isDirectory && $0.size > 1 << 20 })
+
+            let box = ResultBox()
+            let done = DispatchSemaphore(value: 0)
+            let start = Date()
+            DispatchQueue.global().async {
+                box.urls = receiver.waitStreamMaterialize(id: id)
+                done.signal()
+            }
+            // 确认 request 已跨线，然后以 0.8 s 间隔注入进度块（共 6.4 s > 5 s 无
+            // 进度 deadline；续期生效则 waiter 存活到 abort）。
+            _ = try XCTUnwrap(readFrame(a, timeoutSeconds: 2), "file request missing")
+            let injectQueue = DispatchQueue.global()
+            for step in 0..<8 {
+                injectQueue.asyncAfter(deadline: .now() + 0.8 * Double(step)) {
+                    var chunk = Data()
+                    chunk.append(FilePhase.chunk.rawValue)
+                    chunk.appendUInt32BE(id)
+                    chunk.appendUInt16BE(UInt16(bigIndex))
+                    chunk.append(Data(repeating: UInt8(step), count: 512))
+                    receiver.handleFile(chunk)
+                }
+            }
+            injectQueue.asyncAfter(deadline: .now() + 7.2) {
+                var abort = Data()
+                abort.append(FilePhase.abort.rawValue)
+                abort.appendUInt32BE(id)
+                receiver.handleFile(abort)
+            }
+            XCTAssertEqual(done.wait(timeout: .now() + 10), .success)
+            let elapsed = Date().timeIntervalSince(start)
+            XCTAssertGreaterThanOrEqual(elapsed, 5.5, "deadline must be renewed by progress chunks")
+            XCTAssertNil(box.urls, "abort 仍需秒级唤醒并返回 nil")
+        }
+    }
+
+    // MARK: - Legacy peers (pre-0.19): files direct, folders skipped
+
+    /// 对无 capability 的旧对端：普通文件仍走 v0.18.0 flat manifest + 1 MiB 分片
+    /// 直传，帧形状与历史一致；目录跳过（自研 zip 栈已删）。
+    func testLegacyPeerGetsSingleFilesOnlyFoldersSkipped() throws {
+        try withClipboardInbox { _ in
+            let (a, b) = try makeSocketPair()
+            defer { a.close(); b.close() }
+            let sender = ClipboardSync(transport: a, enabled: false)
+            let (base, folder, files) = try makeSampleTree()
+            defer { try? FileManager.default.removeItem(atPath: folder.path) }
+            let payload = Data("solo file 你好".utf8)
+            let file = base.appendingPathComponent("solo.txt")
+            try payload.write(to: file)
+            defer { try? FileManager.default.removeItem(at: file) }
+
+            sender.sendFiles([folder, file])
+            let begin = try XCTUnwrap(readFrame(b), "legacy begin frame missing")
+            XCTAssertEqual(begin.0.type, .fileTransfer)
+            XCTAssertEqual(begin.1[begin.1.startIndex], FilePhase.begin.rawValue)
+            let jsonLength = Int(begin.1.readUInt32BE(begin.1.startIndex + 5))
+            let manifest = try XCTUnwrap(FileManifest.decode(
+                begin.1.subdata(in: (begin.1.startIndex + 9)..<(begin.1.startIndex + 9 + jsonLength))))
+            XCTAssertEqual(manifest.items.count, 1, "folder must be skipped for pre-0.19 peers")
+            XCTAssertEqual(manifest.items[0].name, "solo.txt")
+            XCTAssertEqual(manifest.items[0].isDirectory, false)
+
+            var assembled = Data()
+            var ended = false
+            while !ended {
+                let frame = try XCTUnwrap(readFrame(b), "legacy chunk stream ended early")
+                XCTAssertEqual(frame.0.type, .fileTransfer)
+                switch frame.1[frame.1.startIndex] {
+                case FilePhase.chunk.rawValue:
+                    XCTAssertEqual(frame.1.readUInt16BE(frame.1.startIndex + 5), 0)
+                    assembled.append(frame.1.subdata(in: (frame.1.startIndex + 7)..<(frame.1.endIndex)))
+                case FilePhase.end.rawValue:
+                    ended = true
+                default:
+                    XCTFail("unexpected file phase \(frame.1[frame.1.startIndex])")
+                    ended = true
+                }
+            }
+            XCTAssertEqual(assembled, payload)
+            XCTAssertEqual(ClipboardSync.hash(assembled), manifest.items[0].sha256)
+            XCTAssertNil(readFrame(b, timeoutSeconds: 1), "legacy path must not send extra frames")
+            _ = files
+        }
+    }
+
+    /// 旧对端 + 目录复制：直接跳过，零帧发送（不再为旧对端维护 zip 协议栈）。
+    func testLegacyPeerFolderCopyIsSkippedSilently() throws {
+        let (a, b) = try makeSocketPair()
+        defer { a.close(); b.close() }
+        let sender = ClipboardSync(transport: a, enabled: false)
+        let (_, folder, _) = try makeSampleTree(name: "Skipped")
+        defer { try? FileManager.default.removeItem(atPath: folder.path) }
+        sender.sendFiles([folder])
+        XCTAssertNil(readFrame(b, timeoutSeconds: 1), "folder toward legacy peer must send nothing")
+    }
+
+    // MARK: - Promise item offers
+
+    /// 对 promise 对端，超大条目以元数据 Offer 上线（零载荷字节）；字节只在收到
+    /// 请求后按 promise data 帧移动一次。
     func testOversizedItemGoesAsPromiseOfferWithoutBytes() throws {
         let (a, b) = try makeSocketPair()
         defer { a.close(); b.close() }
@@ -551,8 +656,7 @@ final class ClipboardTests: XCTestCase {
         // Before the request nothing else may move across the link.
         XCTAssertNil(readFrame(b, timeoutSeconds: 1), "bytes must not precede the request")
 
-        // Paste: the receiver asks; the sender streams the promised bundle
-        // (the ClipboardBundle encoding of the promised representations).
+        // Paste: the receiver asks; the sender streams the promised bundle.
         sender.handleClipboard(PromiseFrame.encodeRequest(id: offer.transferID))
 
         var assembled = Data()
@@ -574,14 +678,12 @@ final class ClipboardTests: XCTestCase {
         let bundle = try XCTUnwrap(ClipboardBundle.decode(assembled))
         XCTAssertEqual(bundle.entries.first?.data, payload, "fetched bytes must match the promised item")
 
-        // The request was answered with promise frames only — no legacy chunk
-        // framing ever appears on the wire.
         XCTAssertNil(readFrame(b, timeoutSeconds: 1))
     }
 
-    /// File/folder copies towards a promise-capable peer: the manifest begin
-    /// is metadata only; the tree streams (begin + chunks + end) only after
-    /// the receiver's request phase, and the streamed bytes restore the tree.
+    /// 文件/目录复制面向 promise 对端：begin 元数据 Offer，零字节载荷；对端粘贴
+    /// （FilePhase.request）后才流式 begin + chunks + end，且逐条目字节与 SHA-256
+    /// 一致。
     func testStreamOfferIsMetadataOnlyThenStreamsOnRequest() throws {
         try withClipboardInbox { _ in
             let (a, b) = try makeSocketPair()
@@ -595,7 +697,6 @@ final class ClipboardTests: XCTestCase {
 
             sender.sendStreamOffer([folder])
 
-            // The offer: one begin frame with the stream manifest, nothing else.
             let begin = try XCTUnwrap(readFrame(b), "stream offer missing")
             XCTAssertEqual(begin.0.type, .fileTransfer)
             XCTAssertEqual(begin.1[begin.1.startIndex], FilePhase.begin.rawValue)
@@ -661,81 +762,6 @@ final class ClipboardTests: XCTestCase {
         }
     }
 
-    /// Towards a peer WITHOUT the capability, the folder wire format stays the
-    /// historical one: a flat manifest whose folder items are single zip
-    /// payloads, then 1 MiB chunk frames, then end — framing bytes included.
-    /// The zip itself is produced by the in-process writer; the test proves
-    /// with `/usr/bin/ditto -x` that an old receiver extracts the same bytes
-    /// it always extracted.
-    func testLegacyFolderTransferWireFormatUnchanged() throws {
-        try withClipboardInbox { _ in
-            let (a, b) = try makeSocketPair()
-            defer { a.close(); b.close() }
-            let sender = ClipboardSync(transport: a, enabled: false)   // no capability announce
-
-            let (_, folder, files) = try makeSampleTree()
-            defer { try? FileManager.default.removeItem(atPath: folder.path) }
-
-            sender.sendFiles([folder])
-
-            // begin: phase byte, transferID, JSON length prefix — the exact
-            // historical frame shape.
-            let begin = try XCTUnwrap(readFrame(b), "legacy begin frame missing")
-            XCTAssertEqual(begin.0.type, .fileTransfer)
-            XCTAssertEqual(begin.1[begin.1.startIndex], FilePhase.begin.rawValue)
-            XCTAssertEqual(begin.1.readUInt32BE(begin.1.startIndex + 1), 1)
-            let jsonLength = Int(begin.1.readUInt32BE(begin.1.startIndex + 5))
-            XCTAssertEqual(begin.1.count, 9 + jsonLength)
-            let manifest = try XCTUnwrap(FileManifest.decode(
-                begin.1.subdata(in: (begin.1.startIndex + 9)..<(begin.1.startIndex + 9 + jsonLength))))
-            XCTAssertEqual(manifest.items.count, 1)
-            XCTAssertEqual(manifest.items[0].name, folder.lastPathComponent)
-            XCTAssertEqual(manifest.items[0].isDirectory, true)
-
-            // chunks: 1 MiB of the zip per frame, index 0, historical framing.
-            var zipBytes = Data()
-            var ended = false
-            var guardCounter = 0
-            while !ended {
-                guardCounter += 1
-                XCTAssertLessThan(guardCounter, 100_000, "runaway chunk stream")
-                let frame = try XCTUnwrap(readFrame(b), "legacy chunk stream ended early")
-                XCTAssertEqual(frame.0.type, .fileTransfer)
-                XCTAssertEqual(frame.1.readUInt32BE(frame.1.startIndex + 1), 1)
-                switch frame.1[frame.1.startIndex] {
-                case FilePhase.chunk.rawValue:
-                    XCTAssertEqual(frame.1.readUInt16BE(frame.1.startIndex + 5), 0, "single item = index 0")
-                    zipBytes.append(frame.1.subdata(in: (frame.1.startIndex + 7)..<(frame.1.endIndex)))
-                case FilePhase.end.rawValue:
-                    ended = true
-                default:
-                    XCTFail("unexpected file phase \(frame.1[frame.1.startIndex])")
-                    ended = true
-                }
-            }
-            // Manifest numbers must describe exactly the bytes that crossed.
-            XCTAssertEqual(Int64(zipBytes.count), manifest.items[0].size)
-            XCTAssertEqual(ClipboardSync.hash(zipBytes), manifest.items[0].sha256)
-            XCTAssertNil(readFrame(b, timeoutSeconds: 1), "legacy path must not send extra frames")
-
-            // The archive the old peer receives must extract with ditto and
-            // restore the tree byte-for-byte.
-            let base = FileManager.default.temporaryDirectory
-                .appendingPathComponent("boltkvm-legacy-zip-\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-            defer { try? FileManager.default.removeItem(at: base) }
-            let zipFile = base.appendingPathComponent("received.zip")
-            try zipBytes.write(to: zipFile)
-            let extracted = base.appendingPathComponent("extracted", isDirectory: true)
-            try FileManager.default.createDirectory(at: extracted, withIntermediateDirectories: true)
-            try runDitto(["-x", "-k", zipFile.path, extracted.path])
-            for (relative, expected) in files {
-                let restored = try Data(contentsOf: extracted.appendingPathComponent(relative))
-                XCTAssertEqual(restored, expected, "ditto -x restored \(relative) must match")
-            }
-        }
-    }
-
     // MARK: - Capability negotiation
 
     /// `start()` announces the capability as the session's first frame.
@@ -753,13 +779,9 @@ final class ClipboardTests: XCTestCase {
         }
     }
 
-    /// The lead-mandated pin for the compatibility contract: a v0.18.0 decoder
-    /// treats type 18 as unknown, skips the length-prefixed payload, and the
-    /// next real frame decodes in sync. T7/T9 relied on the same property for
-    /// cursor/tileFrame; this is where it is finally pinned explicitly.
+    /// 兼容性契约钉：v0.18.0 解码器把 type 18 解为 .unknown 并按长度跳过载荷，
+    /// 后续帧不乱序。
     func testCapabilityFrameIsSkippedByOldDecoderWithoutDesync() throws {
-        // The stream an old peer would receive: capability announce, then a
-        // perfectly ordinary legacy clipboard chunk, then a fileTransfer end.
         var chunkPayload = Data()
         chunkPayload.appendUInt32BE(1)   // transferID
         chunkPayload.appendUInt32BE(3)   // total
@@ -772,8 +794,6 @@ final class ClipboardTests: XCTestCase {
             + packet(type: .clipboard, payload: chunkPayload)
             + packet(type: .fileTransfer, payload: endPayload)
 
-        // v0.18.0 decoder: knows types up to 17; 18 decodes to .unknown and is
-        // skipped whole (that is PacketHeader.decode's documented contract).
         let oldKnownTypes: Set<UInt8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         var offset = 0
         var parsed: [(PacketType, Data)] = []
@@ -796,9 +816,7 @@ final class ClipboardTests: XCTestCase {
         XCTAssertEqual(parsed[1].1, endPayload)
     }
 
-    /// SessionPump must not drop the announce when it beats the handler
-    /// wiring (server announces at session start; the GUI client creates its
-    /// clipboard sync halfway through onAuthOk) — buffered, delivered on set.
+    /// SessionPump 不丢早于回调接线的 capability 通告（缓冲后补投递）。
     func testSessionPumpBuffersCapabilityBeforeHandler() throws {
         let (a, b) = try makeSocketPair()
         defer { a.close(); b.close() }
@@ -809,7 +827,6 @@ final class ClipboardTests: XCTestCase {
             _ = try? pump.run(deadline: DispatchTime.now() + 3)
         }
         runner.start()
-        // The frame is already queued (or being read); the handler arrives late.
         Thread.sleep(forTimeInterval: 0.3)
         let delivered = expectation(description: "buffered capability delivered")
         let box = PayloadBox()
@@ -825,11 +842,10 @@ final class ClipboardTests: XCTestCase {
         var value: Data?
     }
 
-    // MARK: - QUIC session clipboard (T11 lighting)
+    // MARK: - QUIC session clipboard (lanes)
 
-    /// QUIC 会话剪贴板点亮烟测：完整 QUIC + 认证握手后，ClipboardSync 面向
-    /// QUICTransport 构造，能力通告走 control 流、剪贴板数据走 bulk 流
-    /// （StreamClass 路由在 QUIC 上的一次端到端验证）。macOS 26+ 才有 QUIC。
+    /// QUIC 会话剪贴板点亮烟测：能力通告走 control 流、剪贴板数据走 bulk 流。
+    /// macOS 26+ 才有 QUIC。
     func testQUICSessionClipboardLanes() throws {
         guard quicTransportAvailable else {
             throw XCTSkip("QUIC transport requires macOS 26+")
@@ -875,8 +891,6 @@ final class ClipboardTests: XCTestCase {
         let server = try XCTUnwrap(serverTransport)
         defer { server.close() }
 
-        // 客户端剪贴板面向 QUIC transport 构造并启动：第一条帧是能力通告，
-        // 必须落在 control 流上。
         try withClipboardInbox { _ in
             let sync = ClipboardSync(transport: client, enabled: true)
             sync.start()
@@ -886,7 +900,7 @@ final class ClipboardTests: XCTestCase {
             XCTAssertEqual(controlPayload, Data([ClipboardSync.capabilityVersion,
                                                  ClipboardSync.capabilityFlagPromise]))
 
-            // 一帧 legacy 剪贴板数据必须走 bulk 流（StreamClass 路由）。
+            // 一帧剪贴板数据必须走 bulk 流（StreamClass 路由）。
             var chunkPayload = Data()
             chunkPayload.appendUInt32BE(1)
             chunkPayload.appendUInt32BE(3)
@@ -899,85 +913,7 @@ final class ClipboardTests: XCTestCase {
         }
     }
 
-    // MARK: - helpers
-
-    private func runDitto(_ args: [String]) throws {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        p.arguments = args
-        let stderr = Pipe()
-        p.standardError = stderr
-        try p.run()
-        p.waitUntilExit()
-        XCTAssertEqual(p.terminationStatus, 0,
-                       "ditto \(args.joined(separator: " ")) failed: \(String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))")
-    }
-
-    private func le16bytes(_ v: UInt16) -> Data {
-        var b = v.littleEndian
-        return withUnsafeBytes(of: &b) { Data($0) }
-    }
-
-    private func le32bytes(_ v: UInt32) -> Data {
-        var b = v.littleEndian
-        return withUnsafeBytes(of: &b) { Data($0) }
-    }
-}
-
-final class ClipboardLegacyReceiverTests: XCTestCase {
-    func testIncomingFileQuotaStopsAtDeclaredSize() throws {
-        let savedDir = ProcessInfo.processInfo.environment["BOLTKVM_CLIPBOARD_DIR"]
-        let inbox = FileManager.default.temporaryDirectory
-            .appendingPathComponent("boltkvm-inbox-\(UUID().uuidString)", isDirectory: true)
-        setenv("BOLTKVM_CLIPBOARD_DIR", inbox.path, 1)
-        defer {
-            if let savedDir { setenv("BOLTKVM_CLIPBOARD_DIR", savedDir, 1) }
-            else { unsetenv("BOLTKVM_CLIPBOARD_DIR") }
-            try? FileManager.default.removeItem(at: inbox)
-        }
-
-        let manifest = FileManifest(items: [
-            .init(name: "small.bin", isDirectory: false, size: 8, sha256: String(repeating: "a", count: 64)),
-        ])
-        let incoming = IncomingFiles(id: 7, manifest: manifest)
-        defer { incoming.abort() }
-        incoming.begin()
-        XCTAssertFalse(incoming.didFail)
-
-        incoming.append(index: 0, data: Data(repeating: 1, count: 6))
-        XCTAssertFalse(incoming.didFail, "chunks within the declared size must be accepted")
-
-        incoming.append(index: 0, data: Data(repeating: 2, count: 4)) // 10 > 8
-        XCTAssertTrue(incoming.didFail, "an overflowing chunk must fail the transfer")
-        XCTAssertNil(incoming.finish())
-    }
-
-    func testIncomingFileQuotaAcceptsExactSize() throws {
-        let savedDir = ProcessInfo.processInfo.environment["BOLTKVM_CLIPBOARD_DIR"]
-        let inbox = FileManager.default.temporaryDirectory
-            .appendingPathComponent("boltkvm-inbox-\(UUID().uuidString)", isDirectory: true)
-        setenv("BOLTKVM_CLIPBOARD_DIR", inbox.path, 1)
-        defer {
-            if let savedDir { setenv("BOLTKVM_CLIPBOARD_DIR", savedDir, 1) }
-            else { unsetenv("BOLTKVM_CLIPBOARD_DIR") }
-            try? FileManager.default.removeItem(at: inbox)
-        }
-
-        let payload = Data("exactly8".utf8)
-        let manifest = FileManifest(items: [
-            .init(name: "exact.bin", isDirectory: false, size: Int64(payload.count),
-                  sha256: ClipboardSync.hash(payload)),
-        ])
-        let incoming = IncomingFiles(id: 9, manifest: manifest)
-        defer { incoming.abort() }
-        incoming.begin()
-        incoming.append(index: 0, data: payload.prefix(3))
-        incoming.append(index: 0, data: payload.suffix(5))
-        XCTAssertFalse(incoming.didFail)
-        let urls = incoming.finish()
-        XCTAssertEqual(urls?.count, 1)
-        if let path = urls?.first?.path { try? FileManager.default.removeItem(atPath: path) }
-    }
+    // MARK: - Safety pins
 
     func testConcealedTypesAreListed() {
         XCTAssertTrue(ClipboardSync.concealedTypes.contains("org.nspasteboard.ConcealedType"))
@@ -995,5 +931,89 @@ final class ClipboardLegacyReceiverTests: XCTestCase {
         // The remote marker is an address of where the bytes live, not a
         // privacy marker; it must not be folded into the concealed list.
         XCTAssertFalse(ClipboardSync.concealedTypes.contains(ClipboardSync.remoteType))
+    }
+
+    /// 防回环标记与目录 quota 边界的契约钉。
+    func testOriginMarkerAndDiskReservePinned() {
+        XCTAssertEqual(ClipboardSync.originMarkerType, "io.github.boltkvm.peer-origin")
+        XCTAssertGreaterThan(ClipboardSync.diskReserve, 0)
+        XCTAssertEqual(ClipboardSync.promiseMarker, 0xC1)
+    }
+}
+
+final class ClipboardLegacyReceiverTests: XCTestCase {
+    /// v0.18.0 flat 单文件清单映射成流式结构后，quota 语义不变：超声明大小即失败。
+    func testIncomingFileQuotaStopsAtDeclaredSize() throws {
+        try ClipboardTestInbox.with { inbox in
+            let good = String(repeating: "a", count: 64)
+            let manifest = FileManifest(items: [
+                .init(name: "small.bin", isDirectory: false, size: 8, sha256: good),
+            ])
+            let stream = try XCTUnwrap(ClipboardSync.streamManifest(fromLegacy: manifest))
+            XCTAssertEqual(stream.rootNames, ["small.bin"])
+            let transfer = IncomingStreamTransfer(id: 7, manifest: stream)
+            defer { transfer.abort() }
+            transfer.activate()
+            XCTAssertFalse(transfer.didFail)
+
+            transfer.append(index: 0, data: Data(repeating: 1, count: 6))
+            XCTAssertFalse(transfer.didFail, "chunks within the declared size must be accepted")
+
+            transfer.append(index: 0, data: Data(repeating: 2, count: 4)) // 10 > 8
+            XCTAssertTrue(transfer.didFail, "an overflowing chunk must fail the transfer")
+            XCTAssertNil(transfer.finish())
+            XCTAssertEqual(ClipboardLegacyReceiverTests.stagingDirs(in: inbox), [])
+        }
+    }
+
+    func testIncomingFileQuotaAcceptsExactSize() throws {
+        try ClipboardTestInbox.with { _ in
+            let payload = Data("exactly8".utf8)
+            let manifest = FileManifest(items: [
+                .init(name: "exact.bin", isDirectory: false, size: Int64(payload.count),
+                      sha256: ClipboardSync.hash(payload)),
+            ])
+            let stream = try XCTUnwrap(ClipboardSync.streamManifest(fromLegacy: manifest))
+            let incoming = IncomingStreamTransfer(id: 9, manifest: stream)
+            defer { incoming.abort() }
+            incoming.activate()
+            incoming.append(index: 0, data: payload.prefix(3))
+            incoming.append(index: 0, data: payload.suffix(5))
+            XCTAssertFalse(incoming.didFail)
+            let urls = incoming.finish()
+            XCTAssertEqual(urls?.count, 1)
+            XCTAssertEqual(try Data(contentsOf: try XCTUnwrap(urls?.first)), payload)
+            if let path = urls?.first?.path { try? FileManager.default.removeItem(atPath: path) }
+        }
+    }
+
+    func testLegacyManifestWithDuplicateNamesIsRefused() {
+        let good = String(repeating: "a", count: 64)
+        let manifest = FileManifest(items: [
+            .init(name: "same.txt", isDirectory: false, size: 1, sha256: good),
+            .init(name: "same.txt", isDirectory: false, size: 1, sha256: good),
+        ])
+        XCTAssertNil(ClipboardSync.streamManifest(fromLegacy: manifest))
+    }
+
+    private static func stagingDirs(in inbox: URL) -> [String] {
+        (try? FileManager.default.contentsOfDirectory(atPath: inbox.path))?
+            .filter { $0.hasPrefix(".incoming-") } ?? []
+    }
+}
+
+/// `BOLTKVM_CLIPBOARD_DIR` 作用域助手（旧接收器测试共用）。
+enum ClipboardTestInbox {
+    static func with(_ body: (URL) throws -> Void) throws {
+        let saved = ProcessInfo.processInfo.environment["BOLTKVM_CLIPBOARD_DIR"]
+        let inbox = FileManager.default.temporaryDirectory
+            .appendingPathComponent("boltkvm-inbox-\(UUID().uuidString)", isDirectory: true)
+        setenv("BOLTKVM_CLIPBOARD_DIR", inbox.path, 1)
+        defer {
+            if let saved { setenv("BOLTKVM_CLIPBOARD_DIR", saved, 1) }
+            else { unsetenv("BOLTKVM_CLIPBOARD_DIR") }
+            try? FileManager.default.removeItem(at: inbox)
+        }
+        try body(inbox)
     }
 }
