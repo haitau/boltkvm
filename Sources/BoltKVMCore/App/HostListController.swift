@@ -78,9 +78,11 @@ final class HostListController: NSWindowController, NSTableViewDataSource, NSTab
     }
 
     /// 本会话被「删除」按掉的发现行。发现行不是保存数据（存储里没有它），
-    /// 删除只能是「不再展示」：键取 名字|指纹|端口——地址解析前后键不变，
-    /// 不会刚按掉就被解析回填又冒出来。下次打开列表若它还在广播且没能并进
-    /// 保存行（见 isSameMachine）会再出现；真正消灭重复行靠对账，不靠这里。
+    /// 删除只能是「不再展示」：键取 名字|指纹——地址解析（host 从空到有 IP）
+    /// 与 SRV 端口回填（7474→7475 之类）都不改键，不会刚按掉就被解析回填又
+    /// 冒出来；dnssd 对同名服务自动改名，实际不会撞键。下次打开列表若它还在
+    /// 广播且没能并进保存行（见 isSameMachine）会再出现；真正消灭重复行靠
+    /// 对账，不靠这里。
     private var dismissedDiscoveries: Set<String> = []
 
     private func rebuildRows() {
@@ -100,9 +102,11 @@ final class HostListController: NSWindowController, NSTableViewDataSource, NSTab
         rows = r
     }
 
-    /// 发现行删除/对账共用的稳定身份键：地址解析（host 从空到有 IP）不影响它。
+    /// 发现行删除/对账共用的稳定身份键：只取 名字|指纹。地址解析（host 从空
+    /// 到有 IP）会变，不附；SRV 端口回填（7474→7475 之类）会变，也不附。
+    /// 名字由 dnssd 保证唯一（同名服务自动改名）。
     static func dismissalKey(_ d: DiscoveredHost) -> String {
-        "\(d.name)|\(d.fingerprintPrefix)|\(d.port)"
+        "\(d.name)|\(d.fingerprintPrefix)"
     }
 
     /// 发现行与保存行是否同一台机器。判据两条，任一成立即同机：

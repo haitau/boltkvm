@@ -58,34 +58,69 @@ final class HostListDedupTests: XCTestCase {
         let pending = nearby("shawn-mini", host: "")
         let resolved = nearby("other", host: "192.0.2.20")
         let key = pending.id
-        let merged = BonjourBrowser.merging(address: "192.0.2.20", forID: key, into: [pending, resolved])
+        let merged = BonjourBrowser.merging(address: "192.0.2.20", port: 0, forID: key, into: [pending, resolved])
         XCTAssertEqual(merged[0].host, "192.0.2.20")
         XCTAssertEqual(merged[0].name, "shawn-mini", "只补地址，其余字段原样")
         XCTAssertEqual(merged[0].fingerprintPrefix, pending.fingerprintPrefix)
         XCTAssertEqual(merged[1], resolved, "别的行不动")
 
-        XCTAssertEqual(BonjourBrowser.merging(address: "192.0.2.20", forID: "不存在的行", into: [pending]),
+        XCTAssertEqual(BonjourBrowser.merging(address: "192.0.2.20", port: 0, forID: "不存在的行", into: [pending]),
                        [pending], "id 不在列表里（服务已下线）原样返回")
-        XCTAssertEqual(BonjourBrowser.merging(address: "", forID: key, into: [pending]), [pending],
+        XCTAssertEqual(BonjourBrowser.merging(address: "", port: 0, forID: key, into: [pending]), [pending],
                        "没解析出地址不写空值")
     }
 
-    /// 多接口广播：同一服务（同 id）到多份结果时只留第一份，列表不灌重。
-    func testDedupeByIDKeepsFirstOfDuplicates() {
-        let a = nearby("shawn-mini", host: "")
-        let b = nearby("shawn-mini", host: "")
-        let c = nearby("other", host: "192.0.2.9")
-        XCTAssertEqual(BonjourBrowser.dedupeByID([a, b, c]), [a, c])
-        XCTAssertEqual(BonjourBrowser.dedupeByID([c]), [c])
-        XCTAssertEqual(BonjourBrowser.dedupeByID([]), [])
+    // MARK: - SRV 端口回填与 dnssd 生命周期（T3）
+
+    /// 测试 B：SRV 解析回填 IP + 真实端口（7475），isSameMachine 与保存行
+    /// host:port 精确匹配（第一分支命中）——非默认端口的被控端，发现行双击
+    /// 直连与「+」保存不再拿错端点。port == 0（SRV 端口缺席）不覆盖既有端口。
+    func testMergingBackfillsResolvedAddressAndSRVPort() {
+        let browseRow = nearby("shawn-mini", host: "", port: 0)  // 浏览行：地址与端口都未知
+        let merged = BonjourBrowser.merging(address: "192.0.2.20", port: 7475,
+                                            forID: browseRow.id, into: [browseRow])
+        XCTAssertEqual(merged[0].host, "192.0.2.20")
+        XCTAssertEqual(merged[0].port, 7475, "SRV 真实端口随地址一并回填")
+
+        let saved = SavedHost(name: "mini", host: "192.0.2.20", port: 7475)
+        XCTAssertTrue(HostListController.isSameMachine(saved, merged[0]),
+                      "解析后与保存行 host:port 精确匹配，不必靠指纹兜底")
+        XCTAssertFalse(HostListController.isSameMachine(
+            SavedHost(name: "mini", host: "192.0.2.20", port: 7474), merged[0]),
+            "端口不同的保存行不能误并")
+
+        let noSRV = nearby("other", host: "", port: 7474)
+        XCTAssertEqual(BonjourBrowser.merging(address: "192.0.2.30", port: 0,
+                                              forID: noSRV.id, into: [noSRV])[0].port, 7474,
+                       "SRV 端口缺席（0）时保留行上既有端口")
     }
 
-    /// 删除附近行按「名字|指纹|端口」记账：地址解析（host 空 → 有 IP）不改键，
-    /// 不会刚按掉删除就被回填的地址又顶回来。
+    /// 测试 A：过释放潜伏炸弹。未 start() 就反复 cancel()/finish() 必须幂等
+    /// 不崩溃——context 还没 retain 过，release 一次就是堆损坏。真实创建点
+    /// （BonjourBrowser.resolveMissing）总是同步 start，所以这颗炸弹至今没炸；
+    /// 这里不注册、不扫描任何真实 mDNS 服务（finished 的实例 start 只早退）。
+    func testResolverCancelFinishWithoutStartIsIdempotent() {
+        let resolver = ServiceAddressResolver(queue: DispatchQueue(label: "test.resolver.idempotent"))
+        resolver.finish()
+        resolver.cancel()
+        resolver.cancel()
+        resolver.finish()
+        // finish 过的实例再 start()：早退，不 retain 也不碰 dnssd。
+        resolver.start(name: "shawn-mini", type: DiscoveryConstants.serviceType, domain: "local",
+                       interfaceIndex: 0, timeout: 5) { _, _ in }
+        resolver.cancel()
+    }
+
+    /// 删除附近行按「名字|指纹」记账：地址解析（host 空 → 有 IP）与 SRV 端口
+    /// 回填（7474 → 7475）都不改键，不会刚按掉删除就被回填的地址/端口又顶回来。
     func testDismissalKeySurvivesAddressResolution() {
         let pending = nearby("shawn-mini", host: "", fp: "A1B2 C3D")
         let resolved = nearby("shawn-mini", host: "192.0.2.20", fp: "A1B2 C3D")
         XCTAssertEqual(HostListController.dismissalKey(pending), HostListController.dismissalKey(resolved))
+        // 接上 SRV 端口后，解析回填会同时变 host 与 port——键必须双变化下不变。
+        XCTAssertEqual(HostListController.dismissalKey(pending),
+                       HostListController.dismissalKey(nearby("shawn-mini", host: "192.0.2.20", fp: "A1B2 C3D", port: 7475)),
+                       "地址 + 端口双变化后键不变，已删除的发现行不会被重新顶出来")
         XCTAssertNotEqual(HostListController.dismissalKey(pending),
                           HostListController.dismissalKey(nearby("other", host: "", fp: "A1B2 C3D")),
                           "另一台机器（不同名）不能被误删")

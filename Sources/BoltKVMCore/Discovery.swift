@@ -194,8 +194,12 @@ final class BonjourBrowser: @unchecked Sendable {
                     if let entry = txt.getEntry(for: key), case .string(let value) = entry { dict[key] = value }
                 }
                 let parsed = DiscoveryTXT.decode(dict)
+                // 端口在 SRV 记录里，TXT 与浏览结果都不带：置 0 =「待解析」，
+                // 解析收尾经 merging(address:port:forID:into:) 把真实端口随
+                // 地址一并回填。此前这里写死 7474，非默认端口的被控端被发现
+                // 行双击直连与「+」保存时都会拿错端点。
                 let host = DiscoveredHost(name: parsed.name ?? name, host: Self.resolveIPv4(result.endpoint),
-                                          port: 7474, fingerprintPrefix: parsed.fingerprintPrefix ?? "",
+                                          port: 0, fingerprintPrefix: parsed.fingerprintPrefix ?? "",
                                           link: parsed.link, quic: parsed.quic)
                 // 同一服务在多个接口上广播会到多份结果（同 id）：只留第一份，
                 // 列表与端点表都不会被重复行灌爆。
@@ -218,12 +222,6 @@ final class BonjourBrowser: @unchecked Sendable {
             }
             for host in hosts where host.host.isEmpty { self.resolveMissing(host) }
         }
-    }
-
-    /// 同 id 多份结果只留第一份（多接口广播去重）。纯函数，单测钉住。
-    static func dedupeByID(_ hosts: [DiscoveredHost]) -> [DiscoveredHost] {
-        var seen = Set<String>()
-        return hosts.filter { seen.insert($0.id).inserted }
     }
 
     /// 浏览结果端点 → IPv4 字符串。mDNS 名字解析是异步且依赖本机配置，浏览阶段
@@ -273,15 +271,17 @@ final class BonjourBrowser: @unchecked Sendable {
 
     // MARK: 未解析端点的地址补齐
 
-    /// 解析出的 IPv4 并回发现列表（纯函数，单测直接喂）：命中同一 id 且仍无
-    /// 地址的行更新地址，其余行原样保留；id 不在列表里（服务已下线）原样返回。
-    static func merging(address ip: String, forID id: String,
+    /// 解析出的 IPv4 与 SRV 真实端口并回发现列表（纯函数，单测直接喂）：命中
+    /// 同一 id 且仍无地址的行更新地址与端口，其余行原样保留；id 不在列表里
+    /// （服务已下线）原样返回。port == 0（SRV 端口缺席）时保留行上既有端口。
+    static func merging(address ip: String, port: UInt16, forID id: String,
                         into hosts: [DiscoveredHost]) -> [DiscoveredHost] {
         guard !ip.isEmpty else { return hosts }
         var hosts = hosts
         guard let index = hosts.firstIndex(where: { $0.id == id && $0.host.isEmpty }) else { return hosts }
         let host = hosts[index]
-        hosts[index] = DiscoveredHost(name: host.name, host: ip, port: host.port,
+        hosts[index] = DiscoveredHost(name: host.name, host: ip,
+                                      port: port != 0 ? port : host.port,
                                       fingerprintPrefix: host.fingerprintPrefix,
                                       link: host.link, quic: host.quic)
         return hosts
@@ -305,23 +305,23 @@ final class BonjourBrowser: @unchecked Sendable {
         resolvers[key] = resolver
         resolver.start(name: name, type: type, domain: domain,
                        interfaceIndex: UInt32(interface?.index ?? 0),
-                       timeout: Self.resolveTimeout) { [weak self] addresses in
+                       timeout: Self.resolveTimeout) { [weak self] addresses, port in
             guard let self else { return }
-            self.finishResolution(key: key, ip: ServiceAddressResolver.pick(addresses) ?? "")
+            self.finishResolution(key: key, ip: ServiceAddressResolver.pick(addresses) ?? "", port: port)
         }
     }
 
-    /// 解析收尾：撤表；拿到地址且回调仍在位时回填并重发 onChange
-    /// （HostListController 拿新地址做去重，保存行从此并成一行）。
-    private func finishResolution(key: String, ip: String) {
+    /// 解析收尾：撤表；拿到地址且回调仍在位时回填（IP + SRV 真实端口）并重发
+    /// onChange（HostListController 拿新地址做去重，保存行从此并成一行）。
+    private func finishResolution(key: String, ip: String, port: UInt16) {
         guard resolvers.removeValue(forKey: key) != nil else { return }
         guard !ip.isEmpty else {
             log("discovery: resolve failed/timeout \(key) (row stays 地址待解析)")
             return
         }
-        log("discovery: resolved \(key) → \(ip)")
+        log("discovery: resolved \(key) → \(ip):\(port)")
         lock.lock()
-        let updated = Self.merging(address: ip, forID: key, into: current)
+        let updated = Self.merging(address: ip, port: port, forID: key, into: current)
         guard updated != current else {
             lock.unlock()
             return
@@ -349,11 +349,6 @@ final class BonjourBrowser: @unchecked Sendable {
         lock.lock(); current = []; lock.unlock()
         onChange?([])
     }
-
-    var hosts: [DiscoveredHost] {
-        lock.lock(); defer { lock.unlock() }
-        return DiscoveredHost.displayOrder(current)
-    }
 }
 
 // MARK: - 链路监听（NWPathMonitor：雷雳桥/有线上下线）
@@ -374,7 +369,6 @@ final class LinkPathMonitor: @unchecked Sendable {
     private let monitor = NWPathMonitor()
     private let queue = DispatchQueue(label: "boltkvm.discovery.path")
     private let lock = NSLock()
-    private var latest: Snapshot?
     private var started = false
 
     /// 纯状态分类单独导出供测试。
@@ -399,16 +393,9 @@ final class LinkPathMonitor: @unchecked Sendable {
         lock.unlock()
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
-            let snap = Self.classify(path: path)
-            self.lock.lock(); self.latest = snap; self.lock.unlock()
-            self.onSnapshot?(snap)
+            self.onSnapshot?(Self.classify(path: path))
         }
         monitor.start(queue: queue)
-    }
-
-    var snapshot: Snapshot? {
-        lock.lock(); defer { lock.unlock() }
-        return latest
     }
 
     func stop() { monitor.cancel() }
@@ -426,7 +413,9 @@ final class LinkPathMonitor: @unchecked Sendable {
 /// 零打扰。
 ///
 /// 线程模型：start/finish 都在调用方传入的队列上；C 回调经 DispatchSource
-/// 读事件排同一队列。context 用 Unmanaged 保活，finish 里恰好释放一次；
+/// 读事件排同一队列。resolve 与 address 各自的读源分开管理，释放走各源自己的
+/// cancel handler（不在 DNSServiceProcessResult 回调栈内同步 Deallocate）；
+/// context 用 Unmanaged 保活，retainedContext 锁内记账，finish 恰好释放一次；
 /// finish 之后迟到的回调看到 finished 直接返回。
 final class ServiceAddressResolver: @unchecked Sendable {
     /// 一条解析结果：IP + 到达接口名（if_indextoname，空串 = 查不到）。
@@ -435,14 +424,21 @@ final class ServiceAddressResolver: @unchecked Sendable {
         let ifName: String
     }
 
-    private var resolveRef: DNSServiceRef?
-    private var addressRef: DNSServiceRef?
-    private var source: DispatchSourceRead?
+    private var resolveSource: DispatchSourceRead?
+    private var addressSource: DispatchSourceRead?
     private var timeoutItem: DispatchWorkItem?
-    private var completion: (([Address]) -> Void)?
+    private var completion: (([Address], UInt16) -> Void)?
     private var addresses: [Address] = []
+    /// SRV 端口（已转主机序）。resolve 与 address 都跑在本队列上，顺序读写在
+    /// finish 里锁内取走，随解析结果一并回传。
+    private var resolvedPort: UInt16 = 0
     private let lock = NSLock()
     private var finished = false
+    /// context 的 retain 是否已记账：只有 start() 真正 passRetained(self) 之后
+    /// 才为 true，finish() 仅在 true 时清 false 并 release。没有 start 过就
+    /// cancel()/finish()（旧实现会无条件 release）不再过释放——那是一颗
+    /// 潜伏炸弹，测试 A 钉住。
+    private var retainedContext = false
     private let queue: DispatchQueue
 
     init(queue: DispatchQueue) { self.queue = queue }
@@ -455,11 +451,11 @@ final class ServiceAddressResolver: @unchecked Sendable {
         return usable.first { $0.ifName.hasPrefix("bridge") }?.ip ?? usable.first?.ip
     }
 
-    /// 解析 `name.type.domain`：SRV → 目标主机名 → 全部 IPv4。超时/出错/
-    /// 拿全地址（MoreComing 清零）回调恰好一次。
+    /// 解析 `name.type.domain`：SRV（含端口）→ 目标主机名 → 全部 IPv4。
+    /// 超时/出错/拿全地址（MoreComing 清零）回调恰好一次。
     func start(name: String, type: String, domain: String,
                interfaceIndex: UInt32, timeout: TimeInterval,
-               completion: @escaping ([Address]) -> Void) {
+               completion: @escaping ([Address], UInt16) -> Void) {
         lock.lock()
         guard !finished else { lock.unlock(); return }
         self.completion = completion
@@ -471,40 +467,49 @@ final class ServiceAddressResolver: @unchecked Sendable {
         lock.lock(); timeoutItem = item; lock.unlock()
         queue.asyncAfter(deadline: .now() + timeout, execute: item)
 
+        // context 的这一次 retain 在锁内记账：finish 只清账 release 一次，
+        // 账没记过（未 start 即 cancel/finish）绝不 release。
         let context = Unmanaged.passRetained(self).toOpaque()
+        lock.lock(); retainedContext = true; lock.unlock()
+
         var ref: DNSServiceRef?
-        let err = DNSServiceResolve(&ref, 0, interfaceIndex, name, type, domain, { _, _, _, errorCode, _, hosttarget, _, _, _, ctx in
+        let err = DNSServiceResolve(&ref, 0, interfaceIndex, name, type, domain, { _, _, _, errorCode, _, hosttarget, rawPort, _, _, ctx in
             guard let ctx else { return }
             let resolver = Unmanaged<ServiceAddressResolver>.fromOpaque(ctx).takeUnretainedValue()
-            resolver.handleResolve(errorCode: errorCode, hosttarget: hosttarget)
+            resolver.handleResolve(errorCode: errorCode, hosttarget: hosttarget, rawPort: rawPort)
         }, context)
         guard err == kDNSServiceErr_NoError, let ref else {
             log("discovery: DNSServiceResolve error \(err)")
             finish()
             return
         }
-        resolveRef = ref
-        pump(fd: DNSServiceRefSockFD(ref), ref: ref)
+        resolveSource = pump(fd: DNSServiceRefSockFD(ref), ref: ref)
     }
 
-    /// 收尾（恰好一次）：撤读源与超时、释放服务引用与 context，把已收集
-    /// 地址交回调用方。完成后的迟到回调一律空跑。
+    /// 收尾（恰好一次）：撤读源与超时、释放服务引用与 context，把已收集地址
+    /// 与 SRV 端口交回调用方。完成后的迟到回调一律空跑。
     func finish() {
         lock.lock()
         guard !finished else { lock.unlock(); return }
         finished = true
         let completion = self.completion
         let addresses = self.addresses
+        let port = self.resolvedPort
         let timeoutItem = self.timeoutItem
+        let retained = self.retainedContext
         self.completion = nil
+        self.retainedContext = false
         lock.unlock()
         timeoutItem?.cancel()
-        source?.cancel()
-        source = nil
-        if let addressRef { DNSServiceRefDeallocate(addressRef); self.addressRef = nil }
-        if let resolveRef { DNSServiceRefDeallocate(resolveRef); self.resolveRef = nil }
-        Unmanaged<ServiceAddressResolver>.passUnretained(self).release()
-        completion?(addresses)
+        // 只撤源，不动引用：DNSServiceRefDeallocate 在各源自己的 cancel
+        // handler 里异步执行（排在本队列上）——释放不再发生在
+        // DNSServiceProcessResult 回调栈内，也不在本同步路径里。
+        resolveSource?.cancel()
+        resolveSource = nil
+        addressSource?.cancel()
+        addressSource = nil
+        if retained { Unmanaged<ServiceAddressResolver>.passUnretained(self).release() }
+        completion?(addresses, port)
     }
 
     /// 浏览停止时的拆除：语义同 finish（地址可能还没拿全就交回，但浏览端
@@ -516,20 +521,30 @@ final class ServiceAddressResolver: @unchecked Sendable {
         return finished
     }
 
-    private func handleResolve(errorCode: DNSServiceErrorType, hosttarget: UnsafePointer<CChar>?) {
+    private func handleResolve(errorCode: DNSServiceErrorType,
+                               hosttarget: UnsafePointer<CChar>?, rawPort: UInt16) {
         if errorCode != kDNSServiceErr_NoError {
             log("discovery: DNSServiceResolve callback error \(errorCode)")
             finish()
             return
         }
         guard let hosttarget else { finish(); return }
+        // SRV 端口按网络字节序到达（dns_sd.h 实测：port 注释 In network byte
+        // order），转主机序存进状态，随解析结果一并回传。
+        resolvedPort = UInt16(bigEndian: rawPort)
         startAddressQuery(host: String(cString: hosttarget))
     }
 
     /// SRV 目标主机到手，枚举它的 IPv4（interfaceIndex Any = 全接口，与
     /// dns-sd -G 同口径，这样桥/Wi-Fi 多份 A 记录都在，交给 pick 择优）。
     private func startAddressQuery(host: String) {
-        guard addressRef == nil else { return }
+        guard addressSource == nil else { return }
+        // SRV 已到手，resolve 套接字不再需要读：先撤掉它的源（引用由该源自己
+        // 的 cancel handler 异步释放），地址查询装自己的源。旧实现往同一个
+        // source 存储位上无条件覆盖，resolve 读源成了孤儿——每轮解析泄漏一个
+        //（其 handler 有 finished guard，是泄漏而非悬垂访问）。
+        resolveSource?.cancel()
+        resolveSource = nil
         var ref: DNSServiceRef?
         let err = DNSServiceGetAddrInfo(&ref, 0, 0, DNSServiceProtocol(kDNSServiceProtocol_IPv4), host, { _, flags, interfaceIndex, errorCode, _, address, _, ctx in
             guard let ctx else { return }
@@ -543,8 +558,7 @@ final class ServiceAddressResolver: @unchecked Sendable {
             return
         }
         guard let addressRef = ref else { finish(); return }
-        self.addressRef = addressRef
-        pump(fd: DNSServiceRefSockFD(addressRef), ref: addressRef)
+        addressSource = pump(fd: DNSServiceRefSockFD(addressRef), ref: addressRef)
     }
 
     private func handleAddress(flags: DNSServiceFlags, interfaceIndex: UInt32,
@@ -571,18 +585,26 @@ final class ServiceAddressResolver: @unchecked Sendable {
     }
 
     /// 服务引用的套接字挂读事件源；事件到达时驱动 C 回调（finished 后空跑）。
-    private func pump(fd: Int32, ref: DNSServiceRef) {
+    /// 返回挂好的源，resolve 与 address 各自保存，不再共用一个存储位；返回
+    /// nil = fd 无效建不出源，引用在这里安全释放（该引用从未跑过回调、没有
+    /// 事件在途，此时不在 DNSServiceProcessResult 的调用栈内）。
+    private func pump(fd: Int32, ref: DNSServiceRef) -> DispatchSourceRead? {
         guard fd >= 0 else {
             log("discovery: DNSServiceRefSockFD invalid (\(fd))")
+            DNSServiceRefDeallocate(ref)
             finish()
-            return
+            return nil
         }
         let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         src.setEventHandler { [weak self] in
             guard let self, !self.isFinished else { return }
             _ = DNSServiceProcessResult(ref)
         }
+        // 引用生命周期跟着源走：cancel 请求后源在本队列上异步拆除，拆除完成
+        // 才 Deallocate（fd 关闭发生在源已解除监听之后，无 fd 复用竞态），
+        // 释放被挪出了 DNSServiceProcessResult 的调用栈。
+        src.setCancelHandler { DNSServiceRefDeallocate(ref) }
         src.resume()
-        source = src
+        return src
     }
 }
