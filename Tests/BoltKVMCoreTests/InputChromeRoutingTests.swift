@@ -266,4 +266,44 @@ final class InputChromeRoutingTests: XCTestCase {
                      "语义热键被吞（转成语义动作），不产生裸键转发")
         XCTAssertEqual(capture.forwardedEventCount, 0)
     }
+
+    // MARK: 焦点守卫（2026-12-08 二轮审计 P1：非 key 窗口不转发键盘）
+
+    func testNonKeyWindowKeyDownStaysLocal() throws {
+        resetFixture()
+        let (window, video) = makeWindow(videoTop: size.height - 52)
+        let capture = makeCapture(video: video)
+        // 不 makeKey：nonactivatingPanel 默认非 key。键盘焦点在别的窗口时，
+        // keyDown 属于持焦窗口，放行本地、绝不转发远端。
+        XCTAssertFalse(window.isKeyWindow, "用例前提：窗口不是 key window")
+        let anywhere = location(size.width / 2, size.height - 20, window: window)
+        XCTAssertNotNil(capture.route(key(.keyDown, 0, at: anywhere.x, anywhere.y, window: window)),
+                        "非 key 窗口的 keyDown 放行本地，不转发")
+        XCTAssertEqual(capture.forwardedEventCount, 0)
+    }
+
+    func testNonKeyWindowStillForwardsPairedKeyUpAndClearsState() throws {
+        resetFixture()
+        let (window, video) = makeWindow(videoTop: size.height - 52)
+        let capture = makeCapture(video: video)
+        guard makeKey(window) else {
+            throw XCTSkip("test environment cannot make the window key; run under a GUI session")
+        }
+        let anywhere = location(size.width / 2, size.height - 20, window: window)
+        XCTAssertNil(capture.route(key(.keyDown, 0, at: anywhere.x, anywhere.y, window: window)))
+        XCTAssertEqual(capture.forwardedEventCount, 1)
+
+        // 切焦瞬间（窗口离开屏幕即失焦）：keyUp 必须成对转发并清理集合，
+        // 否则远端卡键（关键不变量）。
+        window.orderOut(nil)
+        XCTAssertFalse(window.isKeyWindow, "用例前提：切焦后窗口不是 key window")
+        XCTAssertNil(capture.route(key(.keyUp, 0, at: anywhere.x, anywhere.y, window: window)),
+                      "已记录的 keyUp 在非 key 窗口下仍要成对转发")
+        XCTAssertEqual(capture.forwardedEventCount, 2)
+
+        // 集合已清理：同码 keyUp 再次到来没有可配对的 keyDown，放行不转发。
+        XCTAssertNotNil(capture.route(key(.keyUp, 0, at: anywhere.x, anywhere.y, window: window)),
+                        "成对释放后同码 keyUp 回到放行路径")
+        XCTAssertEqual(capture.forwardedEventCount, 2, "清理后的 keyUp 绝不重复转发")
+    }
 }

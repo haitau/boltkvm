@@ -524,6 +524,23 @@ final class WindowInputCapture {
         // event's locationInWindow is wherever the mouse happens to be and
         // must not move the remote pointer or the picture-relative origin.
         if event.type == .keyDown || event.type == .keyUp || event.type == .flagsChanged {
+            // 键盘焦点守卫（2026-12-08 二轮审计 P1）：键盘焦点在别的窗口时，
+            // keyDown / flagsChanged 属于持焦窗口，放行本地、绝不转发——否则
+            // 用户在本地其他窗口打字，远端却同步收到按键。唯一的例外是已
+            // 转发 keyDown 的成对 keyUp：那个 keyDown 当时被本地吞掉、已经
+            // 发给了远端，切焦瞬间的 keyUp 若也被丢掉，远端会一直卡着这颗
+            // 键（直到下一次全量释放扫描才有机会解）。成对转发并清理集合，
+            // 本地同样吞掉，与 key 窗口路径保持事件流配平。
+            guard window.isKeyWindow else {
+                if event.type == .keyUp, forwardedKeys.remove(event.keyCode) != nil {
+                    forwardedModifiers.remove(event.keyCode)
+                    transmit(InputEvent(type: .keyUp, keyCode: event.keyCode,
+                                        flags: UInt64(event.modifierFlags.rawValue),
+                                        x: lastPoint.x, y: lastPoint.y))
+                    return nil
+                }
+                return event
+            }
             // Hardware volume keys are the one exception: with forwarded
             // audio, the controller's own output is what the user hears.
             if audioSelected, event.type != .flagsChanged,

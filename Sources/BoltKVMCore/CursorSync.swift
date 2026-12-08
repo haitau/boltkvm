@@ -304,15 +304,16 @@ final class ServerCursorTracker {
         self.queue = queue
     }
 
-    /// 生产入口：真实钩子 + 真实发送。
-    convenience init(connection: TCPConnection) {
+    /// 生产入口：真实钩子 + 真实发送。面向 SessionTransport：TCP 与 QUIC
+    /// 会话走同一构造器（send 语义一致），T10 遗留的「QUIC 会话没有光标
+    /// 同步」缺口由这次解耦补齐——不再有按 tcpConnection 的降级分支。
+    convenience init(transport: SessionTransport) {
         self.init(hooks: CGSCursorSupport.trackerHooks())
-        let conn = connection
         var sendFailed = false
         sendHandler = { [weak self] pkt in
             guard let self, !sendFailed else { return }
             do {
-                try conn.send(packet(type: .cursor, payload: pkt.encode()))
+                try transport.send(packet(type: .cursor, payload: pkt.encode()))
                 self.noteSent()
             } catch {
                 // 首次失败即停表：连接已在拆除，30 Hz 的报错没有意义。

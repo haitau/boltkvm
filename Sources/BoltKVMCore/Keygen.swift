@@ -333,8 +333,7 @@ extension CLI {
         let password = PSK.makePassword()
         let salt = PSK.secureSalt()
         do {
-            try (password + "\n" + PSK.hex(salt) + "\n").write(toFile: path, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+            try writeSecretFileAtomically(Data((password + "\n" + PSK.hex(salt) + "\n").utf8), to: path)
         } catch {
             log("keygen: cannot write \(path): \(error.localizedDescription)")
             exit(1)

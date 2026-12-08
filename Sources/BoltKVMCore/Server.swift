@@ -505,16 +505,12 @@ final class Server: NSObject, SCStreamOutput {
         // client gets the real shape over PacketType.cursor instead. The
         // tracker resolves CGS via dlsym and degrades on its own (CGS bitmap →
         // NSCursor bitmap → no packets); installing it is always safe.
-        // T10: the tracker still speaks to a TCPConnection; on a QUIC session
-        // it degrades the same way clipboard does above.
-        if let tcp = connection.tcpConnection {
-            let tracker = ServerCursorTracker(connection: tcp)
-            tracker.start()
-            cursorTracker = tracker
-            log("cursor: \(CGSCursorSupport.describe())")
-        } else {
-            log("cursor: 光标形状同步暂不支持 QUIC 传输；远程端使用渲染内建光标")
-        }
+        // T1(p1)：tracker 面向 SessionTransport——QUIC 会话与 TCP 一样启用
+        // 硬件光标同步（T10 遗留缺口在此补齐，不再有 tcpConnection 降级分支）。
+        let tracker = ServerCursorTracker(transport: connection)
+        tracker.start()
+        cursorTracker = tracker
+        log("cursor: \(CGSCursorSupport.describe())")
         // T9: capture goes quiet when the picture is static, so the Lossless
         // Refine (200 ms quiet after lossy output) needs its own clock.
         if codec == .hybrid444 {

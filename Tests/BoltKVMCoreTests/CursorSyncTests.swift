@@ -439,4 +439,63 @@ final class CursorSyncTests: XCTestCase {
                           "本机 macOS 应当解析到 CGSCurrentCursorSeed")
         XCTAssertFalse(CGSCursorSupport.describe().isEmpty)
     }
+
+    // MARK: 生产构造器面向 SessionTransport（2026-12-08 审计 P1 / T10 遗留）
+
+    /// QUIC 会话替身：`tcpConnection` 恒为 nil（解耦前 Server.start 在这条
+    /// 路径上根本不安装 tracker），send 只收集帧不真发网。
+    private final class StubQUICSession: SessionTransport, @unchecked Sendable {
+        private let lock = NSLock()
+        private(set) var frames: [(PacketHeader, Data)] = []
+
+        var tcpConnection: TCPConnection? { nil }
+        func send(_ data: Data) throws {
+            guard let header = PacketHeader.decode(data) else { return }
+            let payload = data.count > HEADER_SIZE ? Data(data.dropFirst(HEADER_SIZE)) : Data()
+            lock.lock(); frames.append((header, payload)); lock.unlock()
+        }
+        func send(header pkt: PacketHeader, payload: Data) throws {
+            lock.lock(); frames.append((pkt, payload)); lock.unlock()
+        }
+        func recvFrame() throws -> (PacketHeader, Data) { throw POSIXError(.ENODEV) }
+        func waitReadable(seconds: Int) -> Bool { false }
+        func setRecvTimeout(_ seconds: Int) {}
+        func setSessionCiphers(send: SessionCipher?, recv: SessionCipher?) {}
+        var hasSessionCipher: Bool { false }
+        func close() {}
+    }
+
+    /// tcpConnection == nil 的 QUIC 会话经生产构造器照常发出 `.cursor` 包：
+    /// 头类型、载荷逐字节、发送计数都对得上。
+    func testProductionTrackerSendsCursorOverTransportWithoutTCP() throws {
+        let session = StubQUICSession()
+        let tracker = ServerCursorTracker(transport: session)
+        XCTAssertNil(session.tcpConnection, "用例前提：QUIC 会话没有底层 TCP 连接")
+        let pkt = makePacket(seed: 4242, width: 10, height: 12, hotX: 3, hotY: 4,
+                             scale: 2, visible: true, png: Data(repeating: 7, count: 16))
+        let send = try XCTUnwrap(tracker.sendHandler, "生产构造器必须安装发送闭包")
+        send(pkt)
+        XCTAssertEqual(session.frames.count, 1, "QUIC 会话不再降级：包必须真的发出去")
+        XCTAssertEqual(session.frames[0].0.type, .cursor)
+        XCTAssertEqual(CursorPacket.decode(session.frames[0].1), pkt, "载荷必须是 .cursor 包本体")
+        XCTAssertEqual(tracker.sentPackets, 1)
+    }
+
+    /// 同一生产构造器在 TCP 会话（socketpair）上行为不变：线上帧
+    /// `.cursor` + 原载荷，对端照常解出。
+    func testProductionTrackerStillSendsCursorOverTCPTransport() throws {
+        var fds: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        let transport = LegacyTCPTransport(TCPConnection(fd: fds[0]))
+        let peer = TCPConnection(fd: fds[1])
+        defer { transport.close(); peer.close() }
+        let tracker = ServerCursorTracker(transport: transport)
+        let pkt = makePacket(seed: 7, png: Data([1, 2, 3]))
+        let send = try XCTUnwrap(tracker.sendHandler)
+        send(pkt)
+        peer.setRecvTimeout(2)
+        let (header, payload) = try peer.recvFrame()
+        XCTAssertEqual(header.type, .cursor)
+        XCTAssertEqual(CursorPacket.decode(payload), pkt)
+    }
 }

@@ -353,6 +353,33 @@ final class KeygenTests: XCTestCase {
 
     // MARK: - Atomic secret writes (T2)
 
+    func testRunKeygenWritesFileStrictly0600() throws {
+        // CLI 路径本身（2026-12-08 审计：keygen 是最后一处 write+chmod，
+        // 两步之间崩溃/被杀会把密码留在 0644）。0600 必须出自 open(2) 的
+        // 创建模式（writeSecretFileAtomically），替换后落在新的 0600 inode。
+        let dir = NSTemporaryDirectory() + "boltkvm-keygen-\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let path = dir + "/key"
+
+        CLI.runKeygen(["--path", path])
+        var attrs = try FileManager.default.attributesOfItem(atPath: path)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        let lines = try String(contentsOfFile: path, encoding: .utf8).split(separator: "\n")
+        XCTAssertEqual(lines.count, 2, "password + per-deployment salt")
+        XCTAssertTrue(PSK.isGeneratedPassword(String(lines[0])))
+        XCTAssertEqual(PSK.salt(fromHex: String(lines[1]))?.count, 16)
+
+        // --force 替换不能把旧 inode 的宽松权限带回来。
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: path)
+        CLI.runKeygen(["--path", path, "--force"])
+        attrs = try FileManager.default.attributesOfItem(atPath: path)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600,
+                       "替换必须落在新的 0600 inode，而不是 chmod 旧文件")
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: dir).filter { $0 != "key" }
+        XCTAssertEqual(leftovers, [], "temp 文件不能留在密钥旁边")
+    }
+
     func testAtomicSecretWriteLeavesFileStrictly0600() throws {
         let dir = NSTemporaryDirectory() + "boltkvm-atomic-\(UUID().uuidString)"
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
