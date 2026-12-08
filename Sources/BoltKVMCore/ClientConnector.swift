@@ -206,6 +206,13 @@ final class ClientConnector: @unchecked Sendable {
                                      maxItemBytes: options.clipboardMaxItemBytes,
                                      maxTransferBytes: options.clipboardMaxTransferBytes)
             sync.start()
+            // P0：服务端的 .capability 通告（serveAcceptedSession → ClipboardSync.start()
+            // 即发）此前在客户端无人消费，首个入站 Offer 之前 peerPromiseCapable 恒
+            // false，主控端复制的内存条目被 poll 的 guard 静默丢弃。capability 是认证
+            // 后包，SessionPump 帧处理严格有序（authOk 同步跑完 finishHandshake 才置
+            // authenticated，更早到达只会被 requireSession 以 EPROTO 断会话），此刻
+            // handler 必已就位；直接弱捕获 sync 接线，不经 self?.clipboard 中转。
+            pump?.onCapability = { [weak sync] in sync?.handleCapability($0) }
             clipboard = sync
             onClipboardCreated?(sync)
         }

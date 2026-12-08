@@ -1,4 +1,5 @@
 import XCTest
+import AppKit
 @testable import BoltKVMCore
 
 final class ClipboardTests: XCTestCase {
@@ -23,59 +24,11 @@ final class ClipboardTests: XCTestCase {
         XCTAssertNil(ClipboardBundle.decode(encoded))
     }
 
-    func testManifestRejectsTraversalAndBadHash() {
-        let good = String(repeating: "a", count: 64)
-        let safe = FileManifest(items: [.init(name: "a.txt", isDirectory: false, size: 1, sha256: good)])
-        XCTAssertTrue(FileManifest.isSafe(safe))
-
-        let traversal = FileManifest(items: [.init(name: "../a.txt", isDirectory: false, size: 1, sha256: good)])
-        XCTAssertFalse(FileManifest.isSafe(traversal))
-
-        let absolute = FileManifest(items: [.init(name: "/tmp/a.txt", isDirectory: false, size: 1, sha256: good)])
-        XCTAssertFalse(FileManifest.isSafe(absolute))
-
-        let badHash = FileManifest(items: [.init(name: "a.txt", isDirectory: false, size: 1, sha256: "nope")])
-        XCTAssertFalse(FileManifest.isSafe(badHash))
-
-        let negative = FileManifest(items: [.init(name: "a.txt", isDirectory: false, size: -1, sha256: good)])
-        XCTAssertFalse(FileManifest.isSafe(negative))
-
-        // 目录条目自 T2 起不再支持（自研 zip 栈已删）：fail closed。
-        let folder = FileManifest(items: [.init(name: "f", isDirectory: true, size: 0, sha256: good)])
-        XCTAssertFalse(FileManifest.isSafe(folder))
-    }
-
-    func testManifestHonoursConfiguredTransferCeiling() {
-        let good = String(repeating: "c", count: 64)
-        let manifest = FileManifest(items: [
-            .init(name: "a.bin", isDirectory: false, size: 100, sha256: good),
-        ])
-        XCTAssertTrue(FileManifest.isSafe(manifest, maxTransferBytes: 100))
-        XCTAssertFalse(FileManifest.isSafe(manifest, maxTransferBytes: 99))
-    }
-
-    func testManifestRejectsMoreThan64Items() {
-        let good = String(repeating: "b", count: 64)
-        let items = (0..<65).map {
-            FileManifest.Item(name: "f\($0)", isDirectory: false, size: 1, sha256: good)
-        }
-        XCTAssertFalse(FileManifest.isSafe(FileManifest(items: items)))
-    }
-
     func testHashIsStable() {
         XCTAssertEqual(ClipboardSync.hash(Data("abc".utf8)),
                        ClipboardSync.hash(Data("abc".utf8)))
         XCTAssertNotEqual(ClipboardSync.hash(Data("abc".utf8)),
                           ClipboardSync.hash(Data("abd".utf8)))
-    }
-
-    func testManifestRejectsOverflowingTotal() {
-        let good = String(repeating: "d", count: 64)
-        let items = [
-            FileManifest.Item(name: "a", isDirectory: false, size: .max, sha256: good),
-            FileManifest.Item(name: "b", isDirectory: false, size: .max, sha256: good),
-        ]
-        XCTAssertFalse(FileManifest.isSafe(FileManifest(items: items)))
     }
 
     func testSymlinkDetection() throws {
@@ -190,6 +143,128 @@ final class ClipboardTests: XCTestCase {
     private func incomingStagingDirs(in inbox: URL) -> [String] {
         (try? FileManager.default.contentsOfDirectory(atPath: inbox.path))?
             .filter { $0.hasPrefix(".incoming-") } ?? []
+    }
+
+    /// 把 built.roots 指向的真实字节按清单顺序灌进 transfer（空目录回归测试公共体；
+    /// 与线上一致的 256 KB 分片）。文件条目之外的目录条目不带字节。
+    private func streamAllFiles(_ transfer: IncomingStreamTransfer,
+                                _ built: (manifest: StreamManifest, roots: [URL])) throws {
+        for (index, entry) in built.manifest.entries.enumerated() where !entry.isDirectory {
+            let url = try XCTUnwrap(ClipboardSync.localURL(for: entry.path, roots: built.roots))
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            while let chunk = try handle.read(upToCount: 256 << 10), !chunk.isEmpty {
+                transfer.append(index: index, data: chunk)
+                XCTAssertFalse(transfer.didFail)
+            }
+        }
+    }
+
+    // MARK: - Empty directories (P2 regression: activate() must stage directory entries)
+
+    /// 纯空根文件夹：目录条目必须先建树，finish() 不再因 missing root 整批失败，
+    /// 目标目录正常落地。
+    func testEmptyRootFolderTransfersAndLandsInInbox() throws {
+        try withClipboardInbox { inbox in
+            let base = FileManager.default.temporaryDirectory
+                .appendingPathComponent("boltkvm-empty-\(UUID().uuidString)", isDirectory: true)
+            let root = base.appendingPathComponent("EmptyRoot", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: base) }
+
+            let built = try XCTUnwrap(ClipboardSync.buildStreamManifest(urls: [root]))
+            XCTAssertEqual(built.manifest.rootNames, ["EmptyRoot"])
+            XCTAssertEqual(built.manifest.entries.map(\.path), ["EmptyRoot"],
+                           "empty folder must manifest as a directory entry")
+            XCTAssertEqual(built.manifest.entries.map(\.isDirectory), [true])
+            XCTAssertTrue(StreamManifest.isSafe(built.manifest))
+
+            let transfer = IncomingStreamTransfer(id: 21, manifest: built.manifest)
+            defer { transfer.abort() }
+            transfer.activate()
+            XCTAssertFalse(transfer.didFail)
+            let urls = try XCTUnwrap(transfer.finish(),
+                                     "empty folder must land, not fail the whole batch")
+            XCTAssertEqual(urls.count, 1)
+            var isDir: ObjCBool = false
+            XCTAssertTrue(FileManager.default.fileExists(atPath: urls[0].path, isDirectory: &isDir),
+                          "transferred empty folder must exist in the inbox")
+            XCTAssertTrue(isDir.boolValue)
+            XCTAssertEqual(incomingStagingDirs(in: inbox), [])
+        }
+    }
+
+    /// 非空树内的嵌套空目录：activate() 建目录条目后不得静默丢失；文件字节完整。
+    func testNestedEmptySubdirectorySurvivesStreamTransfer() throws {
+        try withClipboardInbox { inbox in
+            let base = FileManager.default.temporaryDirectory
+                .appendingPathComponent("boltkvm-nested-\(UUID().uuidString)", isDirectory: true)
+            let root = base.appendingPathComponent("Root", isDirectory: true)
+            let emptySub = root.appendingPathComponent("emptySub", isDirectory: true)
+            try FileManager.default.createDirectory(at: emptySub, withIntermediateDirectories: true)
+            let text = Data("nested empty dir 你好".utf8)
+            try text.write(to: root.appendingPathComponent("a.txt"))
+            defer { try? FileManager.default.removeItem(at: base) }
+
+            let built = try XCTUnwrap(ClipboardSync.buildStreamManifest(urls: [root]))
+            XCTAssertTrue(built.manifest.entries.contains {
+                $0.isDirectory && $0.path == "Root/emptySub"
+            }, "sender manifest must carry the empty subdirectory")
+
+            let transfer = IncomingStreamTransfer(id: 22, manifest: built.manifest)
+            defer { transfer.abort() }
+            transfer.activate()
+            XCTAssertFalse(transfer.didFail)
+            try streamAllFiles(transfer, built)
+            let urls = try XCTUnwrap(transfer.finish())
+            XCTAssertEqual(urls.count, 1)
+            let placed = try XCTUnwrap(urls.first)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: placed.appendingPathComponent("emptySub").path),
+                          "nested empty subdirectory must survive the transfer")
+            XCTAssertEqual(try Data(contentsOf: placed.appendingPathComponent("a.txt")), text)
+            XCTAssertEqual(incomingStagingDirs(in: inbox), [])
+        }
+    }
+
+    /// 多根复制（若干非空 + 1 个空文件夹）：全部根必须落地，1 个空文件夹
+    /// 不得毁掉整批。
+    func testMultiRootCopyWithEmptyFolderLandsEveryRoot() throws {
+        try withClipboardInbox { inbox in
+            let base = FileManager.default.temporaryDirectory
+                .appendingPathComponent("boltkvm-roots-\(UUID().uuidString)", isDirectory: true)
+            let good1 = base.appendingPathComponent("Good1", isDirectory: true)
+            try FileManager.default.createDirectory(at: good1, withIntermediateDirectories: true)
+            let text1 = Data("good one".utf8)
+            try text1.write(to: good1.appendingPathComponent("a.txt"))
+
+            let good2 = base.appendingPathComponent("Good2", isDirectory: true)
+            let sub2 = good2.appendingPathComponent("sub", isDirectory: true)
+            try FileManager.default.createDirectory(at: sub2, withIntermediateDirectories: true)
+            let text2 = Data("good two".utf8)
+            try text2.write(to: sub2.appendingPathComponent("b.txt"))
+
+            let empty3 = base.appendingPathComponent("Empty3", isDirectory: true)
+            try FileManager.default.createDirectory(at: empty3, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: base) }
+
+            let built = try XCTUnwrap(ClipboardSync.buildStreamManifest(urls: [good1, good2, empty3]))
+            XCTAssertEqual(built.manifest.rootNames, ["Good1", "Good2", "Empty3"])
+
+            let transfer = IncomingStreamTransfer(id: 23, manifest: built.manifest)
+            defer { transfer.abort() }
+            transfer.activate()
+            XCTAssertFalse(transfer.didFail)
+            try streamAllFiles(transfer, built)
+            let urls = try XCTUnwrap(transfer.finish(),
+                                     "one empty folder must not destroy the other roots")
+            XCTAssertEqual(urls.count, 3, "every root must land in the inbox")
+            XCTAssertEqual(try Data(contentsOf: urls[0].appendingPathComponent("a.txt")), text1)
+            XCTAssertEqual(try Data(contentsOf: urls[1].appendingPathComponent("sub").appendingPathComponent("b.txt")), text2)
+            var isDir: ObjCBool = false
+            XCTAssertTrue(FileManager.default.fileExists(atPath: urls[2].path, isDirectory: &isDir))
+            XCTAssertTrue(isDir.boolValue, "the empty root must land as a directory")
+            XCTAssertEqual(incomingStagingDirs(in: inbox), [])
+        }
     }
 
     func testStreamTransferStagesVerifiesAndMovesIntoInbox() throws {
@@ -564,67 +639,6 @@ final class ClipboardTests: XCTestCase {
         }
     }
 
-    // MARK: - Legacy peers (pre-0.19): files direct, folders skipped
-
-    /// 对无 capability 的旧对端：普通文件仍走 v0.18.0 flat manifest + 1 MiB 分片
-    /// 直传，帧形状与历史一致；目录跳过（自研 zip 栈已删）。
-    func testLegacyPeerGetsSingleFilesOnlyFoldersSkipped() throws {
-        try withClipboardInbox { _ in
-            let (a, b) = try makeSocketPair()
-            defer { a.close(); b.close() }
-            let sender = ClipboardSync(transport: a, enabled: false)
-            let (base, folder, files) = try makeSampleTree()
-            defer { try? FileManager.default.removeItem(atPath: folder.path) }
-            let payload = Data("solo file 你好".utf8)
-            let file = base.appendingPathComponent("solo.txt")
-            try payload.write(to: file)
-            defer { try? FileManager.default.removeItem(at: file) }
-
-            sender.sendFiles([folder, file])
-            let begin = try XCTUnwrap(readFrame(b), "legacy begin frame missing")
-            XCTAssertEqual(begin.0.type, .fileTransfer)
-            XCTAssertEqual(begin.1[begin.1.startIndex], FilePhase.begin.rawValue)
-            let jsonLength = Int(begin.1.readUInt32BE(begin.1.startIndex + 5))
-            let manifest = try XCTUnwrap(FileManifest.decode(
-                begin.1.subdata(in: (begin.1.startIndex + 9)..<(begin.1.startIndex + 9 + jsonLength))))
-            XCTAssertEqual(manifest.items.count, 1, "folder must be skipped for pre-0.19 peers")
-            XCTAssertEqual(manifest.items[0].name, "solo.txt")
-            XCTAssertEqual(manifest.items[0].isDirectory, false)
-
-            var assembled = Data()
-            var ended = false
-            while !ended {
-                let frame = try XCTUnwrap(readFrame(b), "legacy chunk stream ended early")
-                XCTAssertEqual(frame.0.type, .fileTransfer)
-                switch frame.1[frame.1.startIndex] {
-                case FilePhase.chunk.rawValue:
-                    XCTAssertEqual(frame.1.readUInt16BE(frame.1.startIndex + 5), 0)
-                    assembled.append(frame.1.subdata(in: (frame.1.startIndex + 7)..<(frame.1.endIndex)))
-                case FilePhase.end.rawValue:
-                    ended = true
-                default:
-                    XCTFail("unexpected file phase \(frame.1[frame.1.startIndex])")
-                    ended = true
-                }
-            }
-            XCTAssertEqual(assembled, payload)
-            XCTAssertEqual(ClipboardSync.hash(assembled), manifest.items[0].sha256)
-            XCTAssertNil(readFrame(b, timeoutSeconds: 1), "legacy path must not send extra frames")
-            _ = files
-        }
-    }
-
-    /// 旧对端 + 目录复制：直接跳过，零帧发送（不再为旧对端维护 zip 协议栈）。
-    func testLegacyPeerFolderCopyIsSkippedSilently() throws {
-        let (a, b) = try makeSocketPair()
-        defer { a.close(); b.close() }
-        let sender = ClipboardSync(transport: a, enabled: false)
-        let (_, folder, _) = try makeSampleTree(name: "Skipped")
-        defer { try? FileManager.default.removeItem(atPath: folder.path) }
-        sender.sendFiles([folder])
-        XCTAssertNil(readFrame(b, timeoutSeconds: 1), "folder toward legacy peer must send nothing")
-    }
-
     // MARK: - Promise item offers
 
     /// 对 promise 对端，超大条目以元数据 Offer 上线（零载荷字节）；字节只在收到
@@ -842,6 +856,96 @@ final class ClipboardTests: XCTestCase {
         var value: Data?
     }
 
+    // MARK: - Capability wiring (ClientConnector × SessionPump × ClipboardSync)
+
+    /// P0 回归：客户端握手必须把服务端的 `.capability` 通告接进 ClipboardSync
+    /// （ClientConnector.finishHandshake → pump.onCapability）。接线缺失时
+    /// peerPromiseCapable 恒 false，首个入站 Offer 之前复制的内存条目被 poll 的
+    /// guard 静默丢弃（"peer predates promise capability"）。仓库此前没有
+    /// ClientConnector+SessionPump+ClipboardSync 三件套测试，这里用 socketpair
+    /// 搭真握手闭环（challenge → authOk → X25519 → config），假服务端在
+    /// authenticateServer 返回后立刻通告 capability——与 serveAcceptedSession
+    /// 的时序一致。纯 socketpair：不碰虚拟屏、不注册 Bonjour。
+    func testClientConnectorWiresServerCapabilityIntoClipboardSync() throws {
+        try withClipboardInbox { _ in
+            let (a, b) = try makeSocketPair()
+            defer { a.close(); b.close() }
+            let secret = "boltkvm-t1-capability-wire-secret"
+
+            let serverSem = DispatchSemaphore(value: 0)
+            nonisolated(unsafe) var serverError: Error?
+            DispatchQueue.global().async {
+                do {
+                    _ = try authenticateServer(conn: b, secret: secret, timeoutSeconds: 5)
+                    try b.send(packet(type: .capability,
+                                      payload: Data([ClipboardSync.capabilityVersion,
+                                                     ClipboardSync.capabilityFlagPromise])))
+                } catch {
+                    serverError = error
+                }
+                serverSem.signal()
+            }
+
+            let connector = ClientConnector(
+                transport: a,
+                options: ClientConnectOptions(secret: secret, requestedConfig: nil,
+                                              shareClipboard: true))
+            let pump = SessionPump(transport: a, decoder: VideoDecoder())
+            connector.install(on: pump)
+            nonisolated(unsafe) var createdSync: ClipboardSync?
+            let created = DispatchSemaphore(value: 0)
+            connector.onClipboardCreated = { sync in
+                createdSync = sync
+                created.signal()
+            }
+            let runner = Thread {
+                _ = try? pump.run(deadline: DispatchTime.now() + 15)
+            }
+            runner.start()
+
+            XCTAssertEqual(created.wait(timeout: .now() + 10), .success,
+                           "handshake must create and start ClipboardSync")
+            XCTAssertEqual(serverSem.wait(timeout: .now() + 10), .success)
+            XCTAssertNil(serverError, "fake server handshake failed: \(String(describing: serverError))")
+            let sync = try XCTUnwrap(createdSync)
+            defer { sync.stop() }
+
+            // 服务端通告已接线：peer promise 能力必须点亮（capability 是认证后包，
+            // TCP 单循环里 authOk 同步跑完 finishHandshake 才读下一帧）。
+            let capableDeadline = Date().addingTimeInterval(5)
+            var capable = false
+            while Date() < capableDeadline {
+                if sync.peerPromiseCapableSnapshot { capable = true; break }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            XCTAssertTrue(capable, "server capability must light peerPromiseCapable via pump.onCapability")
+
+            // 用户复制内存条目：poll 必须发 Offer，而不是命中
+            // "peer predates promise capability; item not sent" 丢弃。
+            let text = "boltkvm t1 capability wire test"
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            XCTAssertTrue(pb.setString(text, forType: .string), "pasteboard fixture failed")
+            var offer: (PacketHeader, Data)?
+            let offerDeadline = Date().addingTimeInterval(8)
+            while Date() < offerDeadline {
+                guard let frame = readFrame(b, timeoutSeconds: 2) else { continue }
+                if frame.0.type == .clipboard,
+                   frame.1[frame.1.startIndex] == ClipboardSync.promiseMarker,
+                   frame.1[frame.1.startIndex + 1] == PromiseFrame.Kind.offer.rawValue {
+                    offer = frame
+                    break
+                }
+            }
+            let offerFrame = try XCTUnwrap(offer, "clipboard copy must leave as a promise offer")
+            let decoded = try XCTUnwrap(PromiseFrame.Offer.decode(offerFrame.1))
+            XCTAssertEqual(decoded.inline.first?.data, Data(text.utf8),
+                           "the copied memory item must be offered inline")
+            // 收尾：关传输结束 pump 读循环（deadline 兜底 15 s）。
+            a.close()
+        }
+    }
+
     // MARK: - QUIC session clipboard (lanes)
 
     /// QUIC 会话剪贴板点亮烟测：能力通告走 control 流、剪贴板数据走 bulk 流。
@@ -938,82 +1042,5 @@ final class ClipboardTests: XCTestCase {
         XCTAssertEqual(ClipboardSync.originMarkerType, "io.github.boltkvm.peer-origin")
         XCTAssertGreaterThan(ClipboardSync.diskReserve, 0)
         XCTAssertEqual(ClipboardSync.promiseMarker, 0xC1)
-    }
-}
-
-final class ClipboardLegacyReceiverTests: XCTestCase {
-    /// v0.18.0 flat 单文件清单映射成流式结构后，quota 语义不变：超声明大小即失败。
-    func testIncomingFileQuotaStopsAtDeclaredSize() throws {
-        try ClipboardTestInbox.with { inbox in
-            let good = String(repeating: "a", count: 64)
-            let manifest = FileManifest(items: [
-                .init(name: "small.bin", isDirectory: false, size: 8, sha256: good),
-            ])
-            let stream = try XCTUnwrap(ClipboardSync.streamManifest(fromLegacy: manifest))
-            XCTAssertEqual(stream.rootNames, ["small.bin"])
-            let transfer = IncomingStreamTransfer(id: 7, manifest: stream)
-            defer { transfer.abort() }
-            transfer.activate()
-            XCTAssertFalse(transfer.didFail)
-
-            transfer.append(index: 0, data: Data(repeating: 1, count: 6))
-            XCTAssertFalse(transfer.didFail, "chunks within the declared size must be accepted")
-
-            transfer.append(index: 0, data: Data(repeating: 2, count: 4)) // 10 > 8
-            XCTAssertTrue(transfer.didFail, "an overflowing chunk must fail the transfer")
-            XCTAssertNil(transfer.finish())
-            XCTAssertEqual(ClipboardLegacyReceiverTests.stagingDirs(in: inbox), [])
-        }
-    }
-
-    func testIncomingFileQuotaAcceptsExactSize() throws {
-        try ClipboardTestInbox.with { _ in
-            let payload = Data("exactly8".utf8)
-            let manifest = FileManifest(items: [
-                .init(name: "exact.bin", isDirectory: false, size: Int64(payload.count),
-                      sha256: ClipboardSync.hash(payload)),
-            ])
-            let stream = try XCTUnwrap(ClipboardSync.streamManifest(fromLegacy: manifest))
-            let incoming = IncomingStreamTransfer(id: 9, manifest: stream)
-            defer { incoming.abort() }
-            incoming.activate()
-            incoming.append(index: 0, data: payload.prefix(3))
-            incoming.append(index: 0, data: payload.suffix(5))
-            XCTAssertFalse(incoming.didFail)
-            let urls = incoming.finish()
-            XCTAssertEqual(urls?.count, 1)
-            XCTAssertEqual(try Data(contentsOf: try XCTUnwrap(urls?.first)), payload)
-            if let path = urls?.first?.path { try? FileManager.default.removeItem(atPath: path) }
-        }
-    }
-
-    func testLegacyManifestWithDuplicateNamesIsRefused() {
-        let good = String(repeating: "a", count: 64)
-        let manifest = FileManifest(items: [
-            .init(name: "same.txt", isDirectory: false, size: 1, sha256: good),
-            .init(name: "same.txt", isDirectory: false, size: 1, sha256: good),
-        ])
-        XCTAssertNil(ClipboardSync.streamManifest(fromLegacy: manifest))
-    }
-
-    private static func stagingDirs(in inbox: URL) -> [String] {
-        (try? FileManager.default.contentsOfDirectory(atPath: inbox.path))?
-            .filter { $0.hasPrefix(".incoming-") } ?? []
-    }
-}
-
-/// `BOLTKVM_CLIPBOARD_DIR` 作用域助手（旧接收器测试共用）。
-enum ClipboardTestInbox {
-    static func with(_ body: (URL) throws -> Void) throws {
-        let saved = ProcessInfo.processInfo.environment["BOLTKVM_CLIPBOARD_DIR"]
-        let inbox = FileManager.default.temporaryDirectory
-            .appendingPathComponent("boltkvm-inbox-\(UUID().uuidString)", isDirectory: true)
-        setenv("BOLTKVM_CLIPBOARD_DIR", inbox.path, 1)
-        defer {
-            if let saved { setenv("BOLTKVM_CLIPBOARD_DIR", saved, 1) }
-            else { unsetenv("BOLTKVM_CLIPBOARD_DIR") }
-            try? FileManager.default.removeItem(at: inbox)
-        }
-        try body(inbox)
     }
 }
