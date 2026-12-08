@@ -343,12 +343,20 @@ final class ClientController: NSWindowController, NSWindowDelegate {
     private func reconcileFullScreenChrome() {
         guard let window else { return }
         let fullScreen = window.styleMask.contains(.fullScreen)
+        // 全屏时把系统菜单栏从「自动隐藏、顶边滑下」改为「强制隐藏」：
+        // 它沿同一条顶边滑下会盖住顶边 HUD 胶囊（topInset 预留也未必够，
+        // 2026-12-08 实测两次）。HUD 已承载全部会话功能与状态，菜单栏里
+        // 另有一份（「远程」菜单），全屏内不再需要系统菜单栏。
         if fullScreen {
+            NSApp.presentationOptions.insert(.hideMenuBar)
             window.toolbar?.isVisible = false
             if hud == nil { installFullScreenHUD() }
-        } else if hud != nil {
-            removeFullScreenHUD()
-            window.toolbar?.isVisible = true
+        } else {
+            NSApp.presentationOptions.remove(.hideMenuBar)
+            if hud != nil {
+                removeFullScreenHUD()
+                window.toolbar?.isVisible = true
+            }
         }
     }
 
@@ -803,10 +811,11 @@ final class FullScreenHUDView: NSVisualEffectView {
     static let fadeDuration: TimeInterval = 0.15
     /// 顶部触发带高度（pt）。与系统菜单栏/旧工具栏 dwell 手感一致。
     static let topTriggerBandHeight: CGFloat = 4
-    /// HUD 顶边距窗口顶边的悬停距离。全屏下系统菜单栏沿同一条顶边滑下，
-    /// 固定 8pt 时胶囊正好被它盖住（2026-12-08 双端实测）；预留菜单栏高度，
-    /// 菜单栏落下时胶囊恰好停在其下沿，两者互不遮挡。
+    /// HUD 顶边距窗口顶边的悬停距离。菜单栏被强制隐藏（.hideMenuBar，见
+    /// reconcileFullScreenChrome）时贴边 8pt——没有任何东西会再从顶边盖
+    /// 下来；若菜单栏仍在（hideMenuBar 未生效的场合），预留其高度防遮挡。
     static var topInset: CGFloat {
+        if NSApp.presentationOptions.contains(.hideMenuBar) { return 8 }
         let menuBar = NSApp.mainMenu?.menuBarHeight ?? 0
         return menuBar > 0 ? menuBar + 4 : 8
     }
