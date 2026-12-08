@@ -831,17 +831,6 @@ final class QUICTransportTests: XCTestCase {
                      "Wi-Fi 链路必须拒绝广播")
     }
 
-    /// BonjourBrowser.resolveIPv4 的纯文本扫描：抽 IPv4；纯数字端口/垃圾串
-    /// 不能误报。
-    func testResolveIPv4Scanning() {
-        XCTAssertEqual(BonjourBrowser.resolveIPv4(fromText: "10.0.0.2._boltkvm._udp"), "10.0.0.2")
-        XCTAssertEqual(BonjourBrowser.resolveIPv4(fromText: "host mini [fe80::1]:7474"), "")
-        XCTAssertEqual(BonjourBrowser.resolveIPv4(fromText: "192.0.2.7"), "192.0.2.7")
-        XCTAssertEqual(BonjourBrowser.resolveIPv4(fromText: "999.999.999.999 x"), "")
-        XCTAssertEqual(BonjourBrowser.resolveIPv4(fromText: "port 7474 only"), "")
-        XCTAssertEqual(BonjourBrowser.resolveIPv4(fromText: "a1.2.3.4"), "1.2.3.4")
-    }
-
     // MARK: - T3 GUI Bonjour 接线 + ClientConnector 握手闭环
 
     /// GUI 启动的被控端 helper argv：必须带 --advertise（Bonjour 广播）与

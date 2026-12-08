@@ -198,7 +198,7 @@ final class BonjourBrowser: @unchecked Sendable {
                 // 解析收尾经 merging(address:port:forID:into:) 把真实端口随
                 // 地址一并回填。此前这里写死 7474，非默认端口的被控端被发现
                 // 行双击直连与「+」保存时都会拿错端点。
-                let host = DiscoveredHost(name: parsed.name ?? name, host: Self.resolveIPv4(result.endpoint),
+                let host = DiscoveredHost(name: parsed.name ?? name, host: "",
                                           port: 0, fingerprintPrefix: parsed.fingerprintPrefix ?? "",
                                           link: parsed.link, quic: parsed.quic)
                 // 同一服务在多个接口上广播会到多份结果（同 id）：只留第一份，
@@ -222,43 +222,6 @@ final class BonjourBrowser: @unchecked Sendable {
             }
             for host in hosts where host.host.isEmpty { self.resolveMissing(host) }
         }
-    }
-
-    /// 浏览结果端点 → IPv4 字符串。mDNS 名字解析是异步且依赖本机配置，浏览阶段
-    /// 直接从端点描述里取数字地址；失败返回空串（主机仍显示，连接需手动填 IP）。
-    static func resolveIPv4(_ endpoint: NWEndpoint) -> String {
-        resolveIPv4(fromText: String(describing: endpoint))
-    }
-
-    /// 纯函数版（单测直接喂字符串）：四个 0-255 段、点分隔，且段后不再紧跟数字
-    /// 或点——"7474" 这类端口数字不会被误当地址。手写扫描不用 Regex 字面量：
-    /// Swift 6.4 词法器对 /…/ 内 {1,3} 有已知的解析坑。
-    static func resolveIPv4(fromText text: String) -> String {
-        let chars = Array(text)
-        var i = 0
-        while i < chars.count {
-            guard chars[i].isNumber else { i += 1; continue }
-            var octets: [String] = [], j = i, ok = true
-            for _ in 0..<4 {
-                var digits = ""
-                while j < chars.count, chars[j].isNumber, digits.count < 3 {
-                    digits.append(chars[j]); j += 1
-                }
-                guard !digits.isEmpty, Int(digits) ?? 256 <= 255 else { ok = false; break }
-                octets.append(digits)
-                if octets.count < 4 {
-                    guard j < chars.count, chars[j] == "." else { ok = false; break }
-                    j += 1
-                }
-            }
-            // 后面紧跟数字说明这不是完整地址（"1.2.3.45" 被截断读成 "1.2.3.4"）；
-            // 跟点（服务类型 "_udp" 等）或字母是合法边界。
-            if ok, octets.count == 4, !(j < chars.count && chars[j].isNumber) {
-                return octets.joined(separator: ".")
-            }
-            i = max(i + 1, j > i ? j : i + 1)
-        }
-        return ""
     }
 
     func start() {
@@ -287,8 +250,8 @@ final class BonjourBrowser: @unchecked Sendable {
         return hosts
     }
 
-    /// 给「地址待解析」的发现在补真实解析。浏览结果端点只带服务名，描述文本
-    /// 里没有数字 IP（resolveIPv4 扫不到）→ 这行既不能直连，也进不了
+    /// 给「地址待解析」的发现在补真实解析。浏览结果端点只带服务名、不带
+    /// 地址 → 这行既不能直连，也进不了
     /// host:port 对账去重，就是列表里的死行。解析走 dnssd（dns-sd 同款 C
     /// API）：DNSServiceResolve 拿 SRV 目标主机名，DNSServiceGetAddrInfo
     /// 枚举它的全部 IPv4（带到达接口），只读不连，对被控端零打扰；多接口
