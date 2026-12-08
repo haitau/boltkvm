@@ -108,6 +108,20 @@ final class QUICTransportTests: XCTestCase {
 
     // MARK: - QUIC 回环
 
+    /// 客户端半边完整握手（challenge → 应答 → authOk → 装会话密钥 → 钉住
+    /// TLS 1.3）。makeAuthenticatedQUICPair 与重连测试（T2 测试 A）共用。
+    private func completeClientHandshake(_ client: QUICTransport) throws {
+        let (_, challengePayload) = try client.recvFrame()
+        let derived = try respondToAuthChallenge(conn: client, payload: challengePayload, secret: testSecret)
+        let (okHeader, okPayload) = try client.recvFrame()
+        XCTAssertEqual(okHeader.type, .authOk, "client handshake must reach authOk")
+        try enableClientEncryption(conn: client, nonce: derived.transportSalt, key: derived.key,
+                                   forwardSecrecy: authOkFlags(okPayload) & FLAG_SUPPORTS_KEY_EXCHANGE != 0)
+        XCTAssertTrue(client.hasSessionCipher)
+        // QUIC 路径必须真的跑 TLS 1.3（0x0304）。
+        XCTAssertEqual(client.negotiatedTLSVersion, 0x0304, "QUIC transport must negotiate TLS 1.3")
+    }
+
     /// 在 loopback 上拉起一对完成应用层认证的 QUIC 传输。server 在队列线程
     /// 跑 authenticateServer（与生产同一份握手代码），客户端用
     /// respondToAuthChallenge + enableClientEncryption（同一份客户端握手）。
@@ -139,13 +153,7 @@ final class QUICTransportTests: XCTestCase {
         }
 
         let client = try QUICTransport.connect(host: "127.0.0.1", port: port)
-        let (_, challengePayload) = try client.recvFrame()
-        let derived = try respondToAuthChallenge(conn: client, payload: challengePayload, secret: testSecret)
-        let (okHeader, okPayload) = try client.recvFrame()
-        XCTAssertEqual(okHeader.type, .authOk, "client handshake must reach authOk")
-        try enableClientEncryption(conn: client, nonce: derived.transportSalt, key: derived.key,
-                                   forwardSecrecy: authOkFlags(okPayload) & FLAG_SUPPORTS_KEY_EXCHANGE != 0)
-        XCTAssertTrue(client.hasSessionCipher)
+        try completeClientHandshake(client)
         XCTAssertEqual(serverSem.wait(timeout: .now() + 10), .success)
         XCTAssertNil(serverError, "server handshake failed: \(String(describing: serverError))")
         guard let server = serverTransport else {
@@ -153,8 +161,6 @@ final class QUICTransportTests: XCTestCase {
             throw POSIXError(.ECONNRESET)
         }
         XCTAssertTrue(server.hasSessionCipher)
-        // QUIC 路径必须真的跑 TLS 1.3（0x0304）。
-        XCTAssertEqual(client.negotiatedTLSVersion, 0x0304, "QUIC transport must negotiate TLS 1.3")
         return (server, client, handle)
     }
 
@@ -365,6 +371,174 @@ final class QUICTransportTests: XCTestCase {
         server.close()
         handle.close()
         _ = serverGroup.wait(timeout: .now() + 5)
+    }
+
+    /// 测试 A（T2 任务单）：同一 QUICListenerHandle 上连续完成 2 次完整循环
+    /// （连接 → 认证 → 收发帧 → 双端 close → 再连接 → 认证 → 收发帧）。
+    /// T2 之前首个客户端断开把单引擎 closedFlag 永久置位、取消监听任务，
+    /// 第二次连接永远等不到；拆分后监听必须原样活着，第二次连接完整成功。
+    func testQUICListenerSurvivesSessionCloseAndAcceptsReconnect() throws {
+        guard quicTransportAvailable else {
+            throw XCTSkip("QUIC transport needs macOS 26+ (this host reports otherwise)")
+        }
+        let handle = try QUICTransport.prepareListener(port: 0, bindSpec: "127.0.0.1", txtRecord: nil)
+        defer { handle.close() }
+        let port = try XCTUnwrap(handle.boundPort, "listener did not report a bound port")
+
+        for round in 1...2 {
+            // 服务端 accept + 生产握手（与 makeAuthenticatedQUICPair 同一份代码）。
+            let serverSem = DispatchSemaphore(value: 0)
+            nonisolated(unsafe) var serverTransport: QUICTransport?
+            nonisolated(unsafe) var serverError: Error?
+            DispatchQueue.global().async {
+                do {
+                    guard let t = try handle.waitConnection(timeoutSeconds: 10) else {
+                        serverError = POSIXError(.ETIMEDOUT)
+                        serverSem.signal()
+                        return
+                    }
+                    serverTransport = t
+                    _ = try authenticateServer(conn: t, secret: self.testSecret, timeoutSeconds: 5)
+                } catch {
+                    serverError = error
+                }
+                serverSem.signal()
+            }
+
+            let client = try QUICTransport.connect(host: "127.0.0.1", port: port)
+            try completeClientHandshake(client)
+            XCTAssertEqual(serverSem.wait(timeout: .now() + 10), .success)
+            XCTAssertNil(serverError, "round \(round) server handshake failed: \(String(describing: serverError))")
+            let server = try XCTUnwrap(serverTransport, "round \(round) must produce a server transport")
+            XCTAssertTrue(server.hasSessionCipher, "round \(round): server must have session ciphers")
+
+            // 收发一帧（bulk 双向）：会话真的可用，而不只是握手过了。
+            let mark = sequencedPayload(Int64(round), extra: 32)
+            try client.send(packet(type: .clipboard, payload: mark))
+            let (hdr, body) = try server.recvFrame(from: .bulk)
+            XCTAssertEqual(hdr.type, .clipboard, "round \(round): bulk frame must arrive")
+            XCTAssertEqual(body, mark)
+            try server.send(packet(type: .clipboard, payload: mark))
+            let (echoHdr, echoBody) = try client.recvFrame(from: .bulk)
+            XCTAssertEqual(echoHdr.type, .clipboard, "round \(round): bulk echo must arrive")
+            XCTAssertEqual(echoBody, mark)
+
+            // 断开：两个会话对象各自关闭。T2 之前这一步会把监听永久杀死。
+            client.close()
+            server.close()
+        }
+    }
+
+    /// 测试 B（T2 任务单）：多并发线程同时向已加密 QUIC 传输的 .control 流
+    /// 发帧——「取 nonce → seal → 发出」必须原子串行（T2 后 seal 在本流
+    /// queue.sync 内），对端全部解密成功、零 EPROTO、零重复载荷。对标
+    /// testLegacyTCPTransportConcurrentSendersKeepNonceOrder。反向验证口径：
+    /// 把 seal 移回 queue.sync 外（T2 之前形态）本用例能复现解密失败断连。
+    func testQUICConcurrentControlSendersKeepNonceOrder() throws {
+        let (server, client, handle) = try makeAuthenticatedQUICPair()
+
+        let threads = 6
+        let perThread = 40
+        let total = threads * perThread
+        let finished = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var payloads = Set<Data>()
+        nonisolated(unsafe) var readError: Error?
+
+        // 服务端读者：.control 上逐帧解密。任何一帧解不开（nonce 错位）都
+        // 在这里以解密错误/EPROTO 显形。
+        DispatchQueue.global().async { [weak server] in
+            guard let server else { finished.signal(); return }
+            for _ in 0..<total {
+                do {
+                    let (head, body) = try server.recvFrame(from: .control)
+                    guard head.type == .input, body.count == 4 + 2048 else {
+                        readError = POSIXError(.EBADMSG)
+                        break
+                    }
+                    payloads.insert(body)
+                } catch {
+                    readError = error
+                    break
+                }
+            }
+            finished.signal()
+        }
+        DispatchQueue.concurrentPerform(iterations: threads) { t in
+            for i in 0..<perThread {
+                let n = t * perThread + i
+                var body = Data([UInt8((n >> 24) & 0xff), UInt8((n >> 16) & 0xff),
+                                 UInt8((n >> 8) & 0xff), UInt8(n & 0xff)])
+                // 2 KiB 填充：拉长 seal 耗时、扩大可观测的乱序窗口，也是真实
+                // 剪贴板/文件帧的量级。
+                body.append(Data(repeating: 0x5A, count: 2048))
+                try? client.send(packet(type: .input, flags: 0, ptsMicros: 0, payload: body))
+            }
+        }
+        XCTAssertEqual(finished.wait(timeout: .now() + 30), .success)
+        XCTAssertNil(readError, "reader failed: \(String(describing: readError))")
+        XCTAssertEqual(payloads.count, total,
+                       "duplicate payloads: a nonce was reused through the QUIC transport")
+        client.close()
+        server.close()
+        handle.close()
+    }
+
+    /// 测试 C（T2 任务单）：多流模式下 recvTimeout = 1 s，只在 .control 上
+    /// 持续心跳，.bulk/.audio 静默超过 2.5 s——会话必须存活，之后往 .bulk
+    /// 发一帧仍能投递到 onClipboard；随后对端关闭连接，pump.run() 必须在
+    /// 1 秒内以错误退出而不挂死。
+    func testMultiStreamIdleLanesSurviveAndFatalCloseExitsFast() throws {
+        guard quicTransportAvailable else {
+            throw XCTSkip("QUIC transport needs macOS 26+ (this host reports otherwise)")
+        }
+        let (server, client, handle) = try makeAuthenticatedQUICPair()
+        client.setRecvTimeout(1)
+
+        let clipboardSem = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var clipboardPayload: Data?
+        let pump = SessionPump(transport: client, decoder: VideoDecoder())
+        pump.requireAuthenticatedTransport = false   // 裸 pump：认证已由 pair 助手完成
+        pump.onClipboard = { payload in
+            clipboardPayload = payload
+            clipboardSem.signal()
+        }
+
+        let pumpDone = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var pumpError: Error?
+        nonisolated(unsafe) var pumpExitedAt: UInt64 = 0
+        DispatchQueue.global().async {
+            do { try pump.run() } catch { pumpError = error }
+            pumpExitedAt = DispatchTime.now().uptimeNanoseconds
+            pumpDone.signal()
+        }
+
+        // 10 × 300 ms 心跳只走 .control（共 3 s > 2.5 s 静默窗口）。
+        for i in 0..<10 {
+            try server.send(packet(type: .heartbeat, ptsMicros: Int64(i),
+                                   payload: sequencedPayload(Int64(i))))
+            usleep(300_000)
+        }
+
+        // 静默 3 s 后会话必须仍存活：往 .bulk 发一帧，onClipboard 必须收到。
+        let bulkMark = Data("bulk-after-3s-idle".utf8)
+        try server.send(packet(type: .clipboard, payload: bulkMark))
+        XCTAssertEqual(clipboardSem.wait(timeout: .now() + 5), .success,
+                       "audio/bulk 空闲 3 s 后会话必须仍存活（bulk 帧可投递）")
+        XCTAssertEqual(clipboardPayload, bulkMark)
+        XCTAssertEqual(pumpDone.wait(timeout: .now()), .timedOut,
+                       "audio/bulk 空闲超时不得结束 pump.run()")
+
+        // 致命断开：对端关连接，pump.run() 必须在 1 秒内以错误退出。
+        let closedAt = DispatchTime.now().uptimeNanoseconds
+        server.close()
+        XCTAssertEqual(pumpDone.wait(timeout: .now() + 5), .success,
+                       "对端断开后 pump.run() 必须退出（不挂死）")
+        let elapsed = Double(pumpExitedAt - closedAt) / 1e9
+        XCTAssertLessThan(elapsed, 1.0,
+                          "fatal close must tear the pump down within 1 s (took \(String(format: "%.3f", elapsed))s)")
+        XCTAssertNotNil(pumpError, "pump must exit with error (ECONNRESET), not success")
+        client.close()
+        handle.close()
     }
 
     /// 错密钥必须在应用层握手被拒（加密层换 QUIC ≠ 免认证）。服务端用

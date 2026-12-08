@@ -184,10 +184,11 @@ func makeQUICIdentity() -> sec_identity_t? {
 // MARK: - QUICTransport（无门控门面）
 //
 // 编译期门控：macOS 26 绑定类型（NetworkListener<QUIC> / NetworkConnection<QUIC>
-// / QUIC.Stream）只出现在下方 @available(macOS 26.0, *) 的 QUICEngine 内；
-// QUICEngine 直接满足 SessionTransport / QUICListenerHandle（签名里没有
-// macOS 26 类型）。无门控门面只持有一个 existential 转发（Swift 的 stored
-// property 不能带可用性标注）；运行时 #available 检查只在工厂入口出现一次。
+// / QUIC.Stream）只出现在下方 @available(macOS 26.0, *) 的 QUICListener 与
+// QUICEngine 内；QUICListener 满足 QUICListenerHandle（服务端监听，T2 拆分），
+// QUICEngine 是纯会话对象、直接满足 SessionTransport（签名里没有 macOS 26
+// 类型）。无门控门面只持有 existential 转发（Swift 的 stored property 不能带
+// 可用性标注）；运行时 #available 检查只在工厂入口出现一次。
 
 var quicTransportAvailable: Bool {
     if #available(macOS 26.0, *) { return true }
@@ -284,23 +285,25 @@ final class QUICTransport: SessionTransport, @unchecked Sendable {
     }
 
     /// 长驻监听句柄：证书与监听只装配一次，waitConnection 可按小超时反复
-    /// 调用（auto 模式的轮询切片），close 释放端口。
+    /// 调用（auto 模式的轮询切片），close 释放端口。T2 拆分后返回 QUICListener
+    /// ——监听与单次会话是两个对象，会话级 close 不再触碰监听。
     static func prepareListener(port: UInt16, bindSpec: String,
                                 txtRecord: [String: String]?) throws -> Handle {
         guard #available(macOS 26.0, *) else { throw QUICTransportError.unavailable }
         guard let identity = makeQUICIdentity() else { throw QUICTransportError.identityUnavailable }
-        let engine = QUICEngine(isClient: false)
-        try engine.startListener(port: port, bindSpec: bindSpec, identity: identity, txtRecord: txtRecord)
-        return engine
+        let listener = QUICListener()
+        try listener.startListener(port: port, bindSpec: bindSpec, identity: identity, txtRecord: txtRecord)
+        return listener
     }
 }
 
-/// 一条 QUIC 会话（服务端含监听）的完整状态：证书与 NetworkListener 只装配
-/// 一次、连接逐条接入同一引擎；每流一条串行发送管道 + 一对 HKDF 子密钥，
-/// 入站帧重组解密后进共享归并队列。wire 帧形状与 TCP 逐字节一致（20 字节头
-/// + seal(body) + tag），认证握手原样跑在 control 流上。
+/// 一条 QUIC 会话的完整状态（T2 拆分后每连接一个实例；监听侧状态整体在
+/// QUICListener）：每流一条串行发送管道 + 一对 HKDF 子密钥，入站帧重组解密
+/// 后进共享归并队列。sendCiphers/recvCiphers/registeredLanes/connection 随
+/// 实例天然会话私有，跨会话污染从结构上消失。wire 帧形状与 TCP 逐字节一致
+/// （20 字节头 + seal(body) + tag），认证握手原样跑在 control 流上。
 @available(macOS 26.0, *)
-final class QUICEngine: SessionTransport, QUICListenerHandle, @unchecked Sendable {
+final class QUICEngine: SessionTransport, @unchecked Sendable {
     /// 单次 stream.send 分片上限：T8 实测 ≥1 MiB 偶发 ETIMEDOUT，256 KiB 全程
     /// 稳定（docs/reports/2026-12-07-m3-spikes.md 偏差记录 5）。
     static let sendChunkBytes = 256 * 1024
@@ -315,25 +318,20 @@ final class QUICEngine: SessionTransport, QUICListenerHandle, @unchecked Sendabl
     private var streams: [StreamClass: QUIC.Stream<QUICStream>] = [:]
     private var registeredLanes: Set<StreamClass> = []
     // 归并入站队列：服务端/握手按到达顺序消费，客户端多流按等级过滤，不并存。
-    private let mergedLock = NSLock()
+    // NSCondition 一把锁兼护队列状态并挂条件等待：帧到达/EOF/错误即
+    // broadcast()，等待方各自按「本等级有帧或已结束」谓词复查——跨流错唤醒
+    // 不再空睡（T2：旧单信号量实现里错唤醒最高空等 1,000 ms）。
+    private let mergedCondition = NSCondition()
     private var mergedQueue: [(streamClass: StreamClass, header: PacketHeader, payload: Data)] = []
     private var mergedEOF = false
     private var mergedError: Error?
-    private let mergedSignal = DispatchSemaphore(value: 0)
     private let stateLock = NSLock()
     private var recvTimeout: Int = TCPConnection.sessionRecvTimeout
     private nonisolated(unsafe) var connection: NetworkConnection<QUIC>?
-    private nonisolated(unsafe) var listenerRunner: Task<Void, Never>?
     private var closedFlag = false
     private let readerLock = NSLock()
     private var readerTasks: [Task<Void, Never>] = []
     private(set) var negotiatedTLSVersion: UInt16 = 0
-    // 监听侧状态（server-only）。acceptGeneration 在每条连接的四条流就位时 +1。
-    private var listener: NetworkListener<QUIC>?
-    private let ready = DispatchSemaphore(value: 0)
-    private let acceptLock = NSLock()
-    private nonisolated(unsafe) var listenerFailed: Error?
-    private var acceptGeneration = 0
 
     init(isClient: Bool) {
         self.isClient = isClient
@@ -343,84 +341,6 @@ final class QUICEngine: SessionTransport, QUICListenerHandle, @unchecked Sendabl
         }
         sendQueues = queues
     }
-
-    // MARK: server listener
-
-    /// 装配并启动监听（Bonjour TXT 可选）。证书与监听只装配一次，waitConnection
-    /// 可按小超时反复调用（auto 模式的轮询切片）。
-    func startListener(port: UInt16, bindSpec: String, identity: sec_identity_t,
-                       txtRecord: [String: String]?) throws {
-        let params = NWParameters()
-        params.requiredLocalEndpoint = try Self.endpoint(for: try resolveBindAddress(bindSpec), port: port)
-        // 不设 allowLocalEndpointReuse：实测它与 QUIC 连接的路径选择冲突
-        // （accept 出来的连接 waiting(ENETDOWN)，握手 ETIMEDOUT）。端口占用
-        // 让监听直接失败（auto 模式按瞬时错误重试）。
-        let made: NetworkListener<QUIC>
-        if let txtRecord {
-            var serviceTXT = NWTXTRecord()
-            for (k, v) in txtRecord { serviceTXT.setEntry(.string(v), for: k) }
-            made = try NetworkListener<QUIC>(
-                for: .bonjour(name: nil, type: DiscoveryConstants.serviceType, txtRecord: serviceTXT),
-                using: .parameters(initialParameters: params) { Self.makeOptions(identity: identity, trustPeer: false) })
-        } else {
-            made = try NetworkListener<QUIC>(
-                for: nil,
-                using: .parameters(initialParameters: params) { Self.makeOptions(identity: identity, trustPeer: false) })
-        }
-        listener = made
-        made.onStateUpdate { [weak self] _, state in
-            switch state {
-            case .ready: self?.ready.signal()
-            case .failed(let e): self?.markListenerFailed(e)
-            default: break
-            }
-        }
-        // 连接处理器闭包持有 engine 到会话结束（处理器提前返回会被框架拆连接
-        // ——握手能过、数据能发，~100ms 后两端 ETIMEDOUT）。
-        let runner = Task { [weak self] in
-            do {
-                try await made.run { [weak self] conn in
-                    guard let self else { return }
-                    await self.adopt(connection: conn)
-                }
-            } catch {
-                self?.markListenerFailed(error)
-            }
-        }
-        listenerRunner = runner
-        guard ready.wait(timeout: .now() + 5) == .success, listenerFailed == nil else {
-            runner.cancel()
-            throw listenerFailed ?? QUICTransportError.streamSetupFailed("listener not ready")
-        }
-    }
-
-    private func markListenerFailed(_ error: Error) {
-        acceptLock.lock()
-        if listenerFailed == nil { listenerFailed = error }
-        acceptLock.unlock()
-        ready.signal()
-    }
-
-    /// 等一条连接 + 四条流就位；nil = 超时或监听已失败（监听继续活着，可再等）。
-    func waitConnection(timeoutSeconds: Double) throws -> QUICTransport? {
-        acceptLock.lock()
-        let gen = acceptGeneration
-        let failed = listenerFailed != nil
-        acceptLock.unlock()
-        if failed { return nil }
-        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(max(0.05, timeoutSeconds) * 1e9)
-        func adopted() -> Bool {
-            acceptLock.lock(); defer { acceptLock.unlock() }
-            return acceptGeneration > gen
-        }
-        while !adopted(), DispatchTime.now().uptimeNanoseconds < deadline {
-            usleep(20_000)
-        }
-        return adopted() ? QUICTransport(engine: self) : nil
-    }
-
-    /// 实际绑定的 UDP 端口（port 0 = 内核分配；回环测试用它拿端口）。
-    var boundPort: UInt16? { listener?.port?.rawValue }
 
     // MARK: ciphers
 
@@ -468,23 +388,26 @@ final class QUICEngine: SessionTransport, QUICListenerHandle, @unchecked Sendabl
                    body: body)
     }
 
-    /// 提交一个已 seal 的帧（header + ciphertext + tag 分片提交）。queue.sync
-    /// 保证同一流上调用顺序 == 线上字节顺序，与 TCPConnection 的「seal 与写
-    /// 同锁」语义一致；bulk 打满时自然形成背压（超时由 idleTimeout 30 s 兜底）。
+    /// 提交一帧（header + ciphertext + tag 分片提交）。取 sendCiphers[cls]、
+    /// seal 与流上写入全在本流的串行 queue.sync 内完成：「取 nonce → 加密 →
+    /// 发出」严格原子串行——并发写同一流时后 seal 的帧不可能先上线（nonce
+    /// 乱序会让对端解密失败断连；T2 反向验证即用并发 .control 测试钉住），
+    /// 与 TCPConnection 的「seal 与写同锁」语义一致；bulk 打满时自然形成背压
+    /// （超时由 idleTimeout 30 s 兜底）。
     private func submit(on cls: StreamClass, headerData: Data, body: Data) throws {
         guard let queue = sendQueues[cls] else { throw POSIXError(.EBADF) }
-        cipherLock.lock()
-        let cipher = sendCiphers[cls]
-        cipherLock.unlock()
-        let (sealedHeader, sealedBody, sealedTag) =
-            cipher.map { $0.seal(header: headerData, body: body) } ?? (headerData, body, Data())
-        // ChaChaPoly.SealedBox.ciphertext 是 combined 的切片（startIndex=12）：
-        // 分片 subdata 用绝对索引，必须先 Data(...) 拷贝重定基，否则 slice 上
-        // 0..<count 直接越界崩溃（2026-12-07 实测）。
-        let headData = Data(sealedHeader), bodyData = Data(sealedBody), tagData = Data(sealedTag)
         nonisolated(unsafe) var thrown: Error?
         let sem = DispatchSemaphore(value: 0)
         queue.sync {
+            cipherLock.lock()
+            let cipher = sendCiphers[cls]
+            cipherLock.unlock()
+            let (sealedHeader, sealedBody, sealedTag) =
+                cipher.map { $0.seal(header: headerData, body: body) } ?? (headerData, body, Data())
+            // ChaChaPoly.SealedBox.ciphertext 是 combined 的切片（startIndex=12）：
+            // 分片 subdata 用绝对索引，必须先 Data(...) 拷贝重定基，否则 slice 上
+            // 0..<count 直接越界崩溃（2026-12-07 实测）。
+            let headData = Data(sealedHeader), bodyData = Data(sealedBody), tagData = Data(sealedTag)
             streamLock.lock()
             let s = streams[cls]
             streamLock.unlock()
@@ -511,41 +434,43 @@ final class QUICEngine: SessionTransport, QUICListenerHandle, @unchecked Sendabl
     // MARK: receive（归并队列）
 
     private func pushMerged(cls: StreamClass, header: PacketHeader, payload: Data) {
-        mergedLock.lock()
+        mergedCondition.lock()
         mergedQueue.append((cls, header, payload))
-        mergedLock.unlock()
-        mergedSignal.signal()
+        mergedCondition.broadcast()
+        mergedCondition.unlock()
     }
 
     private func noteSessionEOF(_ error: Error?) {
-        mergedLock.lock()
+        mergedCondition.lock()
         mergedEOF = true
         if let error, mergedError == nil { mergedError = error }
-        mergedLock.unlock()
-        mergedSignal.signal()
+        mergedCondition.broadcast()
+        mergedCondition.unlock()
     }
 
     /// 归并读公共循环：`match` 取第一帧（归并读）或按等级过滤（多流并发收包
     /// ——一条大视频帧不会拖住 audio/bulk 的消费）。超时 ETIMEDOUT，会话结束
-    /// ECONNRESET。
+    /// ECONNRESET。等待挂在条件变量上，谓词是「本等级有帧或已 EOF/出错」：
+    /// 其他流的帧到达会 broadcast 唤醒，但本等级无帧时立即回睡且**等满剩余
+    /// 时限**（T2：删掉旧实现 `min(1000, ...)` 的 1 秒兜底上限，目标线程
+    /// 毫秒级唤醒，不再有空睡上限）。归并语义不变：流内顺序不变、跨流到达
+    /// 序即归并序；握手阶段无过滤读不受影响。
     private func recvFrame(where match: (StreamClass) -> Bool) throws -> (PacketHeader, Data) {
         stateLock.lock(); let timeout = recvTimeout; stateLock.unlock()
         let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(max(0, timeout)) * 1_000_000_000
+        mergedCondition.lock()
+        defer { mergedCondition.unlock() }
         while true {
-            mergedLock.lock()
             if let idx = mergedQueue.firstIndex(where: { match($0.streamClass) }) {
                 let next = mergedQueue.remove(at: idx)
-                mergedLock.unlock()
                 return (next.header, next.payload)
             }
             let dead = mergedEOF, err = mergedError
-            mergedLock.unlock()
             if let err { throw err }
             if dead { throw POSIXError(.ECONNRESET) }
             let now = DispatchTime.now().uptimeNanoseconds
             if now >= deadline { throw POSIXError(.ETIMEDOUT) }
-            let remainingMs = Int((deadline - now) / 1_000_000)
-            _ = mergedSignal.wait(timeout: .now() + Double(min(1000, max(1, remainingMs))) / 1000.0)
+            mergedCondition.wait(until: Date().addingTimeInterval(Double(deadline - now) / 1e9))
         }
     }
 
@@ -561,15 +486,14 @@ final class QUICEngine: SessionTransport, QUICListenerHandle, @unchecked Sendabl
 
     func waitReadable(seconds: Int) -> Bool {
         let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(max(0, seconds)) * 1_000_000_000
+        mergedCondition.lock()
+        defer { mergedCondition.unlock() }
         while true {
-            mergedLock.lock()
             let hasData = !mergedQueue.isEmpty || mergedEOF
-            mergedLock.unlock()
             if hasData { return true }
             let now = DispatchTime.now().uptimeNanoseconds
             if now >= deadline { return false }
-            let remainingMs = Int((deadline - now) / 1_000_000)
-            _ = mergedSignal.wait(timeout: .now() + Double(min(1000, max(1, remainingMs))) / 1000.0)
+            mergedCondition.wait(until: Date().addingTimeInterval(Double(deadline - now) / 1e9))
         }
     }
 
@@ -577,15 +501,15 @@ final class QUICEngine: SessionTransport, QUICListenerHandle, @unchecked Sendabl
         stateLock.lock(); recvTimeout = max(0, seconds); stateLock.unlock()
     }
 
-    /// 幂等关闭：每条流走自己的发送管道发优雅 FIN（尽力而为），随后结束
-    /// 监听任务与读者任务。新绑定没有显式 cancel——连接级关闭 = 四条流
-    /// endOfStream，对端读者随之 EOF。
+    /// 幂等关闭**本会话**：每条流走自己的发送管道发优雅 FIN（尽力而为），
+    /// 随后结束本连接的读者任务。T2 拆分后 close 不再触碰监听任务——
+    /// QUICListener 继续接受下一次连接（首个客户端断开不再杀死监听）。
+    /// 新绑定没有显式 cancel——连接级关闭 = 四条流 endOfStream，对端读者
+    /// 随之 EOF。
     func close() {
         stateLock.lock()
         let first = !closedFlag
         closedFlag = true
-        let runner = listenerRunner
-        listenerRunner = nil
         stateLock.unlock()
         guard first else { return }
         streamLock.lock()
@@ -596,7 +520,6 @@ final class QUICEngine: SessionTransport, QUICListenerHandle, @unchecked Sendabl
         for (cls, s) in streams {
             sendQueues[cls]?.async { Task { try? await s.send(Data(), endOfStream: true) } }
         }
-        runner?.cancel()
         noteSessionEOF(POSIXError(.ECONNRESET))
         readerLock.lock()
         let tasks = readerTasks
@@ -679,10 +602,15 @@ final class QUICEngine: SessionTransport, QUICListenerHandle, @unchecked Sendabl
 
     // MARK: server accept
 
-    /// accept 侧把就绪的 QUIC 连接接入引擎。`conn.inboundStreams` 是「流序列
-    /// 结束才返回」的阻塞调用，整个注册过程挂到后台任务；四条流的 1 字节
-    /// 标签全部登记完即解除 waitConnection 的等待——调用方在此之前不能发帧。
-    func adopt(connection conn: NetworkConnection<QUIC>) {
+    /// accept 侧把就绪的 QUIC 连接接入**本会话引擎**。`conn.inboundStreams`
+    /// 是「流序列结束才返回」的阻塞调用，整个注册过程挂到后台任务；四条流
+    /// 的 1 字节标签全部登记完即回调 onComplete（QUICListener 据此把引擎
+    /// 入队并 signal 唤醒 waitConnection，T2：信号量替代 acceptGeneration
+    /// 轮询）——调用方在此之前不能发帧。注册中途出错回调 onAbandoned，
+    /// 让监听方释放这半接入的引擎。
+    func adopt(connection conn: NetworkConnection<QUIC>,
+               onComplete: @escaping @Sendable (QUICEngine) -> Void,
+               onAbandoned: @escaping @Sendable (QUICEngine) -> Void) {
         stateLock.lock(); connection = conn; stateLock.unlock()
         let task = Task { [weak self] in
             do {
@@ -697,15 +625,15 @@ final class QUICEngine: SessionTransport, QUICListenerHandle, @unchecked Sendabl
                     self.streamLock.unlock()
                     guard fresh else { return }
                     self.pumpStream(stream, cls: cls)
-                    if complete {
-                        self.acceptLock.lock()
-                        self.acceptGeneration += 1
-                        self.acceptLock.unlock()
-                    }
+                    if complete { onComplete(self) }
                 }
             } catch {
-                // 连接被关/坏流：结束会话（读方以 ECONNRESET 收场）。
-                self?.noteSessionEOF(POSIXError(.ECONNRESET))
+                // 连接被关/坏流：结束会话（读方以 ECONNRESET 收场），并让
+                // 监听方丢弃这个未就位的引擎。
+                if let self {
+                    self.noteSessionEOF(POSIXError(.ECONNRESET))
+                    onAbandoned(self)
+                }
             }
         }
         track(task)
@@ -749,8 +677,12 @@ final class QUICEngine: SessionTransport, QUICListenerHandle, @unchecked Sendabl
 
     static func connectAsClient(host: String, port: UInt16, timeoutSeconds: Double) async throws -> QUICEngine {
         let engine = QUICEngine(isClient: true)
+        // 监听侧 endpoint(for:port:) 同款安全写法：坏端口显式报错，不强制解包。
+        guard let quicPort = NWEndpoint.Port(rawValue: port) else {
+            throw QUICTransportError.streamSetupFailed("bad port \(port)")
+        }
         let conn = NetworkConnection<QUIC>(
-            to: NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!),
+            to: NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: quicPort),
             using: { makeOptions(identity: nil, trustPeer: true) })
         engine.stateLock.lock(); engine.connection = conn; engine.stateLock.unlock()
         let t0 = DispatchTime.now().uptimeNanoseconds
@@ -780,5 +712,148 @@ final class QUICEngine: SessionTransport, QUICListenerHandle, @unchecked Sendabl
             engine.pumpStream(stream, cls: cls)
         }
         return engine
+    }
+}
+
+// MARK: - QUICListener（服务端监听，T2 拆分）
+
+/// 服务端 QUIC 监听句柄：证书与 NetworkListener 只装配一次；每条接入的连接
+/// 创建**全新** QUICEngine——sendCiphers/recvCiphers/registeredLanes/connection
+/// 随实例会话私有，跨会话污染从结构上消失。四条流标签登记完毕的引擎进 FIFO
+/// 队列并 signal，waitConnection 在信号量上取队首（T2：删掉 acceptGeneration
+/// + usleep(20 ms) 轮询）。监听级 close 只结束监听任务；会话级 QUICTransport
+/// .close() 只关本连接的引擎——首个客户端断开不再永久杀死监听（T2 修复：
+/// 同一 QUICListenerHandle 可反复重连）。
+@available(macOS 26.0, *)
+final class QUICListener: QUICListenerHandle, @unchecked Sendable {
+    private var listener: NetworkListener<QUIC>?
+    private nonisolated(unsafe) var listenerRunner: Task<Void, Never>?
+    private let ready = DispatchSemaphore(value: 0)
+    private let acceptLock = NSLock()
+    private nonisolated(unsafe) var listenerFailed: Error?
+    /// 接入中（四条流未登记完）的会话引擎：监听在此持有强引用直到就位或
+    /// 废弃——连接处理器返回后，连接由 adopt 任务与这份引用共同保活（与
+    /// 单引擎时代「监听句柄全程持有引擎」的存活保证等价；处理器提前返回
+    /// 会被框架拆连接，T8 探针记录）。
+    private var adopting: [QUICEngine] = []
+    /// 已就位等待取走的会话引擎，FIFO。
+    private var readyQueue: [QUICEngine] = []
+    private let acceptSignal = DispatchSemaphore(value: 0)
+
+    /// 实际绑定的 UDP 端口（port 0 = 内核分配；回环测试用它拿端口）。
+    var boundPort: UInt16? { listener?.port?.rawValue }
+
+    /// 装配并启动监听（Bonjour TXT 可选）。证书与监听只装配一次，waitConnection
+    /// 可按小超时反复调用（auto 模式的轮询切片）。
+    func startListener(port: UInt16, bindSpec: String, identity: sec_identity_t,
+                       txtRecord: [String: String]?) throws {
+        let params = NWParameters()
+        params.requiredLocalEndpoint = try QUICEngine.endpoint(for: try resolveBindAddress(bindSpec), port: port)
+        // 不设 allowLocalEndpointReuse：实测它与 QUIC 连接的路径选择冲突
+        // （accept 出来的连接 waiting(ENETDOWN)，握手 ETIMEDOUT）。端口占用
+        // 让监听直接失败（auto 模式按瞬时错误重试）。
+        let made: NetworkListener<QUIC>
+        if let txtRecord {
+            var serviceTXT = NWTXTRecord()
+            for (k, v) in txtRecord { serviceTXT.setEntry(.string(v), for: k) }
+            made = try NetworkListener<QUIC>(
+                for: .bonjour(name: nil, type: DiscoveryConstants.serviceType, txtRecord: serviceTXT),
+                using: .parameters(initialParameters: params) { QUICEngine.makeOptions(identity: identity, trustPeer: false) })
+        } else {
+            made = try NetworkListener<QUIC>(
+                for: nil,
+                using: .parameters(initialParameters: params) { QUICEngine.makeOptions(identity: identity, trustPeer: false) })
+        }
+        listener = made
+        made.onStateUpdate { [weak self] _, state in
+            switch state {
+            case .ready: self?.ready.signal()
+            case .failed(let e): self?.markListenerFailed(e)
+            default: break
+            }
+        }
+        // 连接处理器为每条连接造一个全新 QUICEngine 并登记进 adopting（监听
+        // 持有强引用），随即返回；就位/废弃回调都由监听侧收敛。
+        let runner = Task { [weak self] in
+            do {
+                try await made.run { [weak self] conn in
+                    guard let self else { return }
+                    let engine = QUICEngine(isClient: false)
+                    self.registerAdopting(engine)
+                    engine.adopt(connection: conn) { [weak self] session in
+                        self?.sessionBecameReady(session)
+                    } onAbandoned: { [weak self] session in
+                        self?.sessionAbandoned(session)
+                    }
+                }
+            } catch {
+                self?.markListenerFailed(error)
+            }
+        }
+        listenerRunner = runner
+        guard ready.wait(timeout: .now() + 5) == .success, listenerFailed == nil else {
+            runner.cancel()
+            throw listenerFailed ?? QUICTransportError.streamSetupFailed("listener not ready")
+        }
+    }
+
+    private func markListenerFailed(_ error: Error) {
+        acceptLock.lock()
+        if listenerFailed == nil { listenerFailed = error }
+        acceptLock.unlock()
+        ready.signal()
+        acceptSignal.signal()   // 唤醒可能正挂在 waitConnection 上的调用方
+    }
+
+    /// 连接处理器（async 上下文）登记接入中的引擎；锁收在同步方法内。
+    private func registerAdopting(_ engine: QUICEngine) {
+        acceptLock.lock()
+        adopting.append(engine)
+        acceptLock.unlock()
+    }
+
+    /// 四条流标签登记完毕：从接入中名单移入 FIFO 就位队列并 signal。
+    private func sessionBecameReady(_ engine: QUICEngine) {
+        acceptLock.lock()
+        adopting.removeAll { $0 === engine }
+        readyQueue.append(engine)
+        acceptLock.unlock()
+        acceptSignal.signal()
+    }
+
+    /// 注册中途出错：从接入中名单释放（引擎自身已 noteSessionEOF）。
+    private func sessionAbandoned(_ engine: QUICEngine) {
+        acceptLock.lock()
+        adopting.removeAll { $0 === engine }
+        acceptLock.unlock()
+    }
+
+    /// 等一条连接 + 四条流就位；nil = 超时或监听已失败（监听继续活着，可
+    /// 再等）。在信号量上等队首就位连接，无轮询、无固定唤醒间隔。
+    func waitConnection(timeoutSeconds: Double) throws -> QUICTransport? {
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(max(0.05, timeoutSeconds) * 1e9)
+        while true {
+            acceptLock.lock()
+            let next = readyQueue.isEmpty ? nil : readyQueue.removeFirst()
+            let failed = listenerFailed != nil
+            acceptLock.unlock()
+            if let next { return QUICTransport(engine: next) }
+            if failed { return nil }
+            let now = DispatchTime.now().uptimeNanoseconds
+            if now >= deadline { return nil }
+            _ = acceptSignal.wait(timeout: .now() + Double(deadline - now) / 1e9)
+        }
+    }
+
+    /// 幂等关闭监听：结束监听任务、丢掉未取走的会话引用。已交付出去的
+    /// 会话引擎归各自 QUICTransport 所有，不受影响。
+    func close() {
+        acceptLock.lock()
+        let runner = listenerRunner
+        listenerRunner = nil
+        adopting = []
+        readyQueue = []
+        acceptLock.unlock()
+        runner?.cancel()
     }
 }

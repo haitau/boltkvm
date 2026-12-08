@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 /// The packet loop both clients share: authenticate, then feed the decoder and
 /// report counters. Everything UI- or CLI-specific — state changes, config
@@ -184,6 +185,11 @@ final class SessionPump {
     /// 的归并读完成——认证帧全在 control 流上，握手路径与 TCP 逐字节一致；
     /// authOk 处理完之后才放四路读者并行，之后按 StreamClass 过滤消费归并
     /// 队列：bulk 打满不再拖住 audio/control 的处理（T8 多流隔离的意义所在）。
+    /// T2 超时语义：四条流**各自**独立耐受 recvTimeout——audio/video/bulk
+    /// 空闲超时（ETIMEDOUT）继续循环等待，用户 10 秒不复制剪贴板/不开音频
+    /// 不再是会话死刑；control 流超时（对端可能已消失）或任一流遇到真正
+    /// 致命错误（EOF/ECONNRESET/协议错误）才记录 firstError 并立即
+    /// transport.close() 唤醒其余读者，防止 group.wait() 挂死。
     private func runMultiStream(deadline: DispatchTime?) throws {
         var firstError: Error?
         // 阶段一：握手（归并读；此刻线上只有 control 帧）。测试驱动的裸
@@ -211,6 +217,9 @@ final class SessionPump {
                 [weak self] in
                 defer { group.leave() }
                 guard let self else { return }
+                // 辅助流（audio/video/bulk）空闲超时不算断线；control 流是
+                // 会话命脉，超时即按致命错误收场（T2 任务单 Change 2）。
+                let auxiliary = cls != .control
                 while true {
                     do {
                         let (header, payload) = try self.transport.recvFrame(from: cls)
@@ -218,12 +227,15 @@ final class SessionPump {
                         try self.handleFrame(header, payload,
                                              window: &w, winFrames: &f, winBytes: &b)
                     } catch {
-                        // 断线（对端关闭/close/超时）结束这条读者；记住第一个
-                        // 错误作为 run() 的抛出值。deadline 到点走的是上面的
-                        // close-then-return，不经过这里。
+                        if auxiliary, Self.isIdleTimeout(error) { continue }
+                        // 断线/协议错误：记住第一个错误作为 run() 的抛出值，
+                        // 并关传输唤醒其余三条读者立刻收场（先到者定错型，
+                        // 后到者 firstError 已被占）。deadline 到点走的是上面
+                        // 的 close-then-return，不经过这里。
                         errorLock.lock()
                         if firstError == nil { firstError = error }
                         errorLock.unlock()
+                        self.transport.close()
                         return
                     }
                 }
@@ -264,6 +276,18 @@ final class SessionPump {
             // 由调用方判型。
             throw err
         }
+    }
+
+    /// 空闲超时判型：QUIC 归并读超时抛 POSIXError(.ETIMEDOUT)；底层 NWError
+    /// 与 NSError(POSIX domain) 形态归一进来（与 normalizeTransportError 的
+    /// 判型面一致）。真正的 EOF/ECONNRESET/协议错误不在其列。
+    private static func isIdleTimeout(_ error: Error) -> Bool {
+        if let p = error as? POSIXError { return p.code == .ETIMEDOUT }
+        if let nw = error as? NWError, case .posix(.ETIMEDOUT) = nw { return true }
+        if let ns = error as NSError?, ns.domain == NSPOSIXErrorDomain, ns.code == Int(ETIMEDOUT) {
+            return true
+        }
+        return false
     }
 
     private func takeWindowCounters() -> (packets: Int, frames: Int, bytes: Int) {
