@@ -293,7 +293,10 @@ private enum Shortcut {
         case .missionControl, .appWindows, .spaceLeft, .spaceRight:
             return [.maskControl, .maskSecondaryFn]
         case .showDesktop:
-            return []
+            // F11 必须带 fn（SecondaryFn）位：不带时 27.2.1 无视合成 F11
+            // （笔记本上裸 F11 还是音量键），「显示桌面」不触发。与箭头家族
+            // 同根，见上方 2026-12-02 实测注释（2026-12-08 桌面按钮回归）。
+            return [.maskSecondaryFn]
         case .spotlight:
             return [.maskCommand]
         }
