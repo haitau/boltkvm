@@ -941,6 +941,7 @@ final class FullScreenHUDView: NSVisualEffectView {
                              action: #selector(exitFired))
         statusLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         statusLabel.textColor = .secondaryLabelColor
+        statusLabel.alignment = .center
         desktopButton.image = NSImage(systemSymbolName: "display", accessibilityDescription: nil)
         desktopButton.imagePosition = .imageLeading
         desktopButton.isBordered = false
@@ -954,6 +955,25 @@ final class FullScreenHUDView: NSVisualEffectView {
         stack.addArrangedSubview(hotkeys)
         stack.addArrangedSubview(exit)
         stack.addArrangedSubview(statusLabel)
+
+        // 胶囊定宽：fps/Mbps 的位数随网速变化、桌面按钮在「桌面/还原窗口」
+        // 间切换，两者都会让胶囊宽度抖动（2026-12-08 实测）。按当前字体的
+        // 最长样例测出这两块的固定宽度——数字已是等宽字体，测量即所见；
+        // 胶囊总宽从此恒定，内容居中。
+        let sampleWidth: (String, NSFont) -> CGFloat = { text, font in
+            (text as NSString).size(withAttributes: [.font: font]).width
+        }
+        let statusSamples = [
+            "已连接 · 888.8 fps · 888.8 Mbps · 100% · P3",
+            "Connected · 888.8 fps · 888.8 Mbps · 100% · P3",
+            "未连接", "Not Connected",
+        ]
+        let statusWidth = statusSamples.map { sampleWidth($0, statusLabel.font!) }.max() ?? 160
+        statusLabel.widthAnchor.constraint(equalToConstant: ceil(statusWidth) + 2).isActive = true
+        let desktopTitles = [L.t("client.toolbar.desktop"), L.t("client.toolbar.desktop.restore")]
+        let desktopWidth = desktopTitles.map { sampleWidth($0, desktopButton.font!) }.max() ?? 48
+        desktopButton.widthAnchor.constraint(equalToConstant: ceil(desktopWidth) + 24).isActive = true
+        desktopButton.alignment = .center
     }
 
     private func hudButton(_ title: String, symbol: String, tip: String,
