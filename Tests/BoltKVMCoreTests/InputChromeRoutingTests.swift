@@ -210,4 +210,60 @@ final class InputChromeRoutingTests: XCTestCase {
                      "HUD 显示时画面点击仍要正常转发")
         XCTAssertEqual(capture.forwardedEventCount, 1)
     }
+
+    // MARK: 键盘不跟随指针（2026-12-08 回归：按键曾按指针位置门禁，
+    // 鼠标停在画面外时整场会话 keys=0）
+
+    private func key(_ type: NSEvent.EventType, _ keyCode: UInt16,
+                     at x: CGFloat, _ y: CGFloat, window: NSWindow) -> NSEvent {
+        NSEvent.keyEvent(
+            with: type,
+            location: location(x, y, window: window),
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "a",
+            charactersIgnoringModifiers: "a",
+            isARepeat: false,
+            keyCode: keyCode
+        )!
+    }
+
+    func testKeyDownForwardsEvenWhenPointerOutsidePicture() throws {
+        resetFixture()
+        let (window, video) = makeWindow(videoTop: size.height - 52)
+        let capture = makeCapture(video: video)
+        guard makeKey(window) else {
+            throw XCTSkip("test environment cannot make the window key; run under a GUI session")
+        }
+        // keyDown 的 locationInWindow 落在画面之外（chrome 带 / 窗口边缘），
+        // 键盘也必须照常转发——键盘跟随焦点，不跟随指针。
+        let outside = location(size.width / 2, size.height - 20, window: window)
+        XCTAssertNil(capture.route(key(.keyDown, 0, at: outside.x, outside.y, window: window)),
+                     "指针在画面外的 keyDown 仍要转发（回归 2026-12-08）")
+        XCTAssertEqual(capture.forwardedEventCount, 1)
+        XCTAssertNil(capture.route(key(.keyUp, 0, at: outside.x, outside.y, window: window)),
+                     "已转发 keyDown 的 keyUp 必须成对转发")
+        XCTAssertEqual(capture.forwardedEventCount, 2)
+    }
+
+    func testRemoteHotkeyStaysLocalRegardlessOfPointer() throws {
+        resetFixture()
+        let (window, video) = makeWindow(videoTop: size.height)
+        let capture = makeCapture(video: video)
+        guard makeKey(window) else {
+            throw XCTSkip("test environment cannot make the window key; run under a GUI session")
+        }
+        // ⌃⌥←（keyCode 123 + control+option）是远端空间切换语义命令：被
+        // 本地吞掉（route 返回 nil）并转成语义动作，绝不产生裸键转发。
+        // 用 CGEvent 构造（与真实系统事件同源；NSEvent.keyEvent 合成在部分
+        // 环境会丢修饰旗标）。
+        let cg = CGEvent(keyboardEventSource: nil, virtualKey: 123, keyDown: true)!
+        cg.flags = [.maskControl, .maskAlternate]
+        let hotkey = NSEvent(cgEvent: cg)!
+        XCTAssertNil(capture.route(hotkey),
+                     "语义热键被吞（转成语义动作），不产生裸键转发")
+        XCTAssertEqual(capture.forwardedEventCount, 0)
+    }
 }

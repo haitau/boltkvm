@@ -347,6 +347,9 @@ final class WindowInputCapture {
     /// Last position sent, reused when a release has to be sent from outside
     /// the picture (where there is no meaningful new position).
     private var lastPoint: (x: Double, y: Double) = (0.5, 0.5)
+    /// 一次性诊断：确认键盘事件确实到达了本地 monitor（GUI 双击启动时
+    /// stderr 不可见，走 NSLog 进统一日志）。
+    private var loggedFirstKey = false
 
     /// AppKit modifier bits, keyed by the key code that carries them. They are
     /// the same bits as `CGEventFlags`, which is what goes over the wire.
@@ -509,6 +512,73 @@ final class WindowInputCapture {
             window.makeKeyAndOrderFront(nil)
             return event
         }
+
+        // Keyboard follows keyboard focus, not the pointer. Gating keyDown on
+        // "pointer inside the picture" (as the unified hit test did since T3)
+        // made typing die whenever the mouse parked on a second display, the
+        // dock or a black bar: the server logged mouse events but keys=0
+        // (2026-12-08, 双端实测). Keys only need our window to be the key
+        // window — the local monitor by construction sees only this app's
+        // events, and the popup-window check above keeps HUD panels local.
+        // Coordinates: reuse lastPoint (the last in-picture position); a key
+        // event's locationInWindow is wherever the mouse happens to be and
+        // must not move the remote pointer or the picture-relative origin.
+        if event.type == .keyDown || event.type == .keyUp || event.type == .flagsChanged {
+            // Hardware volume keys are the one exception: with forwarded
+            // audio, the controller's own output is what the user hears.
+            if audioSelected, event.type != .flagsChanged,
+               audioPassthroughVolumeKeys.contains(event.keyCode) {
+                return event
+            }
+            // ⌃⌥←/→ 切远端空间、⌃⌥↑/↓ 调度中心/App Exposé、⇧⌘Space 聚焦搜索
+            // ——语义命令，不转发裸键（远端 Dock 无视缺 SecondaryFn 位的合成
+            // ⌃箭头，2026-12-02 实测）。按下与抬起都本地吞掉；覆盖层只在首按触发。
+            if event.type != .flagsChanged,
+               let action = RemoteHotkeyTranslation.action(
+                keyCode: event.keyCode,
+                control: event.modifierFlags.contains(.control),
+                option: event.modifierFlags.contains(.option),
+                command: event.modifierFlags.contains(.command),
+                shift: event.modifierFlags.contains(.shift)) {
+                if event.type == .keyDown,
+                   RemoteHotkeyTranslation.shouldFire(action, isRepeat: event.isARepeat) {
+                    sender.sendAction(action)
+                    log("input: ⌃⌥hotkey → remote \(action)")
+                }
+                return nil
+            }
+            let flags = UInt64(event.modifierFlags.rawValue)
+            releaseStaleModifiers(flags: flags)
+            switch event.type {
+            case .keyDown:
+                forwardedKeys.insert(event.keyCode)
+                if Self.modifierFlag[event.keyCode] != nil { forwardedModifiers.insert(event.keyCode) }
+                if !loggedFirstKey {
+                    loggedFirstKey = true
+                    NSLog("BoltKVM input: first keyDown forwarded (keyCode=%d isKey=%@)",
+                          Int(event.keyCode), window.isKeyWindow ? "y" : "n")
+                }
+                transmit(InputEvent(type: .keyDown, keyCode: event.keyCode, flags: flags,
+                                    x: lastPoint.x, y: lastPoint.y, isRepeat: event.isARepeat))
+            case .keyUp:
+                // Only swallow the release of a key we actually captured.
+                guard forwardedKeys.remove(event.keyCode) != nil else { return event }
+                forwardedModifiers.remove(event.keyCode)
+                transmit(InputEvent(type: .keyUp, keyCode: event.keyCode, flags: flags,
+                                    x: lastPoint.x, y: lastPoint.y))
+            default:
+                if let bit = Self.modifierFlag[event.keyCode], flags & bit != 0 {
+                    forwardedModifiers.insert(event.keyCode)
+                    forwardedKeys.insert(event.keyCode)
+                } else {
+                    forwardedModifiers.remove(event.keyCode)
+                    forwardedKeys.remove(event.keyCode)
+                }
+                transmit(InputEvent(type: .flagsChanged, keyCode: event.keyCode, flags: flags,
+                                    x: lastPoint.x, y: lastPoint.y))
+            }
+            return nil
+        }
         // "Does this event belong to the remote picture or to local chrome" is
         // a plain hit test on the event's own location. Fullscreen has no
         // separate toolbar band any more: the picture always fills the window
@@ -540,13 +610,9 @@ final class WindowInputCapture {
             releaseForwardedState(flags: flags)
             return event
         }
-        // Hardware volume keys are the one exception: with forwarded audio,
-        // the controller's own output is what the user is hearing, so keep
-        // these local instead of making the remote HUD jump.
-        if audioSelected, event.type == .keyDown || event.type == .keyUp,
-           audioPassthroughVolumeKeys.contains(event.keyCode) {
-            return event
-        }
+        // Hardware volume keys and ⌃⌥ semantic hotkeys are handled in the
+        // keyboard branch above, before the pointer gate: keys must not
+        // depend on where the mouse is.
         var nx = Double((point.x - fit.minX) / max(1, fit.width))
         var ny = Double((point.y - fit.minY) / max(1, fit.height))
         if !view.isFlipped { ny = 1 - ny }
@@ -554,24 +620,6 @@ final class WindowInputCapture {
         // A release that happened while the pointer was elsewhere never reached
         // the remote; correcting before this event keeps state in sync.
         releaseStaleModifiers(flags: flags)
-
-        // ⌃⌥←/→ 切远端空间、⌃⌥↑/↓ 调度中心/App Exposé、⇧⌘Space 聚焦搜索
-        // ——语义命令，不转发裸键（远端 Dock 无视缺 SecondaryFn 位的合成
-        // ⌃箭头，2026-12-02 于 macOS 27.2.1 实测）。按下与抬起都本地吞掉；
-        // 覆盖层类只在首按触发。
-        if event.type == .keyDown || event.type == .keyUp,
-           let action = RemoteHotkeyTranslation.action(
-            keyCode: event.keyCode,
-            control: event.modifierFlags.contains(.control),
-            option: event.modifierFlags.contains(.option),
-            command: event.modifierFlags.contains(.command),
-            shift: event.modifierFlags.contains(.shift)) {
-            if event.type == .keyDown, RemoteHotkeyTranslation.shouldFire(action, isRepeat: event.isARepeat) {
-                sender.sendAction(action)
-                log("input: ⌃⌥hotkey → remote \(action)")
-            }
-            return nil
-        }
 
         func send(_ ev: InputEvent) {
             var e = ev
@@ -582,25 +630,6 @@ final class WindowInputCapture {
         }
 
         switch event.type {
-        case .keyDown:
-            forwardedKeys.insert(event.keyCode)
-            if Self.modifierFlag[event.keyCode] != nil { forwardedModifiers.insert(event.keyCode) }
-            send(InputEvent(type: .keyDown, keyCode: event.keyCode, flags: flags,
-                            x: nx, y: ny, isRepeat: event.isARepeat))
-        case .keyUp:
-            // Only swallow the release of a key we actually captured.
-            guard forwardedKeys.remove(event.keyCode) != nil else { return event }
-            forwardedModifiers.remove(event.keyCode)
-            send(InputEvent(type: .keyUp, keyCode: event.keyCode, flags: flags, x: nx, y: ny))
-        case .flagsChanged:
-            if let bit = Self.modifierFlag[event.keyCode], flags & bit != 0 {
-                forwardedModifiers.insert(event.keyCode)
-                forwardedKeys.insert(event.keyCode)
-            } else {
-                forwardedModifiers.remove(event.keyCode)
-                forwardedKeys.remove(event.keyCode)
-            }
-            send(InputEvent(type: .flagsChanged, keyCode: event.keyCode, flags: flags, x: nx, y: ny))
         case .mouseMoved:
             send(InputEvent(type: .mouseMoved, flags: flags, x: nx, y: ny))
         case .leftMouseDown, .leftMouseUp, .leftMouseDragged,
