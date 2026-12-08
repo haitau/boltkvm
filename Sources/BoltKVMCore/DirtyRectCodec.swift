@@ -137,22 +137,8 @@ enum DirtyRectLZ4 {
     }
 
     /// compress 的逆运算：恰好返回 rawLen 字节，任何不符返回 nil（坏输入必须
-    /// fail closed，绝不产出短数据）。
-    static func decompress(_ source: ArraySlice<UInt8>, rawLen: Int) -> [UInt8]? {
-        guard rawLen > 0 else { return source.isEmpty ? [] : nil }
-        var out = [UInt8](repeating: 0, count: rawLen)
-        let n = out.withUnsafeMutableBytes { raw -> Int in
-            guard let dst = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-            return source.withContiguousStorageIfAvailable { src in
-                guard let srcBase = src.baseAddress, !src.isEmpty else { return 0 }
-                return compression_decode_buffer(dst, rawLen, srcBase, src.count, nil, COMPRESSION_LZ4)
-            } ?? 0
-        }
-        return n == rawLen ? out : nil
-    }
-
-    /// Data 变体（tileFrame 解码用，Data 切片安全）；ArraySlice 版供测试与
-    /// 字节数组使用。
+    /// fail closed，绝不产出短数据）。生产代码只用 Data 变体（tileFrame 解码，
+    /// Data 切片安全）；曾经的 ArraySlice 变体只有测试在用，随 T6 一并删除。
     static func decompress(_ source: Data, rawLen: Int) -> [UInt8]? {
         guard rawLen > 0 else { return source.isEmpty ? [] : nil }
         var out = [UInt8](repeating: 0, count: rawLen)

@@ -85,6 +85,15 @@ final class VideoDecoder {
     }()
     private var framesSeen = 0
 
+    /// Server wall-clock micros → local wall-clock micros. The one shared
+    /// conversion for both frame paths (`handleDecoded` for video frames,
+    /// `handleTileFrame` for tile patches); before T6 the tile path passed the
+    /// raw server wall clock through, biasing every tile latency metric by the
+    /// full clock offset. Pure; unit-tested.
+    static func applyClockOffset(_ micros: Int64, offset: Int64) -> Int64 {
+        micros - offset
+    }
+
     func setClockOffset(_ offset: Int64, rttMs: Double) {
         lock.lock()
         // A congested sample (RTT in seconds) says nothing about the clocks: it
@@ -269,12 +278,14 @@ final class VideoDecoder {
         let h = hybridHeight
         lock.unlock()
         guard hybrid, let renderer else { return }
+        // Same unlocked offset read as handleDecoded — no locking change here.
+        let offset = serverToLocalOffsetMicros
         guard let patches = DirtyRectCodec.decode(payload, expectedWidth: w, expectedHeight: h) else {
             lock.lock(); dropped += 1; lock.unlock()
             return
         }
         lock.lock(); tilesApplied += patches.count; lock.unlock()
-        renderer.submitTiles(patches, captureLocalMicros: ptsMicros)
+        renderer.submitTiles(patches, captureLocalMicros: Self.applyClockOffset(ptsMicros, offset: offset))
     }
 
     /// Drop-path hook: decode queue full or decode failure. For HEVC the
@@ -408,7 +419,7 @@ final class VideoDecoder {
                 let latency = Double(localMicros - (serverMicros - offset)) / 1000.0
                 if syncRTT < 50 && latency > 0 && latency < 10_000 { latencies.append(latency) }
             }
-            let captureLocal = serverMicros - offset
+            let captureLocal = Self.applyClockOffset(serverMicros, offset: offset)
             let decodedLocal = Int64(Date().timeIntervalSince1970 * 1_000_000)
             renderer?.submit(imageBuffer, captureLocalMicros: captureLocal,
                              decodedLocalMicros: decodedLocal)

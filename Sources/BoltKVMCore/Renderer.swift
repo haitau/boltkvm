@@ -68,6 +68,11 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var latest: CVPixelBuffer?
     private var latestCaptureMicros: Int64 = 0
     private var drawScheduled = false
+    /// Set when draw() had to give a tile batch back because both drawable
+    /// permits were busy; the executing command buffer's completion handler
+    /// clears it and pumps the redraw. Rescheduling straight from the busy
+    /// branch would spin the main thread until a permit frees.
+    private var redrawOnComplete = false
 
     // MARK: T9 hybrid persistent texture
     //
@@ -343,6 +348,32 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
     }
 
+    /// Puts a popped tile batch back at the head of `pendingTiles` under the
+    /// lock: original patch order kept (a concurrent `submitTiles` appends
+    /// behind it) and the batch timestamp merged. Callers: the draw() failure
+    /// early-exits — a dropped batch is a permanently stale region in
+    /// `baseTexture`, unlike a dropped video frame which the next frame
+    /// replaces — and the hybrid serial order, where the patches wait out the
+    /// video pass of the same picture (see `hybridPassOrder`).
+    private func requeueTiles(_ tiles: [TilePatch], tileMicros: Int64) {
+        guard !tiles.isEmpty else { return }
+        lock.lock()
+        pendingTiles = tiles + pendingTiles
+        pendingTileMicros = max(pendingTileMicros, tileMicros)
+        lock.unlock()
+    }
+
+    /// Completion-handler hook: pumps the redraw that a busy-`inFlight` draw
+    /// deferred. Runs on the command buffer's completion thread; scheduleDraw
+    /// hops to main from there.
+    private func pumpDeferredRedraw() {
+        lock.lock()
+        let needed = redrawOnComplete
+        redrawOnComplete = false
+        lock.unlock()
+        if needed { scheduleDraw() }
+    }
+
     func draw(in view: MTKView) {
         lock.lock()
         let pb = latest
@@ -352,20 +383,40 @@ final class Renderer: NSObject, MTKViewDelegate {
         pendingTileMicros = 0
         guard pb != nil || !tiles.isEmpty else { lock.unlock(); return }
         // A video frame and tile patches can be pending together; the video
-        // frame is the later picture, so it wins the latency accounting.
+        // frame is the later picture, so it wins the latency accounting (the
+        // hybrid pass order below makes the same call for the pixels).
         let captureMicros = pb != nil ? latestCaptureMicros : tileMicros
+        // Clear on read: a tiles-only draw must not charge the previous video
+        // frame's decode time to this batch's presentGap/submitWait metrics.
         let decodedMicros = pendingDecodedMicros
+        pendingDecodedMicros = 0
         latest = nil
         let base = baseTexture
         lock.unlock()
         let drawStartedMicros = Int64(Date().timeIntervalSince1970 * 1_000_000)
 
-        guard inFlight.wait(timeout: .now()) == .success else { return }
+        guard inFlight.wait(timeout: .now()) == .success else {
+            // Both drawable permits are busy. Give the tiles back and let the
+            // executing command buffer's completion handler pump the redraw —
+            // rescheduling here would spin the main thread until a permit
+            // frees. A dropped video frame self-heals on the next one; a
+            // dropped patch batch would leave that region of `baseTexture`
+            // stale until the same tile is decoded again.
+            requeueTiles(tiles, tileMicros: tileMicros)
+            lock.lock(); redrawOnComplete = true; lock.unlock()
+            return
+        }
         guard let drawable = view.currentDrawable,
               let rpd = view.currentRenderPassDescriptor,
               let cache = textureCache,
               let cmd = queue.makeCommandBuffer() else {
             inFlight.signal()
+            // The permit is back on the table, so a direct reschedule is safe
+            // here (draw() re-runs only after this call returns to main).
+            if !tiles.isEmpty {
+                requeueTiles(tiles, tileMicros: tileMicros)
+                scheduleDraw()
+            }
             return
         }
 
@@ -374,7 +425,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         if let base {
             drawHybrid(base: base, tiles: tiles, pb: pb, view: view, cmd: cmd,
                        drawable: drawable, captureMicros: captureMicros,
-                       decodedMicros: decodedMicros, drawStartedMicros: drawStartedMicros)
+                       tileMicros: tileMicros, decodedMicros: decodedMicros,
+                       drawStartedMicros: drawStartedMicros)
             return
         }
 
@@ -387,7 +439,10 @@ final class Renderer: NSObject, MTKViewDelegate {
             log("render: non-planar pixel buffer format \(CVPixelBufferGetPixelFormatType(pb))")
             enc.endEncoding()
             cmd.present(drawable)
-            cmd.addCompletedHandler { [inFlight] _ in inFlight.signal() }
+            cmd.addCompletedHandler { [inFlight, weak self] _ in
+                inFlight.signal()
+                self?.pumpDeferredRedraw()
+            }
             cmd.commit()
             return
         }
@@ -411,7 +466,10 @@ final class Renderer: NSObject, MTKViewDelegate {
               let cTex = CVMetalTextureGetTexture(cRef) else {
             enc.endEncoding()
             cmd.present(drawable)
-            cmd.addCompletedHandler { [inFlight] _ in inFlight.signal() }
+            cmd.addCompletedHandler { [inFlight, weak self] _ in
+                inFlight.signal()
+                self?.pumpDeferredRedraw()
+            }
             cmd.commit()
             return
         }
@@ -444,42 +502,98 @@ final class Renderer: NSObject, MTKViewDelegate {
                 self.lock.unlock()
             }
             inFlight.signal()
+            self?.pumpDeferredRedraw()
         }
         cmd.commit()
         recordFrameMetrics(captureMicros: captureMicros, decodedMicros: decodedMicros,
                            drawStartedMicros: drawStartedMicros)
     }
 
-    /// T9 hybrid draw: 1) apply lossless tile patches into the persistent
-    /// texture, 2) render the latest decoded video frame into the same
-    /// texture (YCbCr→BGRA offscreen pass), 3) present the texture. Both
+    /// Which passes a hybrid draw runs, decided from the two capture
+    /// timestamps (server wall clock at capture; `nil` = that path has no
+    /// frame in this draw). Pure; pinned by DirtyRectCodecTests.
+    enum HybridPassOrder: Equatable {
+        /// A decoded frame and tile patches are both pending and the patches
+        /// are not older than the frame — the common refine case, since tile
+        /// frames and video frames ride the same stream and either order
+        /// arrives. Two-frame serial: this command buffer runs the video pass
+        /// + present only, the patches requeue at the pendingTiles head, and
+        /// the next draw (pumped by this buffer's completion handler)
+        /// CPU-replaces them. Applying them on this same buffer cannot work:
+        /// the CPU replace lands immediately while the encoded GPU pass
+        /// executes later and overwrites the whole texture — and a staging
+        /// buffer + blit would add machinery the serial split does not need
+        /// (a refine patch is a quality enhancement; presenting it one frame
+        /// late is acceptable).
+        case videoThenPatches
+        /// The frame is strictly newer than every pending patch (just
+        /// switched back to the video path): the full-screen pass below
+        /// semantically replaces the picture, so the stale patches are
+        /// dropped, not requeued.
+        case videoOnly
+        /// Patches only this draw: CPU replace + managed sync + present.
+        case patchesOnly
+    }
+
+    static func hybridPassOrder(captureMicros: Int64?, tileMicros: Int64?) -> HybridPassOrder {
+        switch (captureMicros, tileMicros) {
+        case (let c?, let t?):
+            // Equal timestamps still count the patch as "not older": applying
+            // it under the frame's full-screen pass would lose it, so it waits
+            // for the next draw like any newer patch.
+            return t >= c ? .videoThenPatches : .videoOnly
+        case (_?, nil):
+            return .videoOnly
+        case (nil, _):
+            return .patchesOnly
+        }
+    }
+
+    /// T9 hybrid draw, passes selected by `hybridPassOrder`: 1) lossless tile
+    /// patches CPU-replace into the persistent texture (patches-only draws),
+    /// 2) the latest decoded video frame is rendered into the same texture
+    /// (YCbCr→BGRA offscreen pass), 3) the texture is presented. Both
     /// sub-modes feed one target, so a state-machine switch is seamless.
     private func drawHybrid(base: MTLTexture, tiles: [TilePatch], pb: CVPixelBuffer?,
                             view: MTKView, cmd: MTLCommandBuffer, drawable: any MTLDrawable,
-                            captureMicros: Int64, decodedMicros: Int64, drawStartedMicros: Int64) {
-        // 1. Lossless patches. Applied on the main thread before the present
-        // pass. CPU writes to a .shared/.managed texture race GPU reads of up
-        // to `inFlight` (2) earlier still-executing frames: per-pixel results
-        // are undefined but never fault, the affected region is exactly the
-        // tile just replaced, and the next tile/refine rewrites it — bounded
-        // and self-healing. A shared-event fence would close it fully; left
-        // for the double-end validation round to justify.
-        for patch in tiles {
-            let r = patch.rect
-            guard r.x >= 0, r.y >= 0, r.right <= base.width, r.bottom <= base.height,
-                  patch.bgra.count == r.area * TileFrameLayout.bytesPerPixel else { continue }
-            patch.bgra.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-                guard let bytes = raw.baseAddress else { return }
-                base.replace(region: MTLRegion(origin: MTLOrigin(x: r.x, y: r.y, z: 0),
-                                               size: MTLSize(width: r.width, height: r.height, depth: 1)),
-                             mipmapLevel: 0, withBytes: bytes, bytesPerRow: patch.bytesPerRow)
+                            captureMicros: Int64, tileMicros: Int64,
+                            decodedMicros: Int64, drawStartedMicros: Int64) {
+        let order = Self.hybridPassOrder(captureMicros: pb != nil ? captureMicros : nil,
+                                         tileMicros: tiles.isEmpty ? nil : tileMicros)
+        // 1. Lossless patches — only when no video frame lands in the same
+        // command buffer. Applied on the main thread before the present pass.
+        // CPU writes to a .shared/.managed texture race GPU reads of up to
+        // `inFlight` (2) earlier still-executing frames: per-pixel results are
+        // undefined but never fault, the affected region is exactly the tile
+        // just replaced, and the next tile/refine rewrites it — bounded and
+        // self-healing. A shared-event fence would close it fully; left for
+        // the double-end validation round to justify.
+        switch order {
+        case .videoThenPatches:
+            // The patches are not older than the frame: requeue them (order
+            // kept, timestamp merged) and let this buffer's completion handler
+            // pump a tiles-only draw once the pass has finished executing.
+            requeueTiles(tiles, tileMicros: tileMicros)
+        case .videoOnly:
+            break   // stale patches dropped: the newer full frame replaces them
+        case .patchesOnly:
+            for patch in tiles {
+                let r = patch.rect
+                guard r.x >= 0, r.y >= 0, r.right <= base.width, r.bottom <= base.height,
+                      patch.bgra.count == r.area * TileFrameLayout.bytesPerPixel else { continue }
+                patch.bgra.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                    guard let bytes = raw.baseAddress else { return }
+                    base.replace(region: MTLRegion(origin: MTLOrigin(x: r.x, y: r.y, z: 0),
+                                                   size: MTLSize(width: r.width, height: r.height, depth: 1)),
+                                 mipmapLevel: 0, withBytes: bytes, bytesPerRow: patch.bytesPerRow)
+                }
             }
-        }
-        // .managed textures need an explicit sync so the GPU sees CPU writes.
-        if baseTextureManaged, !tiles.isEmpty {
-            if let blit = cmd.makeBlitCommandEncoder() {
-                blit.synchronize(resource: base)
-                blit.endEncoding()
+            // .managed textures need an explicit sync so the GPU sees CPU writes.
+            if baseTextureManaged, !tiles.isEmpty {
+                if let blit = cmd.makeBlitCommandEncoder() {
+                    blit.synchronize(resource: base)
+                    blit.endEncoding()
+                }
             }
         }
         // 2. Latest decoded video frame → same texture. Full-coverage quad
@@ -531,10 +645,17 @@ final class Renderer: NSObject, MTKViewDelegate {
             viewParams.scale.y = viewAspect / imgAspect
         }
         lock.lock(); pictureAspect = CGFloat(imgAspect); lock.unlock()
+        // Serial order: this buffer carries the video pass only, so its
+        // completion must pump the tiles-only follow-up draw.
+        let pumpPatches = order == .videoThenPatches
         guard let rpd = view.currentRenderPassDescriptor,
               let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
             cmd.present(drawable)
-            cmd.addCompletedHandler { [inFlight] _ in inFlight.signal() }
+            cmd.addCompletedHandler { [inFlight, weak self] _ in
+                inFlight.signal()
+                self?.pumpDeferredRedraw()
+                if pumpPatches { self?.scheduleDraw() }
+            }
             cmd.commit()
             return
         }
@@ -553,6 +674,8 @@ final class Renderer: NSObject, MTKViewDelegate {
                 self.lock.unlock()
             }
             inFlight.signal()
+            self?.pumpDeferredRedraw()
+            if pumpPatches { self?.scheduleDraw() }
         }
         cmd.commit()
         recordFrameMetrics(captureMicros: captureMicros, decodedMicros: decodedMicros,

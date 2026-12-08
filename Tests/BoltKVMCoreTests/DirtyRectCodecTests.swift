@@ -1,13 +1,18 @@
 import XCTest
 import CoreVideo
 import CoreGraphics
+import CoreMedia
+import VideoToolbox
 @testable import BoltKVMCore
 
 /// T9 dirty-rect codec: rect merging/alignment, LZ4 lossless round-trip,
 /// tileFrame wire guards, the adaptive dual-mode state machine, and the
 /// compatibility contract (hevc/prores sessions must never emit tileFrame).
-/// Everything here runs on programmatic CVPixelBuffers and plain structs —
-/// no SCStream, no virtual display, no display-mode switches (the
+/// T6 adds the hybrid render pass order (Renderer.hybridPassOrder) and the
+/// shared tile/video clock-offset conversion (VideoDecoder.applyClockOffset,
+/// driven end-to-end through handleDecoded). Everything here runs on
+/// programmatic CVPixelBuffers and plain structs — no SCStream, no virtual
+/// display, no display-mode switches, no Metal window/MTKView (the
 /// 2026-12-07 panic red line).
 final class DirtyRectCodecTests: XCTestCase {
 
@@ -159,7 +164,7 @@ final class DirtyRectCodecTests: XCTestCase {
         // This synthetic stream is near-incompressible; LZ4 may expand it
         // slightly. Pin the worst-case bound instead of "must shrink".
         XCTAssertLessThanOrEqual(n, DirtyRectLZ4.capacity(for: random.count))
-        let back = DirtyRectLZ4.decompress(scratch[0..<n], rawLen: random.count)
+        let back = DirtyRectLZ4.decompress(Data(scratch[0..<n]), rawLen: random.count)
         XCTAssertEqual(back, random, "LZ4 round-trip must be byte-exact (SSIM 1.0 groundwork)")
 
         var repetitive = [UInt8](repeating: 0xAB, count: 50_000)
@@ -167,7 +172,7 @@ final class DirtyRectCodecTests: XCTestCase {
         let cn = try XCTUnwrap(repetitive.withUnsafeBytes { raw -> Int? in
             DirtyRectLZ4.compress(raw, dst: &scratch)
         })
-        let rn = DirtyRectLZ4.decompress(scratch[0..<cn], rawLen: repetitive.count)
+        let rn = DirtyRectLZ4.decompress(Data(scratch[0..<cn]), rawLen: repetitive.count)
         XCTAssertEqual(rn, repetitive)
         XCTAssertLessThan(cn, repetitive.count / 4)
     }
@@ -182,8 +187,7 @@ final class DirtyRectCodecTests: XCTestCase {
         if let n = good, n > 0 {
             var tampered = Data([0xFF, 0xFF, 0xFF])
             tampered.append(Data(repeating: 0x00, count: n))
-            let bytes = [UInt8](tampered)
-            XCTAssertNil(DirtyRectLZ4.decompress(bytes[...], rawLen: 1_000))
+            XCTAssertNil(DirtyRectLZ4.decompress(Data(tampered), rawLen: 1_000))
         }
     }
 
@@ -568,5 +572,64 @@ final class DirtyRectCodecTests: XCTestCase {
         // Out-of-range values clamp instead of poisoning the machine.
         let weird = DirtyAreaModeStateMachine.Params.fromEnvironment(["BOLTKVM_DIRTYRECT_ENTER_PCT": "500"])
         XCTAssertEqual(weird.enterThreshold, 1.0, accuracy: 1e-12)
+    }
+
+    // MARK: T6 hybrid render pass order + shared clock offset
+
+    /// 纯函数四分支 + 相等时间戳钉住补丁优先（>=）。
+    func testHybridPassOrderBranches() {
+        // Patch not older than the frame (the common refine case): two-frame
+        // serial — the video pass runs this draw, the patches wait for the
+        // next one (they must not be CPU-replaced under a pass that would
+        // overwrite them).
+        XCTAssertEqual(Renderer.hybridPassOrder(captureMicros: 1_000, tileMicros: 2_000),
+                       .videoThenPatches)
+        // Frame strictly newer than the patch (just switched back to the
+        // video path): the full-screen pass replaces the stale patches.
+        XCTAssertEqual(Renderer.hybridPassOrder(captureMicros: 3_000, tileMicros: 2_000),
+                       .videoOnly)
+        // Patches only (no video frame this draw).
+        XCTAssertEqual(Renderer.hybridPassOrder(captureMicros: nil, tileMicros: 2_000),
+                       .patchesOnly)
+        // Video only (no patches this draw).
+        XCTAssertEqual(Renderer.hybridPassOrder(captureMicros: 1_000, tileMicros: nil),
+                       .videoOnly)
+        // Equal timestamps count the patch as "not older" (>=): it must not
+        // be applied under the frame's full-screen pass.
+        XCTAssertEqual(Renderer.hybridPassOrder(captureMicros: 5_000, tileMicros: 5_000),
+                       .videoThenPatches)
+    }
+
+    func testApplyClockOffsetPureFunction() {
+        XCTAssertEqual(VideoDecoder.applyClockOffset(1_000_000, offset: 250_000), 750_000)
+        XCTAssertEqual(VideoDecoder.applyClockOffset(1_000, offset: 0), 1_000)
+        XCTAssertEqual(VideoDecoder.applyClockOffset(500, offset: 2_000), -1_500)
+        // handleTileFrame feeds its captureLocalMicros through this same
+        // function, so these assertions pin the tile path as well.
+    }
+
+    func testHandleDecodedSubtractsClockOffset() throws {
+        // Bare decoder, renderer left nil: submit() is a no-op through the
+        // optional chain — no Metal device, window, or MTKView is involved.
+        let dec = VideoDecoder()
+        let offset: Int64 = 60_000_000   // server clock claims 60 s more
+        dec.setClockOffset(offset, rttMs: 5)
+        let nowMicros = Int64(Date().timeIntervalSince1970 * 1_000_000)
+        // Server stamped the frame 10 ms before "now" on the SERVER clock.
+        let serverMicros = nowMicros - 10_000 + offset
+        let pb = makeBuffer(width: 64, height: 48,
+                            pixelFormat: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        dec.handleDecoded(status: noErr, flags: VTDecodeInfoFlags(), imageBuffer: pb,
+                          pts: CMTime(value: CMTimeValue(serverMicros), timescale: 1_000_000))
+        // captureLocal = serverMicros - offset lands in latencies as ~10 ms.
+        // Without the offset subtraction the latency is negative by 60 s and
+        // the < 10 s guard filters it — the count would stay 0.
+        XCTAssertEqual(dec.latencies.count, 1,
+                       "handleDecoded must subtract the clock offset from the server stamp")
+        let latency = try XCTUnwrap(dec.latencies.first)
+        XCTAssertGreaterThanOrEqual(latency, 8.0)
+        XCTAssertLessThan(latency, 100.0)
+        // decode() is the only recvLatencies writer and this test drove none.
+        XCTAssertTrue(dec.recvLatencies.isEmpty)
     }
 }
