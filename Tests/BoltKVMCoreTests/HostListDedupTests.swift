@@ -70,6 +70,30 @@ final class HostListDedupTests: XCTestCase {
                        "没解析出地址不写空值")
     }
 
+    /// 多接口广播：同一服务（同 id）到多份结果时只留第一份，列表不灌重。
+    func testDedupeByIDKeepsFirstOfDuplicates() {
+        let a = nearby("shawn-mini", host: "")
+        let b = nearby("shawn-mini", host: "")
+        let c = nearby("other", host: "192.0.2.9")
+        XCTAssertEqual(BonjourBrowser.dedupeByID([a, b, c]), [a, c])
+        XCTAssertEqual(BonjourBrowser.dedupeByID([c]), [c])
+        XCTAssertEqual(BonjourBrowser.dedupeByID([]), [])
+    }
+
+    /// 删除附近行按「名字|指纹|端口」记账：地址解析（host 空 → 有 IP）不改键，
+    /// 不会刚按掉删除就被回填的地址又顶回来。
+    func testDismissalKeySurvivesAddressResolution() {
+        let pending = nearby("shawn-mini", host: "", fp: "A1B2 C3D")
+        let resolved = nearby("shawn-mini", host: "192.0.2.20", fp: "A1B2 C3D")
+        XCTAssertEqual(HostListController.dismissalKey(pending), HostListController.dismissalKey(resolved))
+        XCTAssertNotEqual(HostListController.dismissalKey(pending),
+                          HostListController.dismissalKey(nearby("other", host: "", fp: "A1B2 C3D")),
+                          "另一台机器（不同名）不能被误删")
+        XCTAssertNotEqual(HostListController.dismissalKey(pending),
+                          HostListController.dismissalKey(nearby("shawn-mini", host: "", fp: "BBBB 2222")),
+                          "指纹不同（另一把钥匙）不能被误删")
+    }
+
     // MARK: - 指纹落盘
 
     func testSavedHostWithoutFingerprintFieldStillDecodes() throws {

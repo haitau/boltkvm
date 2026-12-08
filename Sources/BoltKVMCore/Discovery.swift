@@ -176,9 +176,14 @@ final class BonjourBrowser: @unchecked Sendable {
                             using: params)
         browser.browseResultsChangedHandler = { [weak self] results, _ in
             guard let self else { return }
-            let hosts: [DiscoveredHost] = results.compactMap { result in
+            var hosts: [DiscoveredHost] = []
+            // 端点表与行 id 同源构建：行的 id 由（展示）名字生成，端点键必须
+            // 用同一个 id——TXT `name` 与服务实例名可能不同，按服务名另立
+            // 键会让 resolveMissing 永远找不到端点，「地址待解析」修不好。
+            var eps: [String: NWEndpoint] = [:]
+            for result in results {
                 guard case .service(let name, _, _, _) = result.endpoint,
-                      case .bonjour(let txt) = result.metadata else { return nil }
+                      case .bonjour(let txt) = result.metadata else { continue }
                 // 逐键读取：NWTXTRecord.entries 在部分 SDK 上是 26.4+，getEntry
                 // 在部署目标内全可用。
                 var dict: [String: String] = [:]
@@ -188,31 +193,36 @@ final class BonjourBrowser: @unchecked Sendable {
                     if let entry = txt.getEntry(for: key), case .string(let value) = entry { dict[key] = value }
                 }
                 let parsed = DiscoveryTXT.decode(dict)
-                return DiscoveredHost(name: parsed.name ?? name, host: Self.resolveIPv4(result.endpoint),
-                                      port: 7474, fingerprintPrefix: parsed.fingerprintPrefix ?? "",
-                                      link: parsed.link, quic: parsed.quic)
+                let host = DiscoveredHost(name: parsed.name ?? name, host: Self.resolveIPv4(result.endpoint),
+                                          port: 7474, fingerprintPrefix: parsed.fingerprintPrefix ?? "",
+                                          link: parsed.link, quic: parsed.quic)
+                // 同一服务在多个接口上广播会到多份结果（同 id）：只留第一份，
+                // 列表与端点表都不会被重复行灌爆。
+                guard !hosts.contains(where: { $0.id == host.id }) else { continue }
+                hosts.append(host)
+                eps[host.id] = result.endpoint
             }
             self.lock.lock()
             self.current = hosts
             let snapshot = DiscoveredHost.displayOrder(hosts)
             self.lock.unlock()
             self.onChange?(snapshot)
-            // 回调本身就跑在 queue 上：这里同步维护端点表并给没解析出地址的
-            // 发现行补真实解析（修复「地址待解析」死行，见 resolveMissing）。
+            // 回调本身就跑在 queue 上：整表对齐本次浏览结果，撤掉已下线服务
+            // 的探针，再给没解析出地址的发现行补真实解析（见 resolveMissing）。
+            self.endpoints = eps
             let ids = Set(hosts.map(\.id))
-            for result in results {
-                guard case .service(let name, _, _, _) = result.endpoint else { continue }
-                let key = DiscoveredHost(name: name, host: "", port: 7474,
-                                         fingerprintPrefix: "", link: .unknown, quic: false).id
-                self.endpoints[key] = result.endpoint
-            }
-            self.endpoints = self.endpoints.filter { ids.contains($0.key) }
             for (key, connection) in self.resolvers where !ids.contains(key) {
                 connection.cancel()
                 self.resolvers[key] = nil
             }
             for host in hosts where host.host.isEmpty { self.resolveMissing(host) }
         }
+    }
+
+    /// 同 id 多份结果只留第一份（多接口广播去重）。纯函数，单测钉住。
+    static func dedupeByID(_ hosts: [DiscoveredHost]) -> [DiscoveredHost] {
+        var seen = Set<String>()
+        return hosts.filter { seen.insert($0.id).inserted }
     }
 
     /// 浏览结果端点 → IPv4 字符串。mDNS 名字解析是异步且依赖本机配置，浏览阶段

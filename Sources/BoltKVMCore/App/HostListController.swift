@@ -77,6 +77,12 @@ final class HostListController: NSWindowController, NSTableViewDataSource, NSTab
         linkMonitor.start()
     }
 
+    /// 本会话被「删除」按掉的发现行。发现行不是保存数据（存储里没有它），
+    /// 删除只能是「不再展示」：键取 名字|指纹|端口——地址解析前后键不变，
+    /// 不会刚按掉就被解析回填又冒出来。下次打开列表若它还在广播且没能并进
+    /// 保存行（见 isSameMachine）会再出现；真正消灭重复行靠对账，不靠这里。
+    private var dismissedDiscoveries: Set<String> = []
+
     private func rebuildRows() {
         var r: [(saved: SavedHost?, nearby: DiscoveredHost?, online: (link: LinkKind, quic: Bool)?)] = []
         let nearby = DiscoveredHost.displayOrder(discovered)
@@ -87,10 +93,16 @@ final class HostListController: NSWindowController, NSTableViewDataSource, NSTab
             let online = nearby.first { Self.isSameMachine(h, $0) }
             r.append((saved: h, nearby: nil, online: online.map { ($0.link, $0.quic) }))
         }
-        for d in nearby where !store.hosts.contains(where: { Self.isSameMachine($0, d) }) {
+        for d in nearby where !store.hosts.contains(where: { Self.isSameMachine($0, d) })
+            && !dismissedDiscoveries.contains(Self.dismissalKey(d)) {
             r.append((saved: nil, nearby: d, online: nil))
         }
         rows = r
+    }
+
+    /// 发现行删除/对账共用的稳定身份键：地址解析（host 从空到有 IP）不影响它。
+    static func dismissalKey(_ d: DiscoveredHost) -> String {
+        "\(d.name)|\(d.fingerprintPrefix)|\(d.port)"
     }
 
     /// 发现行与保存行是否同一台机器。判据两条，任一成立即同机：
@@ -303,9 +315,23 @@ final class HostListController: NSWindowController, NSTableViewDataSource, NSTab
     }
 
     @objc private func removeHost() {
-        guard let host = selectedHost else { return }
-        store.remove(id: host.id)
-        reload()
+        if let host = selectedHost {
+            store.remove(id: host.id)
+            reload()
+            return
+        }
+        // 附近行：存储里没有这条数据，删除 = 本会话不再展示（见
+        // dismissedDiscoveries）。之前这里是静默 return，按钮按下去毫无
+        // 反应，像坏了（0.19.0 主控端实测反馈）。
+        if let d = selectedNearby {
+            dismissedDiscoveries.insert(Self.dismissalKey(d))
+            rebuildRows()
+            table.reloadData()
+            emptyLabel.isHidden = !rows.isEmpty
+            // 只动视觉选择；记住的保存行 id 不擦（下次 reload 照常恢复高亮）。
+            table.deselectAll(nil)
+            log("host list: dismissed discovery \(d.name) for this session")
+        }
     }
 
 
