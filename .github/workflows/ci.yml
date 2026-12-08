@@ -12,9 +12,12 @@ concurrency:
 
 jobs:
   build:
-    # The package targets macOS 15 (ScreenCaptureKit / MTKView APIs we rely on),
-    # so the runner has to ship a matching SDK.
-    runs-on: macos-15
+    # Deployment target stays macOS 15, but the QUIC engine (T10) needs the
+    # macOS 26 SDK / Xcode 27 Swift bindings (NetworkListener<QUIC> etc.) to
+    # compile, and the newest SCStream APIs (T9) are only in this SDK — so CI
+    # builds & tests on macos-26. Users on Xcode 16/macOS 15 SDK get a
+    # TCP-only build (see Transport.swift compiler gate notes).
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
         with:
