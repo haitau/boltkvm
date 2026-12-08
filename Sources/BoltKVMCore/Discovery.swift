@@ -294,7 +294,11 @@ final class BonjourBrowser: @unchecked Sendable {
     /// 应用层数据，对被控端零打扰。跑在本类私有队列上。
     private func resolveMissing(_ host: DiscoveredHost) {
         let key = host.id
-        guard resolvers[key] == nil, let endpoint = endpoints[key] else { return }
+        guard resolvers[key] == nil, let endpoint = endpoints[key] else {
+            if resolvers[key] == nil { log("discovery: no endpoint for \(key), skip resolve") }
+            return
+        }
+        log("discovery: probing \(key)")
         let params = NWParameters.udp
         params.includePeerToPeer = true
         let connection = NWConnection(to: endpoint, using: params)
@@ -326,7 +330,11 @@ final class BonjourBrowser: @unchecked Sendable {
         connection?.cancel()
         guard resolvers[key] != nil else { return }
         resolvers[key] = nil
-        guard !ip.isEmpty else { return }
+        guard !ip.isEmpty else {
+            log("discovery: resolve failed/timeout \(key) (row stays 地址待解析)")
+            return
+        }
+        log("discovery: resolved \(key) → \(ip)")
         lock.lock()
         let updated = Self.merging(address: ip, forID: key, into: current)
         guard updated != current else {
