@@ -14,8 +14,6 @@
 
 struct BKVVirtualDisplay {
     void *display;              // CGVirtualDisplay, +1 retained
-    int width;
-    int height;
     int hiDPI;
     void (*lostHandler)(void *);
     void *lostContext;
@@ -85,9 +83,22 @@ static void BKVPump(double seconds) {
     }
 }
 
+/// Carrier for the display pointer a termination block must be checked
+/// against. The descriptor — and therefore its termination block — has to
+/// exist before `initWithDescriptor:` runs, so the display instance can only
+/// be recorded *after* creation; the block reads the box at execution time.
+/// The pointer is raw and non-owning: the block must not retain the display
+/// or its teardown would never complete.
+@interface BKVBoundDisplay : NSObject
+@property (nonatomic) void *pointer;
+@end
+@implementation BKVBoundDisplay
+@end
+
 static CGVirtualDisplayDescriptor *BKVDescriptor(NSString *name, int w, int h,
                                                  BOOL hiDPI, NSString *identity,
-                                                 BKVVirtualDisplay *owner) {
+                                                 BKVVirtualDisplay *owner,
+                                                 BKVBoundDisplay **outBound) {
     CGVirtualDisplayDescriptor *desc = [[CGVirtualDisplayDescriptor alloc] init];
     desc.queue = dispatch_get_main_queue();
     desc.name = name;
@@ -105,18 +116,36 @@ static CGVirtualDisplayDescriptor *BKVDescriptor(NSString *name, int w, int h,
     desc.productID = 0x1234;
     desc.serialNum = BKVSerialFor(identity);
     if (owner) {
+        BKVBoundDisplay *bound = [[BKVBoundDisplay alloc] init];
         desc.terminationHandler = ^(id reason, id gone) {
+            // The block runs on the main queue and can fire long after the
+            // display it belongs to is gone (teardown length is not
+            // controllable — see BKVVirtualDisplayDestroy). Without a guard
+            // it would dereference the handle unconditionally and could even
+            // invoke the *current* display's handler for a dead one — which
+            // is exit(3) in the server and would kill a healthy rebuilt
+            // display. Compare pointer values only: the handle is never
+            // freed (not on the failure path, not in Destroy), so the read
+            // is always of live memory, and the display this descriptor
+            // created is identified by the box set right after
+            // initWithDescriptor: succeeded.
+            void *boundDisplay = bound.pointer;
+            if (!boundDisplay || (void *)owner->display != boundDisplay) return;
             void (*handler)(void *) = owner->lostHandler;
             void *context = owner->lostContext;
             if (handler) handler(context);
         };
+        if (outBound) *outBound = bound;
+    } else if (outBound) {
+        *outBound = nil;
     }
     return desc;
 }
 
 static CGVirtualDisplay *BKVMakeDisplay(NSString *name, int w, int h, BOOL hiDPI,
                                         NSString *identity, BKVVirtualDisplay *owner) {
-    CGVirtualDisplayDescriptor *desc = BKVDescriptor(name, w, h, hiDPI, identity, owner);
+    BKVBoundDisplay *bound = nil;
+    CGVirtualDisplayDescriptor *desc = BKVDescriptor(name, w, h, hiDPI, identity, owner, &bound);
     CGVirtualDisplaySettings *settings = [[CGVirtualDisplaySettings alloc] init];
     settings.hiDPI = hiDPI ? 1 : 0;
     // One mode object per distinct backing size: the requested size first (the
@@ -160,6 +189,10 @@ static CGVirtualDisplay *BKVMakeDisplay(NSString *name, int w, int h, BOOL hiDPI
                 NSClassFromString(@"CGVirtualDisplay") != nil);
         return nil;
     }
+    // Record which display instance this descriptor created so its
+    // termination block can reject stale invocations (see BKVDescriptor).
+    // __bridge: non-owning — the display is released by its normal owner.
+    bound.pointer = (__bridge void *)display;
     BOOL applied = [display applySettings:settings];
     if (!applied) {
         fprintf(stderr, "virtual display: applySettings refused %dx%d hiDPI=%d\n", w, h, hiDPI ? 1 : 0);
@@ -167,22 +200,9 @@ static CGVirtualDisplay *BKVMakeDisplay(NSString *name, int w, int h, BOOL hiDPI
     return applied ? display : nil;
 }
 
-/// Reads back the mode the system actually picked. CGDisplayModeGetPixelWidth is
-/// trustworthy for virtual displays, so this confirms both the logical size and
-/// that the backing store really is 2x.
-static BOOL BKVModeMatches(CGVirtualDisplay *display, int w, int h, BOOL requireHiDPI) {
-    CGDisplayModeRef mode = CGDisplayCopyDisplayMode((CGDirectDisplayID)[display displayID]);
-    if (!mode) return NO;
-    BOOL sizeOK = (int)CGDisplayModeGetWidth(mode) == w && (int)CGDisplayModeGetHeight(mode) == h;
-    BOOL hidpiOK = !requireHiDPI || ((int)CGDisplayModeGetPixelWidth(mode) == w * 2 &&
-                                     (int)CGDisplayModeGetPixelHeight(mode) == h * 2);
-    CFRelease(mode);
-    return sizeOK && hidpiOK;
-}
-
 /// Exact shape check: logical size AND the backing store the request implies
-/// (2x for HiDPI, 1:1 otherwise). Unlike BKVModeMatches this never accepts a
-/// HiDPI current mode for a 1:1 request.
+/// (2x for HiDPI, 1:1 otherwise). This never accepts a HiDPI current mode for
+/// a 1:1 request.
 static BOOL BKVShapeMatches(CGVirtualDisplay *display, int w, int h, BOOL hiDPI) {
     CGDisplayModeRef mode = CGDisplayCopyDisplayMode((CGDirectDisplayID)[display displayID]);
     if (!mode) return NO;
@@ -259,8 +279,6 @@ BKVVirtualDisplay *BKVVirtualDisplayCreate(const char *nameC, int width, int hei
 
     BKVVirtualDisplay *handle = calloc(1, sizeof(BKVVirtualDisplay));
     if (!handle) return NULL;
-    handle->width = width;
-    handle->height = height;
 
     CGVirtualDisplay *display = BKVMakeDisplay(name, width, height, hiDPI != 0, identity, handle);
     BOOL gotHiDPI = NO;
@@ -275,7 +293,7 @@ BKVVirtualDisplay *BKVVirtualDisplayCreate(const char *nameC, int width, int hei
         // mode list populates. Poll ~12 s before considering a fallback.
         for (int attempt = 0; attempt < 24; attempt++) {
             BKVPump(0.5);
-            gotHiDPI = BKVModeMatches(display, width, height, YES);
+            gotHiDPI = BKVShapeMatches(display, width, height, YES);
             if (gotHiDPI) break;
             if (attempt >= 1) {
                 // T5: with the full preset bank registered the system sometimes
@@ -310,7 +328,14 @@ BKVVirtualDisplay *BKVVirtualDisplayCreate(const char *nameC, int width, int hei
     if (!display) {
         fprintf(stderr, "virtual display: system refused %dx%d (a display with this identity may already exist)\n",
                 width, height);
-        free(handle);
+        // Deliberately not freed — same trade as BKVVirtualDisplayDestroy: a
+        // termination block from any rejected attempt above can land on the
+        // main queue long after this returns (teardown length is not
+        // controllable), and freeing the handle would hand the next calloc()
+        // a chunk that stale block then dereferences. The block's
+        // stale-display check below keeps a leaked handle harmless instead of
+        // trying to make every free conditional. ~48 bytes, a handful of
+        // fully-failed creations per process.
         return NULL;
     }
 
@@ -361,12 +386,11 @@ void BKVVirtualDisplayDestroy(BKVVirtualDisplay *handle) {
     }
     // Deliberately not freed. The descriptor's termination block captured this
     // pointer and the block runs on the main queue, so it can run *after* this
-    // function returns; reading lostHandler out of a freed block is a
-    // use-after-free, and because the next BKVVirtualDisplayCreate calloc()s the
-    // same size it usually gets this very chunk back — the stale block would
-    // then call the *new* display's handler (which is exit(3) in the server) or
-    // a garbage pointer. The struct is ~48 bytes and there is one per display
-    // creation (a handful per process), so leaking it is the cheap correct
-    // trade; BKVVirtualDisplayDestroy is idempotent per display because the
-    // Swift wrapper clears its handle.
+    // function returns; freeing it would be a use-after-free. The failure path
+    // of BKVVirtualDisplayCreate makes the same trade, so every handle stays
+    // valid for the life of the process and the stale-display check inside the
+    // block always reads live memory. The struct is ~48 bytes and there is one
+    // per display creation (a handful per process), so leaking it is the cheap
+    // correct trade; BKVVirtualDisplayDestroy is idempotent per display because
+    // the Swift wrapper clears its handle.
 }
