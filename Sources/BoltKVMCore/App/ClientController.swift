@@ -44,6 +44,7 @@ final class ClientController: NSWindowController, NSWindowDelegate {
     /// 全屏悬浮胶囊 HUD 及其顶部触发带。只在全屏安装（进入全屏时装、退出时
     /// 拆，见 `reconcileFullScreenChrome`），画面本身始终 100% 铺满。
     private var hud: FullScreenHUDView?
+    private var hudPanel: NSPanel?
     private var hudTrigger: FullScreenHUDTriggerStrip?
     /// 指针离开 HUD/触发带后的宽限计时：穿过触发带与 HUD 之间的小缝、在
     /// 按钮之间移动，都不应让 HUD 闪没。
@@ -343,20 +344,15 @@ final class ClientController: NSWindowController, NSWindowDelegate {
     private func reconcileFullScreenChrome() {
         guard let window else { return }
         let fullScreen = window.styleMask.contains(.fullScreen)
-        // 全屏时把系统菜单栏从「自动隐藏、顶边滑下」改为「强制隐藏」：
-        // 它沿同一条顶边滑下会盖住顶边 HUD 胶囊（topInset 预留也未必够，
-        // 2026-12-08 实测两次）。HUD 已承载全部会话功能与状态，菜单栏里
-        // 另有一份（「远程」菜单），全屏内不再需要系统菜单栏。
+        // 全屏过渡回调里绝不碰 NSApp.presentationOptions：在 27.2.1 上过渡
+        // 期间插入 .hideMenuBar 会直接楔死 AppKit（2026-12-08 卡死回归，已
+        // 撤销）。防遮挡改由悬浮 HUD Panel 解决——它层级压过菜单栏。
         if fullScreen {
-            NSApp.presentationOptions.insert(.hideMenuBar)
             window.toolbar?.isVisible = false
             if hud == nil { installFullScreenHUD() }
-        } else {
-            NSApp.presentationOptions.remove(.hideMenuBar)
-            if hud != nil {
-                removeFullScreenHUD()
-                window.toolbar?.isVisible = true
-            }
+        } else if hud != nil {
+            removeFullScreenHUD()
+            window.toolbar?.isVisible = true
         }
     }
 
@@ -399,19 +395,26 @@ final class ClientController: NSWindowController, NSWindowDelegate {
     /// 的小缝、或在按钮之间移动时，不应让 HUD 闪没。
     private static let hudHideGrace: TimeInterval = 0.3
 
-    /// 安装胶囊 HUD 与顶部触发带，挂到 contentView 最上层。幂等。
+    /// 安装悬浮 HUD：胶囊挂在独立 NSPanel 里——层级压过系统菜单栏
+    /// （.statusBar > .mainMenu），菜单栏滑下也盖不住（2026-12-08 两次遮挡
+    /// 实测）；非激活面板不抢键盘焦点，点按钮不中断输入转发。面板初始忽略
+    /// 鼠标，胶囊隐藏时顶部区域的事件照常转发远端。
     private func installFullScreenHUD() {
-        guard let window, let content = window.contentView, hud == nil else { return }
+        guard let window, hud == nil else { return }
+        let screen = window.screen ?? NSScreen.main
+        guard let screenFrame = screen?.frame else { return }
 
         let strip = FullScreenHUDTriggerStrip()
         strip.translatesAutoresizingMaskIntoConstraints = false
-        content.addSubview(strip, positioned: .above, relativeTo: videoView)
-        NSLayoutConstraint.activate([
-            strip.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            strip.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            strip.topAnchor.constraint(equalTo: content.topAnchor),
-            strip.heightAnchor.constraint(equalToConstant: FullScreenHUDView.topTriggerBandHeight),
-        ])
+        if let content = window.contentView {
+            content.addSubview(strip, positioned: .above, relativeTo: videoView)
+            NSLayoutConstraint.activate([
+                strip.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+                strip.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+                strip.topAnchor.constraint(equalTo: content.topAnchor),
+                strip.heightAnchor.constraint(equalToConstant: FullScreenHUDView.topTriggerBandHeight),
+            ])
+        }
         strip.onPointerEntered = { [weak self] in self?.hudDidEnterTriggerBand() }
         strip.onPointerExited = { [weak self] in self?.hudDidLeaveTriggerBand() }
 
@@ -423,24 +426,45 @@ final class ClientController: NSWindowController, NSWindowDelegate {
             pointerEntered: { [weak self] in
                 // 取消待执行的淡出；若淡出动画已在途，show() 会从头重播入场。
                 self?.cancelHUDHide()
+                self?.hudPanel?.ignoresMouseEvents = false
                 self?.hud?.show()
             },
             pointerLeft: { [weak self] in self?.scheduleHUDHide() }
         ))
-        view.install(in: content)
+        let panel = NSPanel(contentRect: NSRect(x: screenFrame.minX,
+                                                y: screenFrame.maxY - FullScreenHUDView.panelHeight,
+                                                width: screenFrame.width,
+                                                height: FullScreenHUDView.panelHeight),
+                            styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+        panel.level = .statusBar
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.isMovable = false
+        panel.hidesOnDeactivate = false
+        panel.ignoresMouseEvents = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        if let host = panel.contentView {
+            view.install(in: host)
+        }
         view.setStatus(statusLine)
         view.setDesktop(title: desktopHidden ? L.t("client.toolbar.desktop.restore")
                                              : L.t("client.toolbar.desktop"))
+        panel.orderFrontRegardless()
         hud = view
+        hudPanel = panel
         hudTrigger = strip
         // WindowInputCapture 用这个静态引用判断“点在不在 HUD 上”。
         FullScreenHUDView.current = view
-        log("fs: HUD installed (trigger band \(Int(FullScreenHUDView.topTriggerBandHeight)) pt, fade \(FullScreenHUDView.fadeDuration)s)")
+        log("fs: HUD installed as floating panel (level \(panel.level.rawValue))")
     }
 
     private func removeFullScreenHUD() {
         cancelHUDHide()
         hud?.removeFromSuperview()
+        hudPanel?.orderOut(nil)
+        hudPanel = nil
         hudTrigger?.removeFromSuperview()
         hud = nil
         hudTrigger = nil
@@ -454,13 +478,18 @@ final class ClientController: NSWindowController, NSWindowDelegate {
 
     private func scheduleHUDHide() {
         cancelHUDHide()
-        let item = DispatchWorkItem { [weak self] in self?.hud?.hide() }
+        let item = DispatchWorkItem { [weak self] in
+            self?.hud?.hide()
+            // 淡出动画在面板内进行；期间面板已开始忽略鼠标，收尾立即恢复穿透。
+            self?.hudPanel?.ignoresMouseEvents = true
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.hudHideGrace, execute: item)
         hudHideWorkItem = item
     }
 
     private func hudDidEnterTriggerBand() {
         cancelHUDHide()
+        hudPanel?.ignoresMouseEvents = false
         hud?.show()
     }
 
@@ -811,14 +840,10 @@ final class FullScreenHUDView: NSVisualEffectView {
     static let fadeDuration: TimeInterval = 0.15
     /// 顶部触发带高度（pt）。与系统菜单栏/旧工具栏 dwell 手感一致。
     static let topTriggerBandHeight: CGFloat = 4
-    /// HUD 顶边距窗口顶边的悬停距离。菜单栏被强制隐藏（.hideMenuBar，见
-    /// reconcileFullScreenChrome）时贴边 8pt——没有任何东西会再从顶边盖
-    /// 下来；若菜单栏仍在（hideMenuBar 未生效的场合），预留其高度防遮挡。
-    static var topInset: CGFloat {
-        if NSApp.presentationOptions.contains(.hideMenuBar) { return 8 }
-        let menuBar = NSApp.mainMenu?.menuBarHeight ?? 0
-        return menuBar > 0 ? menuBar + 4 : 8
-    }
+    /// 悬浮面板高度：触发响应余量 + 胶囊滑出动画的出画空间。
+    static let panelHeight: CGFloat = 90
+    /// 胶囊在面板内的顶边距。面板层级压过菜单栏（.statusBar），贴顶即可。
+    static let topInset: CGFloat = 4
 
     /// 当前活着的 HUD（主控端只有一个客户端窗口）。WindowInputCapture 在
     /// ClientSession 里构造，而 ClientSession 不在本任务允许改动的文件里，
@@ -853,7 +878,9 @@ final class FullScreenHUDView: NSVisualEffectView {
         self.actions = actions
         super.init(frame: .zero)
         material = .hudWindow
-        blendingMode = .withinWindow
+        // 面板透明背景：behindWindow 直接模糊身后的实时画面（浮层 HUD 的
+        // 标准做法；withinWindow 在透明面板里没有可模糊的内容）。
+        blendingMode = .behindWindow
         wantsLayer = true
         layer?.cornerCurve = .continuous
         buildControls()
