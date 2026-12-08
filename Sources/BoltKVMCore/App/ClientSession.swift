@@ -35,7 +35,12 @@ final class ClientSession: @unchecked Sendable {
     /// 注入指针上下文（画面内 / HUD 命中）。
     let cursorApplier = ClientCursorApplier()
     private var task: Task<Void, Never>?
-    private var conn: TCPConnection?
+    /// T3：内部连接类型从 TCPConnection 换成 SessionTransport。默认仍是
+    /// TCP（LegacyTCPTransport 透传，线序零回归）；经环境变量
+    /// BOLTKVM_CLIENT_TRANSPORT=auto|quic 显式启用 QUIC/auto（取舍见
+    /// ClientConnector.choice(fromEnvironment:)）。输入捕获等仍以
+    /// TCPConnection 为底座的组件经 tcpConnection 取底座，QUIC 会话显式降级。
+    private var conn: SessionTransport?
     private var input: InputCapture?
     private var windowInput: WindowInputCapture?
     /// Window the remote picture is drawn into; when set, input is captured
@@ -91,6 +96,13 @@ final class ClientSession: @unchecked Sendable {
     /// Delivered on the main thread.
     var onNotice: ((String) -> Void)?
 
+    /// T3：GUI 会话的传输选择。默认 tcp（现网零回归）；环境变量
+    /// BOLTKVM_CLIENT_TRANSPORT=auto|quic 显式启用 auto/quic。放环境变量
+    /// 而不是主机设置项的取舍见 ClientConnector.choice(fromEnvironment:)。
+    private static var transportChoice: ServerTransportChoice {
+        ClientConnector.choice(fromEnvironment: ProcessInfo.processInfo.environment["BOLTKVM_CLIENT_TRANSPORT"])
+    }
+
     func connect(host: String, port: UInt16, secret: String?, forwardInput: Bool, playAudio: Bool,
                  shareClipboard: Bool = true) {
         disconnect()
@@ -120,9 +132,7 @@ final class ClientSession: @unchecked Sendable {
                 }
                 attempt += 1
                 var audio: AudioPlayer?
-                var gotAuthOk = false
-                var askedInitialMute = false
-                var sentAuthResponse = false
+                var connector: ClientConnector?
                 var authRejected = false
                 var endedNormally = false
                 do {
@@ -131,11 +141,12 @@ final class ClientSession: @unchecked Sendable {
                     // by the Local Network privacy check ("No route to host")
                     // while the check is still settling; retry briefly instead
                     // of showing an error the user would read as "server down".
-                    var connection: TCPConnection?
+                    var connection: SessionTransport?
                     for connectAttempt in 1...3 {
                         if Task.isCancelled || !self.isCurrent(gen) { return }
                         do {
-                            connection = try tcpConnect(host: host, port: port)
+                            connection = try ClientConnector.dial(
+                                host: host, port: port, choice: Self.transportChoice)
                             break
                         } catch {
                             if connectAttempt == 3 { throw error }
@@ -154,14 +165,42 @@ final class ClientSession: @unchecked Sendable {
                     let decoder = VideoDecoder()
                     decoder.renderer = self.renderer
                     self.decoder = decoder
-                    var challengeNonce: Data?
-                    var challengeKey: Data?
                     var wantInput = forwardInput
-                    var authResponseSentAt: Int64 = 0
-                    let pump = SessionPump(conn: c, decoder: decoder)
-                    pump.requireAuthenticatedTransport = true
-                    pump.onClipboard = { [weak self] payload in self?.clipboard?.handleClipboard(payload) }
-                    pump.onFileTransfer = { [weak self] payload in self?.clipboard?.handleFile(payload) }
+                    // T3：握手闭环（challenge → 加密 → 24-bit 协商 → config →
+                    // 剪贴板 → 时钟偏移 → keep-alive）收敛进 ClientConnector；
+                    // GUI 特有的部分以选项/回调表达：代际取消门、路由变化静音、
+                    // HUD 统计与状态栏。
+                    let link = ClientConnector(transport: c, options: ClientConnectOptions(
+                        secret: storedSecret,
+                        requestedConfig: self.requestedConfig,
+                        wantsAudio: playAudio,
+                        audioRequest: playAudio ? .selected : .unselected,
+                        shareClipboard: shareClipboard,
+                        clipboardMaxItemBytes: Prefs.clipboardMaxMB << 20,
+                        clipboardMaxTransferBytes: Int64(Prefs.clipboardMaxGB) << 30))
+                    connector = link
+                    link.onHandshakeBegin = { [weak self] in
+                        guard let self, self.isCurrent(gen), !Task.isCancelled else {
+                            throw POSIXError(.ECANCELED)
+                        }
+                    }
+                    link.onAudioWireFormat = { fmt in
+                        let player = AudioPlayer(play: true, recordPath: nil, wireFormat: fmt)
+                        audio = player
+                        self.audio = player
+                        // A close can race authOk. Do not publish a player
+                        // after the generation that owns this task is gone.
+                        guard self.isCurrent(gen) else {
+                            self.audio = nil
+                            player.finish()
+                            throw POSIXError(.ECANCELED)
+                        }
+                        self.installAudioRouteCallbacks(player, connection: c)
+                        log("audio: wire format \(fmt == .int24 ? "int24" : "int16") at 48 kHz")
+                    }
+                    link.onClipboardCreated = { [weak self] sync in self?.clipboard = sync }
+                    let pump = SessionPump(transport: c, decoder: decoder)
+                    link.install(on: pump)
                     pump.onNotice = { [weak self] text in
                         DispatchQueue.main.async { [weak self] in
                             guard let self, self.isCurrent(gen) else { return }
@@ -172,93 +211,6 @@ final class ClientSession: @unchecked Sendable {
                     // 与视频/输入互不阻塞（形态包只在变化时到达）。
                     pump.onCursor = { [weak self] pkt in
                         self?.cursorApplier.handle(packet: pkt)
-                    }
-                    pump.onChallenge = { payload in
-                        authResponseSentAt = Int64(Date().timeIntervalSince1970 * 1_000_000)
-                        let derived = try respondToAuthChallenge(conn: c, payload: payload, secret: storedSecret)
-                        challengeNonce = derived.transportSalt
-                        challengeKey = derived.key
-                        sentAuthResponse = true
-                    }
-                    pump.onAuthOk = { header, payload in
-                        gotAuthOk = true
-                        // Only new servers advertise it; talking to an old one we
-                        // must not send a packet type it cannot parse.
-                        let supportsConfig = payload.first == 1
-                        // Offset from the handshake: this packet was written by the
-                        // server before it had a single frame to queue.
-                        if supportsConfig, payload.count >= 9, authResponseSentAt > 0 {
-                            let t2 = payload.readInt64BE(payload.startIndex + 1)
-                            let t3 = Int64(Date().timeIntervalSince1970 * 1_000_000)
-                            let offset = t2 - (authResponseSentAt + t3) / 2
-                            let rtt = Double(t3 - authResponseSentAt) / 1000.0
-                            decoder.setClockOffset(offset, rttMs: rtt)
-                        }
-                        guard self.isCurrent(gen), !Task.isCancelled else {
-                            throw POSIXError(.ECANCELED)
-                        }
-                        if let challengeNonce, let challengeKey {
-                            try enableClientEncryption(
-                                conn: c, nonce: challengeNonce, key: challengeKey,
-                                forwardSecrecy: authOkFlags(payload) & FLAG_SUPPORTS_KEY_EXCHANGE != 0)
-                        }
-                        // A rogue server can send authOk without a challenge.
-                        // Installing no cipher there would let the clipboard
-                        // and other plaintext callbacks run; refuse instead.
-                        guard c.hasSessionCipher else {
-                            throw POSIXError(.EPROTO)
-                        }
-                        // Audio format is negotiated before the server starts
-                        // capture: an old server sends no 24-bit flag and gets
-                        // no config request, so both sides stay on int16.
-                        let supportsAudio24 = authOkFlags(payload) & FLAG_SUPPORTS_AUDIO_24 != 0
-                        var use24 = false
-                        if supportsConfig {
-                            var config = self.requestedConfig
-                                ?? SessionConfig(width: 0, height: 0, quality: 0, color: .standard)
-                            if playAudio, supportsAudio24 {
-                                config.audio = .int24
-                            }
-                            config.audioRequest = playAudio ? .selected : .unselected
-                            do {
-                                try c.send(packet(type: .config, payload: config.encode()))
-                                use24 = playAudio && supportsAudio24 && config.audio == .int24
-                                log("sending config \(config.width)x\(config.height) quality=\(config.quality) colour=\(config.color) audio=\(use24 ? "int24" : "int16") request=\(config.audioRequest)")
-                            } catch {
-                                log("audio: could not send config: \(error)")
-                            }
-                        }
-                        if playAudio {
-                            let player = AudioPlayer(
-                                play: true, recordPath: nil,
-                                wireFormat: use24 ? .int24 : .int16)
-                            audio = player
-                            self.audio = player
-                            // A close can race authOk. Do not publish a player
-                            // after the generation that owns this task is gone.
-                            guard self.isCurrent(gen) else {
-                                self.audio = nil
-                                player.finish()
-                                throw POSIXError(.ECANCELED)
-                            }
-                            self.installAudioRouteCallbacks(player, connection: c)
-                            log("audio: wire format \(use24 ? "int24" : "int16") at 48 kHz")
-                        }
-                        // Encrypted ping: proves the client→server direction
-                        // decrypts too, not just server→client.
-                        try? c.send(timeSyncRequest())
-                        if shareClipboard {
-                            // T11：构造点改走 SessionTransport（TCPConnection
-                            // 本身就是其一）；GUI 会话仍是 TCP，行为与之前逐
-                            // 字节一致。
-                            let sync = ClipboardSync(
-                                transport: c, enabled: true,
-                                maxItemBytes: Prefs.clipboardMaxMB << 20,
-                                maxTransferBytes: Int64(Prefs.clipboardMaxGB) << 30)
-                            sync.start()
-                            self.clipboard = sync
-                        }
-                        pump.allowKeepAlive()
                     }
                     pump.onFormat = { format in
                         guard self.isCurrent(gen) else { return }
@@ -273,24 +225,15 @@ final class ClientSession: @unchecked Sendable {
                             DispatchQueue.main.async { self.startInput(conn: c) }
                         }
                     }
-                    pump.onAudio = { [weak c] payload in
+                    pump.onAudio = { payload in
                         guard self.isCurrent(gen) else { return }
                         // Do not mute on the first video frame: the server may
                         // have been launched without --audio, in which case
                         // there is no audio stream and muting would silence the
                         // controlled Mac for nothing. The first real audio
-                        // packet proves the source is active. Send the command
-                        // before scheduling that packet locally.
-                        if audio != nil, !askedInitialMute, let c {
-                            do {
-                                try c.send(packet(type: .command,
-                                                  payload: Data([RemoteAction.muteLocalOutput.rawValue])))
-                                askedInitialMute = true
-                                log("audio: asked server to mute local output (first audio packet)")
-                            } catch {
-                                log("audio: could not send local mute request: \(error)")
-                            }
-                        }
+                        // packet proves the source is active.
+                        link.requestLocalMuteOnce(playsAudio: playAudio,
+                                                  sinkReady: audio != nil, transport: c)
                         audio?.enqueue(payload)
                     }
                     pump.onWindow = { window in
@@ -307,7 +250,7 @@ final class ClientSession: @unchecked Sendable {
                         // A reset right after we answered the challenge almost
                         // always means the key is wrong: the server closes without
                         // a word and retrying would only repeat the failure.
-                        if sentAuthResponse && !gotAuthOk {
+                        if let connector, connector.receivedChallenge, !connector.authenticated {
                             authRejected = true
                             self.setState(.failed(L.f("client.state.badKey", error.localizedDescription)))
                         } else {
@@ -367,17 +310,24 @@ final class ClientSession: @unchecked Sendable {
         }
     }
 
-    private func startInput(conn: TCPConnection) {
+    private func startInput(conn: SessionTransport) {
         guard input == nil, windowInput == nil else { return }
+        // 输入捕获（CGEventTap/本地事件监听）与 InputSender 仍以
+        // TCPConnection 为底座；QUIC 会话显式降级并打日志，而不是静默丢弃
+        // （与 ClipboardSync 的 QUIC 降级同款处理）。默认 TCP 会话行为不变。
+        guard let tcp = conn.tcpConnection else {
+            log("input: QUIC session; input forwarding stays off (InputCapture is TCP-only for now)")
+            return
+        }
         if let view = inputView {
-            let capture = WindowInputCapture(conn: conn, view: view, audioSelected: audio != nil)
+            let capture = WindowInputCapture(conn: tcp, view: view, audioSelected: audio != nil)
             capture.aspectProvider = { [weak self] in self?.renderer.imageAspect ?? 0 }
             if capture.start() {
                 windowInput = capture
                 return
             }
         }
-        let capture = InputCapture(conn: conn, audioSelected: audio != nil)
+        let capture = InputCapture(conn: tcp, audioSelected: audio != nil)
         if capture.start() {
             input = capture
         } else {
@@ -412,7 +362,7 @@ final class ClientSession: @unchecked Sendable {
     /// Route callbacks are installed from a method rather than nested inside
     /// the auth closure: the auth closure already captures self/c strongly, and
     /// a nested [weak self] would both warn and obscure the ownership.
-    private func installAudioRouteCallbacks(_ audio: AudioPlayer, connection c: TCPConnection) {
+    private func installAudioRouteCallbacks(_ audio: AudioPlayer, connection c: SessionTransport) {
         audio.onOutputRouteChangeBegan = { [weak self] in
             self?.beginRouteSystemMute()
         }

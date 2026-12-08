@@ -480,22 +480,27 @@ final class ServerAppController: NSObject, NSMenuDelegate {
         return (w * 2, h * 2)
     }
 
-    private var serverArguments: [String] {
-        let stream = streamSize
+    /// helper 的 argv。静态纯函数显式收参（T3）：测试不用实例化 AppKit
+    /// 控制器、也不用动 UserDefaults；实例属性只做 Prefs → 参数的搬运。
+    static func helperArguments(streamWidth: Int, streamHeight: Int, port: Int,
+                                codec: String, audio: Bool, clipboard: Bool,
+                                clipboardMaxMB: Int, clipboardMaxGB: Int,
+                                displaySize: String) -> [String] {
         var args = ["server",
-                    "--width", String(stream.0),
-                    "--height", String(stream.1),
-                    "--port", String(Prefs.serverPort),
+                    "--width", String(streamWidth),
+                    "--height", String(streamHeight),
+                    "--port", String(port),
                     "--virtual-display", "builtin",
-                    "--virtual-display-size", Prefs.serverDisplaySize]
-        if Prefs.serverCodec == "hevc" { args += ["--codec", "hevc"] }
-        if Prefs.serverAudio { args += ["--audio"] }
-        if !Prefs.serverClipboard { args += ["--no-clipboard"] }
-        if Prefs.serverClipboardMaxMB != 512 {
-            args += ["--clipboard-max-mb", String(Prefs.serverClipboardMaxMB)]
+                    "--virtual-display-size", displaySize]
+        if codec == "hevc" { args += ["--codec", "hevc"] }
+        if codec == "hybrid" { args += ["--codec", "hybrid"] }
+        if audio { args += ["--audio"] }
+        if !clipboard { args += ["--no-clipboard"] }
+        if clipboardMaxMB != 512 {
+            args += ["--clipboard-max-mb", String(clipboardMaxMB)]
         }
-        if Prefs.serverClipboardMaxGB != 0 {
-            args += ["--clipboard-max-gb", String(Prefs.serverClipboardMaxGB)]
+        if clipboardMaxGB != 0 {
+            args += ["--clipboard-max-gb", String(clipboardMaxGB)]
         }
         // T6: hand the helper its control-socket path. The CLI's argument
         // parsing (argValue/argInt) looks up known flags by name and ignores
@@ -503,7 +508,25 @@ final class ServerAppController: NSObject, NSMenuDelegate {
         // listener itself lands with T1/T5 in CLI.runServer. Passing it now
         // makes the app side turn-on-plug: no further argv change needed then.
         args += ["--control-socket", HelperSocketPath.defaultPath]
+        // T3：GUI Bonjour 闭环。--advertise 让 GUI 启动的被控端对外广播
+        // _boltkvm._udp，与 HostListController 的 BonjourBrowser 形成双端闭环；
+        // 但广播（TXT 记录）挂在 QUIC 监听上，TCP-only（默认）起不了 QUIC
+        // 端点、广播是空话——所以同步带 --transport auto（T10 语义：TCP
+        // 主监听行为逐字节不变 + macOS 26+ 上 QUIC 共存监听，广播有了挂点，
+        // 客户端也从此能走 QUIC）。非 26 系统上 auto 自动只提供 TCP，
+        // 广播回退到「手动填 IP」的旧行为，无回归。
+        args += ["--advertise", "--transport", "auto"]
         return args
+    }
+
+    private var serverArguments: [String] {
+        let stream = streamSize
+        return Self.helperArguments(streamWidth: stream.0, streamHeight: stream.1,
+                                    port: Prefs.serverPort, codec: Prefs.serverCodec,
+                                    audio: Prefs.serverAudio, clipboard: Prefs.serverClipboard,
+                                    clipboardMaxMB: Prefs.serverClipboardMaxMB,
+                                    clipboardMaxGB: Prefs.serverClipboardMaxGB,
+                                    displaySize: Prefs.serverDisplaySize)
     }
 
     private func launch() {

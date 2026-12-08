@@ -36,6 +36,30 @@ private func sequencedPayload(_ seq: Int64, extra: Int = 0) -> Data {
 final class QUICTransportTests: XCTestCase {
     private let testSecret = "t10-quic-loopback-key"
 
+    /// 服务端半边的握手（生产 authenticateServer）。抽成方法而不是让
+    /// Dispatch 闭包内联整段：6.2 工具链的类型检查器对捕获一堆本地变量
+    /// 的 @Sendable 闭包会吐「failed to produce diagnostic」；走 self 方法
+    /// 的捕获口径与本文件既有测试一致。
+    private func handshakeServerSide(conn: SessionTransport) -> (config: SessionConfig?, error: Error?) {
+        do {
+            return (try authenticateServer(conn: conn, secret: testSecret, timeoutSeconds: 5), nil)
+        } catch {
+            return (nil, error)
+        }
+    }
+
+    /// 客户端半边：pump 跑到断线/到点为止；返回抛出的错误（对端收场关闭
+    /// 的 ECONNRESET 属正常结束）。
+    private func runClientPump(_ pump: SessionPump, deadlineSeconds: UInt64) -> Error? {
+        do {
+            try pump.run(deadline: DispatchTime(uptimeNanoseconds:
+                DispatchTime.now().uptimeNanoseconds + deadlineSeconds * 1_000_000_000))
+            return nil
+        } catch {
+            return error
+        }
+    }
+
     // MARK: - StreamClass 路由（纯函数）
 
     /// 路由表是两端的线序契约：format/frame/tileFrame 必须同路（T9 tiles
@@ -642,5 +666,251 @@ final class QUICTransportTests: XCTestCase {
         XCTAssertEqual(BonjourBrowser.resolveIPv4(fromText: "999.999.999.999 x"), "")
         XCTAssertEqual(BonjourBrowser.resolveIPv4(fromText: "port 7474 only"), "")
         XCTAssertEqual(BonjourBrowser.resolveIPv4(fromText: "a1.2.3.4"), "1.2.3.4")
+    }
+
+    // MARK: - T3 GUI Bonjour 接线 + ClientConnector 握手闭环
+
+    /// GUI 启动的被控端 helper argv：必须带 --advertise（Bonjour 广播）与
+    /// --transport auto（广播挂在 QUIC 共存监听上，TCP-only 起不了 QUIC
+    /// 端点，只加 --advertise 是空话）；hybrid codec 透传；默认 prores 不带
+    /// codec 旗标（与 T3 前的 argv 兼容）。
+    func testServerArgumentsAdvertiseAndAutoTransport() {
+        let base = ServerAppController.helperArguments(
+            streamWidth: 3840, streamHeight: 2160, port: 7474,
+            codec: "prores", audio: false, clipboard: true,
+            clipboardMaxMB: 512, clipboardMaxGB: 0, displaySize: "3008x1692")
+        XCTAssertTrue(base.contains("--advertise"), "GUI 启动的被控端必须广播 _boltkvm._udp")
+        guard let transportIndex = base.firstIndex(of: "--transport") else {
+            return XCTFail("serverArguments 必须带 --transport auto（Bonjour 需要 QUIC 共存监听作挂点）")
+        }
+        XCTAssertEqual(Array(base.dropFirst(transportIndex)), ["--transport", "auto"],
+                       "--transport 只能与 auto 成对收尾")
+        XCTAssertFalse(base.contains("--codec"), "默认 prores 不需要 codec 旗标")
+        XCTAssertFalse(base.contains("--audio"))
+        XCTAssertFalse(base.contains("--no-clipboard"))
+
+        for codec in ["hevc", "hybrid"] {
+            let args = ServerAppController.helperArguments(
+                streamWidth: 3840, streamHeight: 2160, port: 7474,
+                codec: codec, audio: true, clipboard: false,
+                clipboardMaxMB: 64, clipboardMaxGB: 2, displaySize: "3840x2160")
+            guard let codecIndex = args.firstIndex(of: "--codec") else {
+                return XCTFail("\(codec) 偏好必须透传 --codec")
+            }
+            XCTAssertEqual(args[codecIndex + 1], codec)
+            XCTAssertTrue(args.contains("--audio"))
+            XCTAssertTrue(args.contains("--no-clipboard"))
+            XCTAssertTrue(args.contains("--advertise"))
+            XCTAssertTrue(args.contains("--transport"))
+        }
+    }
+
+    /// GUI 客户端传输选择解码：默认 tcp（现网零回归），未知值静默回 tcp。
+    func testClientTransportChoiceFromEnvironment() {
+        XCTAssertEqual(ClientConnector.choice(fromEnvironment: nil), .tcp)
+        XCTAssertEqual(ClientConnector.choice(fromEnvironment: ""), .tcp)
+        XCTAssertEqual(ClientConnector.choice(fromEnvironment: "tcp"), .tcp)
+        XCTAssertEqual(ClientConnector.choice(fromEnvironment: "auto"), .auto)
+        XCTAssertEqual(ClientConnector.choice(fromEnvironment: "quic"), .quic)
+        XCTAssertEqual(ClientConnector.choice(fromEnvironment: "carrier-pigeon"), .tcp)
+    }
+
+    /// ClientConnector 在 TCP 上完成完整握手闭环（任务书第 4 点）：challenge
+    /// → 加密（X25519 前向保密）→ 24-bit 协商 → config（服务端解密成功并
+    /// 回读）→ ClipboardSync 挂接 → 时钟偏移 → keep-alive 放行。服务端走
+    /// 生产 authenticateServer，客户端走与 GUI/CLI 同一份 connector.install
+    /// + SessionPump——三处重复握手代码合一后的行为钉子。
+    func testClientConnectorCompletesTCPHandshake() throws {
+        var fds: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        let serverTransport = TCPConnection(fd: fds[0])
+        let clientTransport = LegacyTCPTransport(TCPConnection(fd: fds[1]))
+        defer { serverTransport.close(); clientTransport.close() }
+
+        let requested = SessionConfig(width: 1280, height: 720, quality: 0, color: .standard)
+        let connector = ClientConnector(transport: clientTransport, options: ClientConnectOptions(
+            secret: testSecret, requestedConfig: requested,
+            wantsAudio: true, audioRequest: .selected,
+            shareClipboard: true,
+            clipboardMaxItemBytes: 1 << 20, clipboardMaxTransferBytes: 0))
+        let pump = SessionPump(transport: clientTransport, decoder: VideoDecoder())
+        connector.install(on: pump)
+        nonisolated(unsafe) var negotiated: AudioWireFormat?
+        nonisolated(unsafe) var clipboardSync: ClipboardSync?
+        connector.onAudioWireFormat = { negotiated = $0 }
+        connector.onClipboardCreated = { clipboardSync = $0 }
+
+        // 预握手 timeSync：三方调用方的同款第一步（服务端 authenticateServer
+        // 跳过它等 authResponse）。
+        try clientTransport.send(timeSyncRequest())
+
+        let serverSem = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var serverConfig: SessionConfig?
+        nonisolated(unsafe) var serverError: Error?
+        let pumpSem = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            _ = self.runClientPump(pump, deadlineSeconds: 20)
+            pumpSem.signal()
+        }
+        DispatchQueue.global().async {
+            let result = self.handshakeServerSide(conn: serverTransport)
+            serverConfig = result.config
+            serverError = result.error
+            serverSem.signal()
+            // config 到手即收场：客户端 pump 随连接关闭结束。
+            serverTransport.close()
+        }
+
+        XCTAssertEqual(serverSem.wait(timeout: .now() + 20), .success)
+        XCTAssertNil(serverError, "server handshake failed: \(String(describing: serverError))")
+        XCTAssertEqual(serverConfig?.width, 1280, "config 必须经加密会话到达服务端")
+        XCTAssertEqual(serverConfig?.height, 720)
+        XCTAssertEqual(serverConfig?.audio, .int24, "wantsAudio + 服务端 24-bit 能力位必须协商出 int24")
+        XCTAssertEqual(serverConfig?.audioRequest, .selected)
+        XCTAssertEqual(pumpSem.wait(timeout: .now() + 25), .success)
+
+        XCTAssertTrue(connector.receivedChallenge)
+        XCTAssertTrue(connector.authenticated)
+        XCTAssertTrue(clientTransport.hasSessionCipher)
+        XCTAssertEqual(negotiated, .int24)
+        XCTAssertNotNil(clipboardSync, "shareClipboard 必须在 authOk 后建 ClipboardSync")
+        XCTAssertNotNil(connector.clipboard)
+    }
+
+    /// ClientConnector 在 QUIC 上完成完整握手闭环（macOS 26+ 实跑；旧运行
+    /// 时跳过——闭环代码只有一份，TCP 版本已覆盖其行为）。多流 pump 的
+    /// 握手阶段走归并读，与生产 GUI/CLI 的 QUIC 会话同路径。
+    func testClientConnectorCompletesQUICHandshake() throws {
+        guard quicTransportAvailable else {
+            throw XCTSkip("QUIC transport needs macOS 26+ (this host reports otherwise)")
+        }
+        let handle = try QUICTransport.prepareListener(port: 0, bindSpec: "127.0.0.1", txtRecord: nil)
+        defer { handle.close() }
+        let port = try XCTUnwrap(handle.boundPort)
+
+        let serverSem = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var serverConfig: SessionConfig?
+        nonisolated(unsafe) var serverError: Error?
+        DispatchQueue.global().async {
+            do {
+                guard let server = try handle.waitConnection(timeoutSeconds: 15) else {
+                    serverError = POSIXError(.ETIMEDOUT)
+                    serverSem.signal()
+                    return
+                }
+                defer { server.close() }
+                let result = self.handshakeServerSide(conn: server)
+                serverConfig = result.config
+                serverError = result.error
+                serverSem.signal()
+            } catch {
+                serverError = error
+                serverSem.signal()
+            }
+        }
+
+        let client = try QUICTransport.connect(host: "127.0.0.1", port: port)
+        let requested = SessionConfig(width: 1280, height: 720, quality: 0, color: .standard)
+        let connector = ClientConnector(transport: client, options: ClientConnectOptions(
+            secret: testSecret, requestedConfig: requested,
+            wantsAudio: true, audioRequest: .selected,
+            shareClipboard: true,
+            clipboardMaxItemBytes: 1 << 20, clipboardMaxTransferBytes: 0))
+        let pump = SessionPump(transport: client, decoder: VideoDecoder())
+        connector.install(on: pump)
+        nonisolated(unsafe) var negotiated: AudioWireFormat?
+        nonisolated(unsafe) var clipboardSync: ClipboardSync?
+        connector.onAudioWireFormat = { negotiated = $0 }
+        connector.onClipboardCreated = { clipboardSync = $0 }
+        try client.send(timeSyncRequest())
+
+        let pumpSem = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            _ = self.runClientPump(pump, deadlineSeconds: 25)
+            pumpSem.signal()
+        }
+
+        XCTAssertEqual(serverSem.wait(timeout: .now() + 30), .success)
+        XCTAssertNil(serverError, "server handshake failed: \(String(describing: serverError))")
+        XCTAssertEqual(serverConfig?.width, 1280)
+        XCTAssertEqual(serverConfig?.audio, .int24)
+        XCTAssertEqual(pumpSem.wait(timeout: .now() + 30), .success)
+        XCTAssertTrue(connector.receivedChallenge)
+        XCTAssertTrue(connector.authenticated)
+        XCTAssertTrue(client.hasSessionCipher)
+        XCTAssertEqual(negotiated, .int24)
+        XCTAssertNotNil(clipboardSync)
+        client.close()
+    }
+
+    /// auto 的回退路径闭环（任务书第 4 点的「测试环境回退验证」）：对端只有
+    /// TCP 监听，QUIC 探测必然失败（macOS 26+ 实际试一次 QUIC 再回退；旧
+    /// 系统直接 TCP），dial 落到 TCP 后完整握手必须成功——这正是 GUI
+    /// 被控端 --transport auto 下旧系统客户端的必经路径。
+    func testClientConnectorDialAutoFallsBackToTCPAndCompletesHandshake() throws {
+        let listener = try TCPListener(port: 0, bind: "127.0.0.1")
+        defer { listener.close() }
+        var sin = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let gsn = withUnsafeMutablePointer(to: &sin) { raw in
+            raw.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                getsockname(listener.fd, sa, &len)
+            }
+        }
+        XCTAssertEqual(gsn, 0)
+        let port = UInt16(bigEndian: sin.sin_port)
+        XCTAssertGreaterThan(port, 0, "listener must report a kernel-assigned port")
+
+        let serverSem = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var serverConfig: SessionConfig?
+        nonisolated(unsafe) var serverError: Error?
+        DispatchQueue.global().async {
+            do {
+                guard let server = try listener.acceptOrTimeout(30) else {
+                    serverError = POSIXError(.ETIMEDOUT)
+                    serverSem.signal()
+                    return
+                }
+                defer { server.close() }
+                let result = self.handshakeServerSide(conn: server)
+                serverConfig = result.config
+                serverError = result.error
+                serverSem.signal()
+            } catch {
+                serverError = error
+                serverSem.signal()
+            }
+        }
+
+        let transport = try ClientConnector.dial(host: "127.0.0.1", port: port, choice: .auto)
+        defer { transport.close() }
+        XCTAssertNotNil(transport.tcpConnection, "auto 回退后必须落在 TCP 底座")
+
+        let requested = SessionConfig(width: 640, height: 480, quality: 0, color: .standard)
+        let connector = ClientConnector(transport: transport, options: ClientConnectOptions(
+            secret: testSecret, requestedConfig: requested,
+            wantsAudio: false, audioRequest: .unselected,
+            shareClipboard: false))
+        let pump = SessionPump(transport: transport, decoder: VideoDecoder())
+        connector.install(on: pump)
+        nonisolated(unsafe) var negotiated: AudioWireFormat?
+        connector.onAudioWireFormat = { negotiated = $0 }
+        try transport.send(timeSyncRequest())
+        let pumpSem = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            _ = self.runClientPump(pump, deadlineSeconds: 25)
+            pumpSem.signal()
+        }
+
+        XCTAssertEqual(serverSem.wait(timeout: .now() + 30), .success)
+        XCTAssertNil(serverError, "server handshake failed: \(String(describing: serverError))")
+        XCTAssertEqual(serverConfig?.width, 640)
+        XCTAssertEqual(serverConfig?.audio, .int16, "wantsAudio == false 不得升 24-bit")
+        XCTAssertNil(negotiated, "wantsAudio == false 不得建音频接收端")
+        XCTAssertEqual(pumpSem.wait(timeout: .now() + 30), .success)
+        XCTAssertTrue(connector.receivedChallenge)
+        XCTAssertTrue(connector.authenticated)
+        XCTAssertTrue(transport.hasSessionCipher)
+        XCTAssertNil(connector.clipboard, "shareClipboard == false 不得建 ClipboardSync")
     }
 }
