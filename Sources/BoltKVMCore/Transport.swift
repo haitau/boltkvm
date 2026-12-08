@@ -54,8 +54,9 @@ enum StreamClass: UInt8, CaseIterable, Equatable {
 /// FLAG_ENCRYPTED 解密）；setSessionCiphers 一次性原子安装（authOk 之后），
 /// 不会观察到半 re-key 状态。
 protocol SessionTransport: AnyObject {
-    /// 底层 TCP 连接（如果有）。仍以 TCPConnection 为参数的组件只在非 nil 时
-    /// 挂接；QUIC 会话上为 nil，组件显式降级并打日志，而不是静默丢弃。
+    /// 底层 TCP 连接（如果有）；QUIC 会话上为 nil。输入/剪贴板组件已全部
+    /// 面向 SessionTransport，不再读该属性——它只服务 SessionPump 的
+    /// 单流/多流分派与测试断言。
     var tcpConnection: TCPConnection? { get }
     /// 发送一整帧（packet(...) 的结果）。
     func send(_ data: Data) throws

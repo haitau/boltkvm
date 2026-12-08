@@ -29,14 +29,14 @@ private func inputTapCallback(
 /// Release packets bypass the cap: dropping one would strand a key or button
 /// down on the remote.
 final class InputSender {
-    private let conn: TCPConnection
+    private let transport: SessionTransport
     private let queue = DispatchQueue(label: "boltkvm.input.send", qos: .userInteractive)
     private let lock = NSLock()
     private var backlog = 0
     private let maxBacklog = 64
     var onError: ((Error) -> Void)?
 
-    init(conn: TCPConnection) { self.conn = conn }
+    init(transport: SessionTransport) { self.transport = transport }
 
     func send(_ pkt: Data, critical: Bool = false) {
         lock.lock()
@@ -54,7 +54,7 @@ final class InputSender {
                 self.lock.unlock()
             }
             do {
-                try self.conn.send(pkt)
+                try self.transport.send(pkt)
             } catch {
                 // A closing session fails queued packets with EBADF/EPIPE; that
                 // is the teardown itself, not an error worth a log line.
@@ -114,7 +114,7 @@ enum RemoteHotkeyTranslation {
 }
 
 final class InputCapture {
-    private let conn: TCPConnection
+    private let transport: SessionTransport
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var active = false
@@ -126,7 +126,7 @@ final class InputCapture {
     /// Playing forwarded audio: keep hardware volume keys local.
     private let audioSelected: Bool
     private lazy var sender: InputSender = {
-        let sender = InputSender(conn: conn)
+        let sender = InputSender(transport: transport)
         sender.onError = { [weak self] error in
             log("input: send failed: \(error)")
             DispatchQueue.main.async { self?.stop() }
@@ -155,9 +155,9 @@ final class InputCapture {
         mask |= CGEventMask(1) << CGEventMask(type.rawValue)
     }
 
-    init(conn: TCPConnection, tapLocation: CGEventTapLocation = .cgSessionEventTap,
+    init(transport: SessionTransport, tapLocation: CGEventTapLocation = .cgSessionEventTap,
          audioSelected: Bool = false) {
-        self.conn = conn
+        self.transport = transport
         self.audioSelected = audioSelected
         self.tapLocation = tapLocation
         self.displayBounds = CGDisplayBounds(CGMainDisplayID())
@@ -318,11 +318,11 @@ final class InputCapture {
 /// Coordinates are normalised inside the view, which is what the remote screen
 /// is mapped onto.
 final class WindowInputCapture {
-    private let conn: TCPConnection
+    private let transport: SessionTransport
     /// Playing forwarded audio: keep hardware volume keys local.
     private let audioSelected: Bool
     private lazy var sender: InputSender = {
-        let sender = InputSender(conn: conn)
+        let sender = InputSender(transport: transport)
         sender.onError = { [weak self] error in
             log("input: send failed: \(error)")
             DispatchQueue.main.async { self?.stop() }
@@ -365,8 +365,8 @@ final class WindowInputCapture {
     /// remote, so it is never part of any release sweep.
     private static let toggleKey: UInt16 = 57
 
-    init(conn: TCPConnection, view: NSView, audioSelected: Bool = false) {
-        self.conn = conn
+    init(transport: SessionTransport, view: NSView, audioSelected: Bool = false) {
+        self.transport = transport
         self.view = view
         self.audioSelected = audioSelected
     }

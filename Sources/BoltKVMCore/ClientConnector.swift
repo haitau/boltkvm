@@ -495,12 +495,8 @@ extension ClientConnector {
                                 if wantsInput && !inputStarted {
                                     inputStarted = true
                                     DispatchQueue.main.async {
-                                        // 输入捕获仍以 TCP 底座为参数；TCP 会话
-                                        // 必有，QUIC 会话不走这条路径。
-                                        if let tcp = transport.tcpConnection {
-                                            RenderSession.shared.restartInput(
-                                                conn: tcp, audioSelected: launch.playsAudio)
-                                        }
+                                        RenderSession.shared.restartInput(
+                                            transport: transport, audioSelected: launch.playsAudio)
                                     }
                                 }
                             }

@@ -84,12 +84,6 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
         super.init()
     }
 
-    /// 历史 init：GUI/CLI 与测试沿用；TCPConnection 就是 SessionTransport。
-    convenience init(conn: TCPConnection, enabled: Bool, maxItemBytes: Int = ClipboardSync.defaultMaxItemBytes,
-                     maxTransferBytes: Int64 = 0) {
-        self.init(transport: conn, enabled: enabled, maxItemBytes: maxItemBytes, maxTransferBytes: maxTransferBytes)
-    }
-
     func start() {
         guard enabled else { log("clipboard: disabled"); return }
         queue.async { [weak self] in

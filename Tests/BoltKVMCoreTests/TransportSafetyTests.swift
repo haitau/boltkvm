@@ -195,7 +195,7 @@ final class TransportSafetyTests: XCTestCase {
     /// killing an older session.
     func testUnknownPacketTypeIsSkipped() throws {
         let (conn, peer) = makePair()
-        let pump = SessionPump(conn: conn, decoder: VideoDecoder())
+        let pump = SessionPump(transport: LegacyTCPTransport(conn), decoder: VideoDecoder())
         var raw = Data()
         raw.appendUInt32BE(BKVM_MAGIC)
         raw.append(BKVM_VERSION)

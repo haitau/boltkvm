@@ -830,32 +830,6 @@ final class ClipboardTests: XCTestCase {
         XCTAssertEqual(parsed[1].1, endPayload)
     }
 
-    /// SessionPump 不丢早于回调接线的 capability 通告（缓冲后补投递）。
-    func testSessionPumpBuffersCapabilityBeforeHandler() throws {
-        let (a, b) = try makeSocketPair()
-        defer { a.close(); b.close() }
-        try a.send(packet(type: .capability, payload: Data([1, 1])))
-
-        let pump = SessionPump(transport: b, decoder: VideoDecoder())
-        let runner = Thread {
-            _ = try? pump.run(deadline: DispatchTime.now() + 3)
-        }
-        runner.start()
-        Thread.sleep(forTimeInterval: 0.3)
-        let delivered = expectation(description: "buffered capability delivered")
-        let box = PayloadBox()
-        pump.onCapability = { payload in
-            box.value = payload
-            delivered.fulfill()
-        }
-        wait(for: [delivered], timeout: 5)
-        XCTAssertEqual(box.value, Data([1, 1]))
-    }
-
-    private final class PayloadBox: @unchecked Sendable {
-        var value: Data?
-    }
-
     // MARK: - Capability wiring (ClientConnector × SessionPump × ClipboardSync)
 
     /// P0 回归：客户端握手必须把服务端的 `.capability` 通告接进 ClipboardSync

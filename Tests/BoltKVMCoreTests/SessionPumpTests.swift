@@ -41,7 +41,7 @@ final class SessionPumpTests: XCTestCase {
     func testKeyframeRequestHookStaysSilentWithoutSessionCipher() throws {
         let (conn, peer) = makePair()
         let decoder = VideoDecoder()
-        _ = SessionPump(conn: conn, decoder: decoder)
+        _ = SessionPump(transport: LegacyTCPTransport(conn), decoder: decoder)
         decoder.onRequestKeyframe?()
         var byte: UInt8 = 0
         XCTAssertEqual(recv(peer, &byte, 1, MSG_DONTWAIT), -1,
@@ -51,7 +51,7 @@ final class SessionPumpTests: XCTestCase {
 
     func testCountsFramesAndCallsAudioUntilPeerCloses() throws {
         let (conn, peer) = makePair()
-        let pump = SessionPump(conn: conn, decoder: VideoDecoder())
+        let pump = SessionPump(transport: LegacyTCPTransport(conn), decoder: VideoDecoder())
         var audioPackets = 0
         pump.onAudio = { _ in audioPackets += 1 }
         for i in 0..<3 {
@@ -70,7 +70,7 @@ final class SessionPumpTests: XCTestCase {
 
     func testChallengeAndAuthOkCallbacksFire() throws {
         let (conn, peer) = makePair()
-        let pump = SessionPump(conn: conn, decoder: VideoDecoder())
+        let pump = SessionPump(transport: LegacyTCPTransport(conn), decoder: VideoDecoder())
         var nonce: Data?
         var clock: Int64?
         pump.onChallenge = { nonce = $0 }
@@ -93,7 +93,7 @@ final class SessionPumpTests: XCTestCase {
     /// lost at runtime and the only trace was a stderr line nobody reads.
     func testNoticePacketDeliversUTF8Text() throws {
         let (conn, peer) = makePair()
-        let pump = SessionPump(conn: conn, decoder: VideoDecoder())
+        let pump = SessionPump(transport: LegacyTCPTransport(conn), decoder: VideoDecoder())
         var notice: String?
         pump.onNotice = { notice = $0 }
         let text = "被控端输入注入权限失效 (input injection disabled)"
@@ -109,7 +109,7 @@ final class SessionPumpTests: XCTestCase {
     /// rather than rendered or forwarded.
     func testProductionPumpRejectsFrameBeforeAuthentication() throws {
         let (conn, peer) = makePair()
-        let pump = SessionPump(conn: conn, decoder: VideoDecoder())
+        let pump = SessionPump(transport: LegacyTCPTransport(conn), decoder: VideoDecoder())
         pump.requireAuthenticatedTransport = true
         writeAll(peer, packet(type: .frame, flags: 0, ptsMicros: 0,
                               payload: Data([0, 1, 2])))
@@ -122,7 +122,7 @@ final class SessionPumpTests: XCTestCase {
 
     func testDeadlineStopsBeforeReading() throws {
         let (conn, peer) = makePair()
-        let pump = SessionPump(conn: conn, decoder: VideoDecoder())
+        let pump = SessionPump(transport: LegacyTCPTransport(conn), decoder: VideoDecoder())
         writeAll(peer, packet(type: .heartbeat, flags: 0, ptsMicros: 0, payload: Data()))
         XCTAssertNoThrow(try pump.run(deadline: .now()))
         XCTAssertEqual(pump.packets, 0)
@@ -133,7 +133,7 @@ final class SessionPumpTests: XCTestCase {
     /// instead of being swallowed.
     func testThrowingCallbackPropagates() throws {
         let (conn, peer) = makePair()
-        let pump = SessionPump(conn: conn, decoder: VideoDecoder())
+        let pump = SessionPump(transport: LegacyTCPTransport(conn), decoder: VideoDecoder())
         pump.onChallenge = { _ in throw POSIXError(.EIO) }
         writeAll(peer, packet(type: .authChallenge, flags: 0, ptsMicros: 0,
                               payload: Data(repeating: 1, count: 32)))

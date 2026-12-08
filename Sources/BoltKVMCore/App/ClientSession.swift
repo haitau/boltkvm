@@ -322,22 +322,15 @@ final class ClientSession: @unchecked Sendable {
 
     private func startInput(conn: SessionTransport) {
         guard input == nil, windowInput == nil else { return }
-        // 输入捕获（CGEventTap/本地事件监听）与 InputSender 仍以
-        // TCPConnection 为底座；QUIC 会话显式降级并打日志，而不是静默丢弃
-        // （与 ClipboardSync 的 QUIC 降级同款处理）。默认 TCP 会话行为不变。
-        guard let tcp = conn.tcpConnection else {
-            log("input: QUIC session; input forwarding stays off (InputCapture is TCP-only for now)")
-            return
-        }
         if let view = inputView {
-            let capture = WindowInputCapture(conn: tcp, view: view, audioSelected: audio != nil)
+            let capture = WindowInputCapture(transport: conn, view: view, audioSelected: audio != nil)
             capture.aspectProvider = { [weak self] in self?.renderer.imageAspect ?? 0 }
             if capture.start() {
                 windowInput = capture
                 return
             }
         }
-        let capture = InputCapture(conn: tcp, audioSelected: audio != nil)
+        let capture = InputCapture(transport: conn, audioSelected: audio != nil)
         if capture.start() {
             input = capture
         } else {

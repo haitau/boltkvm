@@ -815,14 +815,14 @@ final class RenderSession: NSObject, NSApplicationDelegate {
         inputCapture = nil
     }
 
-    func restartInput(conn: TCPConnection, audioSelected: Bool = false) {
+    func restartInput(transport: SessionTransport, audioSelected: Bool = false) {
         stopInput()
-        startInput(conn: conn, audioSelected: audioSelected)
+        startInput(transport: transport, audioSelected: audioSelected)
     }
 
-    func startInput(conn: TCPConnection, audioSelected: Bool = false) {
+    func startInput(transport: SessionTransport, audioSelected: Bool = false) {
         guard inputCapture == nil else { return }
-        let cap = InputCapture(conn: conn, audioSelected: audioSelected)
+        let cap = InputCapture(transport: transport, audioSelected: audioSelected)
         if cap.start() {
             inputCapture = cap
         } else {

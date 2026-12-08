@@ -415,7 +415,7 @@ final class CursorSyncTests: XCTestCase {
     func testPumpDispatchesCursorPacket() throws {
         let (conn, peer) = makePair()
         defer { close(peer) }
-        let pump = SessionPump(conn: conn, decoder: VideoDecoder())
+        let pump = SessionPump(transport: LegacyTCPTransport(conn), decoder: VideoDecoder())
         var received: [CursorPacket] = []
         pump.onCursor = { received.append($0) }
         let pkt = makePacket(seed: 4242, width: 10, height: 12, hotX: 3, hotY: 4,
@@ -432,7 +432,7 @@ final class CursorSyncTests: XCTestCase {
     func testPumpDropsMalformedCursorPayloadAndKeepsLoopAlive() throws {
         let (conn, peer) = makePair()
         defer { close(peer) }
-        let pump = SessionPump(conn: conn, decoder: VideoDecoder())
+        let pump = SessionPump(transport: LegacyTCPTransport(conn), decoder: VideoDecoder())
         var received = 0
         pump.onCursor = { _ in received += 1 }
         let oversized = makePacket(width: 4000, height: 8)

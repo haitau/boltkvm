@@ -27,27 +27,10 @@ final class SessionPump {
     var onAudio: ((Data) -> Void)?
     var onClipboard: ((Data) -> Void)?
     var onFileTransfer: ((Data) -> Void)?
-    /// 对端能力通告（T11 `.capability`，payload: version+flags）。可能先于
-    /// 回调装配到达：服务端在会话开始就广播，GUI 客户端却要等 authOk 处理
-    /// 到一半才创建 ClipboardSync——所以这里按帧缓冲，赋值回调时补投递，
-    /// 哪边先到都不丢。仅记录用；不消费通告的对端行为与 T10 前完全一致。
-    private let capabilityLock = NSLock()
-    private var capabilityPending: Data?
-    private var capabilityHandlerStored: ((Data) -> Void)?
-    var onCapability: ((Data) -> Void)? {
-        get {
-            capabilityLock.lock(); defer { capabilityLock.unlock() }
-            return capabilityHandlerStored
-        }
-        set {
-            capabilityLock.lock()
-            capabilityHandlerStored = newValue
-            let pending = capabilityPending
-            capabilityPending = nil
-            capabilityLock.unlock()
-            if let newValue, let pending { newValue(pending) }
-        }
-    }
+    /// 对端能力通告（T11 `.capability`，payload: version+flags）。仅记录用；
+    /// 不消费通告的对端行为与 T10 前完全一致。帧处理严格有序（TCP 单循环、
+    /// QUIC 阶段一握手都在读者启动前同步接线 handler），普通可选闭包即可。
+    var onCapability: ((Data) -> Void)?
     /// Server → client operational notice (`.notice`, UTF-8 text): e.g. the
     /// input-injection permission was lost at runtime and clicks/keys will not
     /// reach the remote until it is re-granted.
@@ -70,8 +53,8 @@ final class SessionPump {
     private var keepAliveAllowed = false
 
     let decoder: VideoDecoder
-    /// T10：SessionTransport 而非 TCPConnection。既有 `init(conn:decoder:)`
-    /// 原样保留（GUI/CLI/测试都还在传 TCPConnection）。
+    /// T10：SessionTransport 而非 TCPConnection。TCP 会话由调用方包一层
+    /// LegacyTCPTransport，QUIC 会话直传（tcpConnection == nil 触发多流路径）。
     private let transport: SessionTransport
     private(set) var lastType: PacketType?
     /// Lifetime totals, for the caller's final report. 多流模式下由读者线程
@@ -87,12 +70,6 @@ final class SessionPump {
     private var keyframeRequestSentAt: UInt64 = 0
     /// 多流模式的共享计数锁（packets/frames/win*/lastType）。
     private let counterLock = NSLock()
-
-    init(conn: TCPConnection, decoder: VideoDecoder) {
-        self.transport = conn
-        self.decoder = decoder
-        installDecoderKeyframeHook()
-    }
 
     init(transport: SessionTransport, decoder: VideoDecoder) {
         self.transport = transport
@@ -365,10 +342,9 @@ final class SessionPump {
             onFileTransfer?(payload)
         case .capability:
             // T11 能力通告：与 clipboard/fileTransfer 同为会话内包，认证后
-            // 才可能出现。缓冲/补投递见 onCapability 的注释（多流读者线程
-            // 并发调用，靠 capabilityLock 串行化）。
+            // 才可能出现；handler 在 authOk 接线阶段已就位，直接调用。
             try requireSession()
-            deliverCapability(payload)
+            onCapability?(payload)
         case .clipboardRequest:
             // T11 懒拉取请求（payload 是 promise request 帧）。分派进既有
             // onClipboard 回调：GUI/CLI 现有接线零改动即可把请求送到
@@ -399,15 +375,6 @@ final class SessionPump {
         keepAliveLock.lock()
         keepAliveAllowed = true
         keepAliveLock.unlock()
-    }
-
-    /// 能力通告的到达/装配竞态处理（见 onCapability 注释）。
-    private func deliverCapability(_ payload: Data) {
-        capabilityLock.lock()
-        let handler = capabilityHandlerStored
-        if handler == nil { capabilityPending = payload }
-        capabilityLock.unlock()
-        handler?(payload)
     }
 
     private var isAuthenticated: Bool {

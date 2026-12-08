@@ -65,7 +65,7 @@ final class InputChromeRoutingTests: XCTestCase {
         var fds: [Int32] = [0, 0]
         XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
         peerFD = fds[1]
-        let capture = WindowInputCapture(conn: TCPConnection(fd: fds[0]), view: video)
+        let capture = WindowInputCapture(transport: LegacyTCPTransport(TCPConnection(fd: fds[0])), view: video)
         // 画面比例 = 视图比例：fit 覆盖整个视图，位置换算不受黑边干扰。
         capture.aspectProvider = { [weak video] in
             guard let video, video.bounds.height > 0 else { return 0 }
@@ -305,5 +305,91 @@ final class InputChromeRoutingTests: XCTestCase {
         XCTAssertNotNil(capture.route(key(.keyUp, 0, at: anywhere.x, anywhere.y, window: window)),
                         "成对释放后同码 keyUp 回到放行路径")
         XCTAssertEqual(capture.forwardedEventCount, 2, "清理后的 keyUp 绝不重复转发")
+    }
+
+    // MARK: T5：输入链路面向 SessionTransport（无 TCP 底座的 QUIC 形状）
+
+    /// QUIC 形状替身：`tcpConnection == nil`（模拟无 TCP 底座的 QUIC 传输），
+    /// send 只收集帧不真发网。T5 之后输入链路对传输的全部依赖就是
+    /// SessionTransport 本身——这个替身钉住「QUIC 会话上输入照常工作」。
+    private final class StubSessionTransport: SessionTransport, @unchecked Sendable {
+        private let lock = NSLock()
+        private(set) var frames: [(PacketHeader, Data)] = []
+
+        var tcpConnection: TCPConnection? { nil }
+        func send(_ data: Data) throws {
+            guard let header = PacketHeader.decode(data) else { return }
+            let payload = data.count > HEADER_SIZE ? Data(data.dropFirst(HEADER_SIZE)) : Data()
+            lock.lock(); frames.append((header, payload)); lock.unlock()
+        }
+        func send(header pkt: PacketHeader, payload: Data) throws {
+            lock.lock(); frames.append((pkt, payload)); lock.unlock()
+        }
+        func recvFrame() throws -> (PacketHeader, Data) { throw POSIXError(.ENODEV) }
+        func waitReadable(seconds: Int) -> Bool { false }
+        func setRecvTimeout(_ seconds: Int) {}
+        func setSessionCiphers(send: SessionCipher?, recv: SessionCipher?) {}
+        var hasSessionCipher: Bool { false }
+        func close() {}
+    }
+
+    /// InputSender 的发送在内部串行队列上异步落地，轮询等帧到位。
+    private func waitForFrames(_ stub: StubSessionTransport, count: Int,
+                               timeout: TimeInterval = 2) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if stub.frames.count >= count { return true }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        return stub.frames.count >= count
+    }
+
+    /// `.input` 帧经纯 SessionTransport（tcpConnection == nil）正常发出：
+    /// 类型对、payload 逐字节一致。不碰窗口，无 GUI 会话也能跑。
+    func testInputSenderSendsInputFrameOverTransportWithoutTCP() throws {
+        let stub = StubSessionTransport()
+        XCTAssertNil(stub.tcpConnection, "用例前提：stub 模拟无 TCP 底座的 QUIC 传输")
+        let sender = InputSender(transport: stub)
+        let event = InputEvent(type: .keyDown, keyCode: 11, flags: 0, x: 0.5, y: 0.5)
+        sender.send(packet(type: .input, ptsMicros: 0, payload: event.encode()))
+        XCTAssertTrue(waitForFrames(stub, count: 1), "发送队列应在超时内把帧送达 stub")
+        XCTAssertEqual(stub.frames.count, 1)
+        XCTAssertEqual(stub.frames[0].0.type, .input)
+        XCTAssertEqual(stub.frames[0].1, event.encode())
+    }
+
+    /// 语义命令（critical 路径，无视 backlog 上限）同样只依赖 SessionTransport。
+    func testInputSenderSendsMissionControlActionOverTransportWithoutTCP() throws {
+        let stub = StubSessionTransport()
+        let sender = InputSender(transport: stub)
+        sender.sendAction(.missionControl)
+        XCTAssertTrue(waitForFrames(stub, count: 1), "发送队列应在超时内把命令送达 stub")
+        XCTAssertEqual(stub.frames.count, 1)
+        XCTAssertEqual(stub.frames[0].0.type, .command)
+        XCTAssertEqual(stub.frames[0].1, Data([RemoteAction.missionControl.rawValue]))
+    }
+
+    /// `WindowInputCapture(transport: stub)` 的路由在 QUIC 形状下照常工作。
+    /// 用 mouseMoved 而非鼠标按下：move 不要求 key window，本用例因此不依赖
+    /// GUI 会话，不做任何 XCTSkip 门控。
+    func testWindowInputCaptureRoutesPictureMoveOverTransportWithoutTCP() throws {
+        resetFixture()
+        let stub = StubSessionTransport()
+        XCTAssertNil(stub.tcpConnection, "用例前提：stub 模拟无 TCP 底座的 QUIC 传输")
+        let (window, video) = makeWindow(videoTop: size.height)
+        let capture = WindowInputCapture(transport: stub, view: video)
+        capture.aspectProvider = { [weak video] in
+            guard let video, video.bounds.height > 0 else { return 0 }
+            return video.bounds.width / video.bounds.height
+        }
+        // 只展示不取 key：mouseMoved 路由不经过 key window 门禁。
+        window.orderFrontRegardless()
+        let center = location(size.width / 2, size.height / 2, window: window)
+        XCTAssertNil(capture.route(moved(center.x, center.y, window: window)),
+                     "画面内 mouseMoved 必须转发并本地吞掉")
+        XCTAssertEqual(capture.forwardedEventCount, 1)
+        XCTAssertTrue(waitForFrames(stub, count: 1), "转发帧应经 SessionTransport 送达 stub")
+        XCTAssertEqual(stub.frames.count, 1)
+        XCTAssertEqual(stub.frames[0].0.type, .input)
     }
 }
