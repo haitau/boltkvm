@@ -95,6 +95,7 @@
 "server.reset.confirm" = "重置并重新授权";
 "common.cancel" = "取消";
 "menu.remote" = "远程";
+"menu.remote.disconnected" = "未连接";
 "menu.remote.missionControl" = "调度中心";
 "menu.remote.showDesktop" = "桌面";
 

@@ -182,9 +182,8 @@ enum CGSCursorSupport {
         }
     }
 
-    /// 组装 tracker 的钩子。`scaleHint` 返回被控端主屏后备缩放（1–4），
-    /// 仅用于客户端把位图折算回 pt。
-    static func trackerHooks(scaleHint: @escaping () -> UInt8) -> ServerCursorTracker.Hooks {
+    /// 组装 tracker 的钩子。
+    static func trackerHooks() -> ServerCursorTracker.Hooks {
         // 位图一律 NSCursor（CGS 位图抓取已停用——见文件头 2026-12-08 事故）。
         let s = symbols()
         let fallbackSeedSource = { () -> UInt32? in
@@ -213,32 +212,36 @@ enum CGSCursorSupport {
                 return fallbackSeedSource()
             },
             snapshot: { seed in
-                captureWithNSCursor(seed: seed, scaleHint: scaleHint())
+                captureWithNSCursor(seed: seed)
             }
         )
     }
 
     /// NSCursor 回退位图：`currentSystem` 的图像 + hotspot。hotspot 是 pt，
-    /// 位图是 px，按实际像素宽折算。
-    private static func captureWithNSCursor(seed: UInt32, scaleHint: UInt8) -> ServerCursorTracker.Frame? {
+    /// 位图是 px，按实际像素宽折算。scale 取位图自身的 px/pt 比例——
+    /// 不用 NSScreen.backingScaleFactor 推断：helper 辅助进程里它不可靠，
+    /// 报 1 时 2x 位图会在主控端以原像素尺寸渲染，指针大一圈
+    /// （2026-12-08 双端实测）。位图自带比例是自描述的，与屏幕无关。
+    private static func captureWithNSCursor(seed: UInt32) -> ServerCursorTracker.Frame? {
         guard let cursor = NSCursor.currentSystem else { return nil }
         let image = cursor.image
         guard let tiff = image.tiffRepresentation,
               let rep = NSBitmapImageRep(data: tiff),
               rep.pixelsWide >= 1, rep.pixelsHigh >= 1,
               let png = rep.representation(using: .png, properties: [:]), !png.isEmpty else { return nil }
-        // NSBitmapImageRep 的尺寸是像素；NSCursor 图像的 size 是 pt。两者比例
-        // 就是 hotspot 的折算系数（Retina 上 tiffRepresentation 给 2x 位图）。
         let pixelW = Double(rep.pixelsWide)
         let pixelH = Double(rep.pixelsHigh)
+        // NSBitmapImageRep 的尺寸是像素；NSCursor 图像的 size 是 pt。两者比例
+        // 就是这张位图的真实缩放（Retina 上 tiffRepresentation 给 2x 位图）。
         let sx = pixelW / max(1, Double(image.size.width))
         let sy = pixelH / max(1, Double(image.size.height))
+        let scale = UInt8(max(1, min(4, ((sx + sy) / 2).rounded())))
         let hotX = max(0, min(Int(pixelW) - 1, Int((Double(cursor.hotSpot.x) * sx).rounded())))
         let hotY = max(0, min(Int(pixelH) - 1, Int((Double(cursor.hotSpot.y) * sy).rounded())))
         return ServerCursorTracker.Frame(
             seed: seed, width: Int(pixelW), height: Int(pixelH),
             hotX: hotX, hotY: hotY,
-            scale: max(1, scaleHint), visible: true, png: png)
+            scale: scale, visible: true, png: png)
     }
 }
 
@@ -303,7 +306,7 @@ final class ServerCursorTracker {
 
     /// 生产入口：真实钩子 + 真实发送。
     convenience init(connection: TCPConnection) {
-        self.init(hooks: CGSCursorSupport.trackerHooks(scaleHint: ServerCursorTracker.displayScale))
+        self.init(hooks: CGSCursorSupport.trackerHooks())
         let conn = connection
         var sendFailed = false
         sendHandler = { [weak self] pkt in
@@ -318,11 +321,6 @@ final class ServerCursorTracker {
                 self.stop()
             }
         }
-    }
-
-    /// 被控端主屏后备缩放（光标位图按它渲染）。仅用于客户端 pt 折算。
-    static var displayScale: () -> UInt8 {
-        { UInt8(max(1, min(4, Int(NSScreen.main?.backingScaleFactor ?? 1)))) }
     }
 
     private func noteSent() {

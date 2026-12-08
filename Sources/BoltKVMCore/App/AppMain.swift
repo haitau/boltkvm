@@ -63,13 +63,15 @@ public enum AppMain {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var chooser: RoleChooserController?
     private var clientController: ClientController?
     private var serverController: ServerAppController?
     private var hostList: HostListController?
 
     private var roleMenu: NSMenu?
+    private var remoteMenu: NSMenu?
+    private var remoteStatusItem: NSMenuItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenus()
@@ -293,6 +295,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// control menu. They travel over the input channel, so no new protocol.
     private func buildRemoteMenu() -> NSMenu {
         let menu = NSMenu(title: L.t("menu.remote"))
+        // 状态行（禁用态）：全屏时系统菜单栏会盖住 HUD 胶囊，菜单里保留
+        // 同一份「已连接 · fps · Mbps」显示，菜单栏打开即见（2026-12-08）。
+        let status = NSMenuItem(title: L.t("menu.remote.disconnected"), action: nil, keyEquivalent: "")
+        status.isEnabled = false
+        menu.addItem(status)
+        remoteStatusItem = status
+        menu.addItem(.separator())
         // No App Exposé entry: see ClientController.remoteActionsView for why.
         let entries: [String] = [
             "menu.remote.missionControl",
@@ -307,7 +316,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item.target = self
             menu.addItem(item)
         }
+        menu.delegate = self
+        menu.autoenablesItems = false
+        remoteMenu = menu
         return menu
+    }
+
+    /// 菜单每次打开前刷新状态行——它只在 HUD 与（全屏被盖住时的）菜单栏里
+    /// 出现，打开瞬间的取值就够了。
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === remoteMenu, let item = remoteStatusItem else { return }
+        item.title = clientController?.currentStatusLine ?? L.t("menu.remote.disconnected")
     }
 
     @objc private func remoteMissionControl() { clientController?.showMissionControl() }

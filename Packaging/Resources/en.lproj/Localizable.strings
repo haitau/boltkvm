@@ -94,6 +94,7 @@
 "server.reset.confirm" = "Reset and Re-authorize";
 "common.cancel" = "Cancel";
 "menu.remote" = "Remote";
+"menu.remote.disconnected" = "Not Connected";
 "menu.remote.missionControl" = "Mission Control";
 "menu.remote.showDesktop" = "Desktop";
 

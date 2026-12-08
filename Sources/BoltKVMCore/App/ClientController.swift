@@ -579,6 +579,10 @@ final class ClientController: NSWindowController, NSWindowDelegate {
         return parts.joined(separator: " · ")
     }
 
+    /// 菜单栏「远程」菜单的状态行（AppDelegate 在 menuNeedsUpdate 读取）。
+    /// HUD 被系统菜单栏盖住时，这是同一份信息的可达路径。
+    var currentStatusLine: String { statusLine }
+
     private func refreshToolbarStatus() {
         let line = statusLine
         toolbarStatusLabel.stringValue = line
@@ -799,8 +803,13 @@ final class FullScreenHUDView: NSVisualEffectView {
     static let fadeDuration: TimeInterval = 0.15
     /// 顶部触发带高度（pt）。与系统菜单栏/旧工具栏 dwell 手感一致。
     static let topTriggerBandHeight: CGFloat = 4
-    /// HUD 顶边距窗口顶边的悬停距离。
-    static let topInset: CGFloat = 8
+    /// HUD 顶边距窗口顶边的悬停距离。全屏下系统菜单栏沿同一条顶边滑下，
+    /// 固定 8pt 时胶囊正好被它盖住（2026-12-08 双端实测）；预留菜单栏高度，
+    /// 菜单栏落下时胶囊恰好停在其下沿，两者互不遮挡。
+    static var topInset: CGFloat {
+        let menuBar = NSApp.mainMenu?.menuBarHeight ?? 0
+        return menuBar > 0 ? menuBar + 4 : 8
+    }
 
     /// 当前活着的 HUD（主控端只有一个客户端窗口）。WindowInputCapture 在
     /// ClientSession 里构造，而 ClientSession 不在本任务允许改动的文件里，
