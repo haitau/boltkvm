@@ -17,16 +17,17 @@ import Foundation
 //   - `CGSCurrentCursorSeed` 解析并可用：GUI 上下文里返回稳定非零值
 //     （~65400）；无 GUI 上下文的裸进程里恒为 0——后者按退化处理，自动
 //     落到 NSCursor 指纹轮询（见 trackerHooks）；
-//   - `CGSGetGlobalCursorData` 解析成功但本版行为已变：cid=0 报错
-//     0x10000003，cid=CGSMainConnectionID() 返回 err=0 而 w/h/bps/comps 全
-//     是无效值——对返回值做严格校验（宽高 1...1024、bps==8、comps==4）即可
-//     识别并按任务书降级到 `NSCursor.currentSystem`；
 //   - `CGSGetCursorData`（5 参）在本版直接段错误（探针实测，SLS 帧内空解
 //     引），因此**从不**调用它；其余 SLS 变体（GetCursorScale 等）签名未
 //     稳定，同样不碰。
-// 也就是说：seed 轮询是真实的 30 Hz 硬件 seed（GUI 会话内）；位图在 CGS
-// 校验不过时逐帧降级到 NSCursor，链路其余部分（协议、去重、客户端应用）
-// 完全一致。seed 与形态变化的对应关系属雷雳桥双端实测的待验证项。
+//   - `CGSGetGlobalCursorData`：**2026-12-08 起彻底停用**。Pro 上探针表现
+//     为「err=0 但数据无效」，当时判定可校验降级；双端部署 0.19.0 后 mini
+//     实机在调用中直接栈溢出（`__stack_chk_fail`）→ SIGABRT，helper 每次
+//     会话启动即崩、监督器重启、连接循环中断。教训：对无稳定 ABI 的私有
+//     API，调用后校验防不了调用中的内存破坏——此类函数一律不调用。
+// 也就是说：seed 轮询是真实的 30 Hz 硬件 seed（GUI 会话内）；位图一律走
+// `NSCursor.currentSystem`，链路其余部分（协议、去重、客户端应用）完全
+// 一致。seed 与形态变化的对应关系属雷雳桥双端实测的待验证项。
 
 /// `PacketType.cursor` 的载荷。
 ///
@@ -103,25 +104,16 @@ struct CursorPacket: Equatable {
 
 // MARK: - CGS 符号解析
 
-/// dlsym 解析 SkyLight 的 `CGSCurrentCursorSeed` / `CGSGetGlobalCursorData`
-/// （见文件头的实测结论）。解析结果进程内缓存一次；解析不到或返回值校验
-/// 不过就逐级降级：CGS 位图 → NSCursor 位图 → 完全不发包，任何一步都不会
-/// 让进程崩溃。
+/// dlsym 解析 SkyLight 的 `CGSCurrentCursorSeed`（`CGSGetGlobalCursorData`
+/// 已停用，见文件头事故记录）。解析结果进程内缓存一次；解析不到就逐级
+/// 降级：CGS seed → NSCursor 指纹 → 完全不发包，任何一步都不会让进程崩溃。
 enum CGSCursorSupport {
     typealias SeedFn = @convention(c) () -> UInt32
     typealias MainCIDFn = @convention(c) () -> Int32
-    typealias GlobalDataFn = @convention(c) (
-        Int32,                                          // cid
-        UnsafeMutablePointer<UnsafeMutableRawPointer?>?, // data（caller free）
-        UnsafeMutablePointer<Int32>?, UnsafeMutablePointer<Int32>?,  // width, height
-        UnsafeMutablePointer<Int32>?, UnsafeMutablePointer<Int32>?,  // hotspot x, y
-        UnsafeMutablePointer<Int32>?, UnsafeMutablePointer<Int32>?, UnsafeMutablePointer<Int32>? // depth, bps, comps
-    ) -> Int32
-
     enum Mode: Equatable {
-        /// seed + CGS 位图都解析到（位图仍可能逐帧校验失败而降级）。
-        case skyLightSeedAndBitmap
-        /// seed 解析到、CGS 位图缺失：seed 轮询仍真实，位图走 NSCursor。
+        /// seed 解析到：seed 轮询真实，位图一律走 NSCursor。
+        /// （曾有的 `.skyLightSeedAndBitmap` 已随 `CGSGetGlobalCursorData`
+        /// 停用而移除——见文件头 2026-12-08 事故记录。）
         case skyLightSeedNSCursorBitmap
         /// 没有 seed 符号：NSCursor 指纹轮询（低频降级路径）。
         case nsCursorFallback
@@ -129,7 +121,6 @@ enum CGSCursorSupport {
 
     private struct Symbols {
         let seed: SeedFn
-        let globalData: GlobalDataFn?
         let mainConnectionID: MainCIDFn?
     }
 
@@ -155,9 +146,9 @@ enum CGSCursorSupport {
             return nil
         }
         let seedFn = unsafeBitCast(seedPtr, to: SeedFn.self)
-        let dataFn = sym("CGSGetGlobalCursorData").map { unsafeBitCast($0, to: GlobalDataFn.self) }
+        // `CGSGetGlobalCursorData` 不解析、不调用（见文件头 2026-12-08 事故）。
         let cidFn = sym("CGSMainConnectionID").map { unsafeBitCast($0, to: MainCIDFn.self) }
-        let s = Symbols(seed: seedFn, globalData: dataFn, mainConnectionID: cidFn)
+        let s = Symbols(seed: seedFn, mainConnectionID: cidFn)
         resolvedSymbols = s
         return s
     }
@@ -167,8 +158,9 @@ enum CGSCursorSupport {
     /// 判定只用 dlsym 结果，不在这里碰 NSCursor：start() 跑在会话任务线程
     /// 上，AppKit 光标查询不该发生在主线程之外。
     static var mode: Mode {
-        if let s = symbols() {
-            return s.globalData != nil ? .skyLightSeedAndBitmap : .skyLightSeedNSCursorBitmap
+        if symbols() != nil {
+            // globalData 已停用（见文件头），seed 可用即 NSCursor 位图档。
+            return .skyLightSeedNSCursorBitmap
         }
         resolveLock.lock()
         defer { resolveLock.unlock() }
@@ -183,10 +175,8 @@ enum CGSCursorSupport {
     /// 给启动日志与测试输出的一句话描述。
     static func describe() -> String {
         switch mode {
-        case .skyLightSeedAndBitmap:
-            return "CGS seed + CGSGetGlobalCursorData resolved (bitmap falls back per-frame if invalid)"
         case .skyLightSeedNSCursorBitmap:
-            return "CGS seed resolved; bitmap via NSCursor.currentSystem fallback"
+            return "CGS seed resolved; bitmap via NSCursor.currentSystem"
         case .nsCursorFallback:
             return "CGS symbols missing; NSCursor fingerprint polling fallback (silent if no cursor)"
         }
@@ -195,10 +185,8 @@ enum CGSCursorSupport {
     /// 组装 tracker 的钩子。`scaleHint` 返回被控端主屏后备缩放（1–4），
     /// 仅用于客户端把位图折算回 pt。
     static func trackerHooks(scaleHint: @escaping () -> UInt8) -> ServerCursorTracker.Hooks {
-        // 位图抓取按当前档位走：CGS 校验失败时逐帧降级 NSCursor。
+        // 位图一律 NSCursor（CGS 位图抓取已停用——见文件头 2026-12-08 事故）。
         let s = symbols()
-        let dataFn = s?.globalData
-        let cid = s?.mainConnectionID?() ?? 0
         let fallbackSeedSource = { () -> UInt32? in
             // NSCursor 档位的"seed"：实例身份 + 几何指纹。AppKit 在形态变化
             // 时通常返回不同实例；万一不变，只是这一路降级不够灵敏，不影响
@@ -225,40 +213,9 @@ enum CGSCursorSupport {
                 return fallbackSeedSource()
             },
             snapshot: { seed in
-                if let dataFn, let frame = captureWithSkyLight(dataFn, cid: cid, seed: seed, scaleHint: scaleHint()) {
-                    return frame
-                }
-                return captureWithNSCursor(seed: seed, scaleHint: scaleHint())
+                captureWithNSCursor(seed: seed, scaleHint: scaleHint())
             }
         )
-    }
-
-    /// CGS 位图 → Frame。对返回值做严格校验：err、数据指针、宽高 1...1024、
-    /// 8 bpc × 4 分量。任何一条不过（包括 macOS 27 的「err=0 但全是垃圾」）
-    /// 都返回 nil，由调用方落到 NSCursor——绝不把无效位图编进包里。
-    private static func captureWithSkyLight(_ fn: GlobalDataFn, cid: Int32, seed: UInt32,
-                                            scaleHint: UInt8) -> ServerCursorTracker.Frame? {
-        var data: UnsafeMutableRawPointer?
-        var w: Int32 = 0, h: Int32 = 0, hx: Int32 = 0, hy: Int32 = 0
-        var depth: Int32 = 0, bps: Int32 = 0, comps: Int32 = 0
-        let err = fn(cid, &data, &w, &h, &hx, &hy, &depth, &bps, &comps)
-        guard err == 0, let data else { return nil }
-        defer { free(data) }
-        let cap = Int(CursorPacket.maxDimension)
-        guard w >= 1, w <= cap, h >= 1, h <= cap else { return nil }
-        guard bps == 8, comps == 4, depth == 32 else { return nil }
-        guard let ctx = CGContext(
-            data: data, width: Int(w), height: Int(h),
-            bitsPerComponent: 8, bytesPerRow: Int(w) * 4,
-            space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ), let image = ctx.makeImage() else { return nil }
-        let rep = NSBitmapImageRep(cgImage: image)
-        guard let png = rep.representation(using: .png, properties: [:]), !png.isEmpty else { return nil }
-        return ServerCursorTracker.Frame(
-            seed: seed, width: Int(w), height: Int(h),
-            hotX: max(0, min(Int(w) - 1, Int(hx))), hotY: max(0, min(Int(h) - 1, Int(hy))),
-            scale: scaleHint, visible: true, png: png)
     }
 
     /// NSCursor 回退位图：`currentSystem` 的图像 + hotspot。hotspot 是 pt，
