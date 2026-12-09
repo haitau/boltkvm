@@ -116,9 +116,6 @@ final class ClientConnector: @unchecked Sendable {
     /// onAuthOk 主体开始前的调用方门（GUI 的代际取消检查：窗口已关或
     /// 会话已换代时抛 ECANCELED，加密不再继续装）。
     var onHandshakeBegin: (() throws -> Void)?
-    /// allowKeepAlive 之后的一次性钩子（CLI 的 mid-session config 切换，
-    /// T5 验证路径；触发时机与旧实现一致）。
-    var afterHandshake: ((SessionTransport) throws -> Void)?
     /// 握手成功、本端派生密钥确立后回调一次（参数是该派生密钥）。GUI 用它
     /// 把指纹前缀记到保存主机上做发现行对账；CLI 不关心。
     var onAuthenticated: ((Data) -> Void)?
@@ -228,7 +225,6 @@ final class ClientConnector: @unchecked Sendable {
         // 加密 ping：证明 client→server 方向也能解密，不只是 server→client。
         try? transport.send(timeSyncRequest())
         pump?.allowKeepAlive()
-        try afterHandshake?(transport)
     }
 
     // MARK: 会话内共享小件
@@ -365,8 +361,6 @@ extension ClientConnector {
         // T10：--transport tcp|quic|auto（默认 tcp）。auto 先试 QUIC，
         // 起不来（对端不是 QUIC / 端口不通 / 非 macOS 26+）再回 TCP。
         let transportChoice = CLI.parseTransportChoice(argValue(args, "--transport", "tcp"))
-        let switchTarget = parseSwitchTarget(args)
-        let switchAfterSeconds = switchTarget?.afterSeconds ?? 0
         // `--remote-action N` sends one `command` packet carrying rawValue N
         // right after the handshake. This is the CLI's verification path for
         // the semantic commands (missionControl=1, showDesktop=2, spaceLeft=4,
@@ -389,27 +383,6 @@ extension ClientConnector {
                     installPauseOnRouteChange(audio, transport: transport)
                 },
                 configure: { pump, transport, connector in
-                    // T5 verification hook: send a second `.config` mid-session
-                    // so a single connection can be observed switching
-                    // resolution. Only meaningful against a server started with
-                    // BOLTKVM_VD_HOT_SWITCH=1 (experimental, see
-                    // docs/reports/2026-12-07-vd-modeswitch-panic.md); without
-                    // the flag the server ignores mid-session config frames.
-                    // Never point this at a display you cannot afford to wedge.
-                    connector.afterHandshake = { [weak connector] t in
-                        guard let connector else { return }
-                        if switchAfterSeconds > 0, let target = switchTarget?.config {
-                            Task {
-                                try? await Task.sleep(nanoseconds: UInt64(switchAfterSeconds * 1_000_000_000))
-                                do {
-                                    try t.send(packet(type: .config, payload: target.encode()))
-                                    log("client: sent mid-session config \(target.width)x\(target.height) quality=\(target.quality) after \(Int(switchAfterSeconds))s")
-                                } catch {
-                                    log("client: mid-session config send failed: \(error)")
-                                }
-                            }
-                        }
-                    }
                     pump.onNotice = { log("server notice: \($0)") }
                     pump.onAudio = { payload in
                         connector.requestLocalMuteOnce(playsAudio: launch.playsAudio,
@@ -590,18 +563,4 @@ func parseRequestSize(_ args: [String]) -> SessionConfig? {
     let quality = UInt8(argInt(args, "--request-quality", 1))
     let color: ColorMode = argValue(args, "--color", "standard") == "wide" ? .wide : .standard
     return SessionConfig(width: parts[0], height: parts[1], quality: quality, color: color)
-}
-
-/// `--switch-size 2560x1440 --switch-after 3` (T5): the config the CLI
-/// client sends N seconds into an established session, to exercise the
-/// server's mid-session hot switch over one connection.
-func parseSwitchTarget(_ args: [String]) -> (config: SessionConfig, afterSeconds: Double)? {
-    let raw = argValue(args, "--switch-size", "")
-    let parts = raw.split(separator: "x").compactMap { Int($0) }
-    guard parts.count == 2 else { return nil }
-    let after = Double(argInt(args, "--switch-after", 0))
-    guard after > 0 else { return nil }
-    let quality = UInt8(argInt(args, "--switch-quality", 1))
-    let color: ColorMode = argValue(args, "--switch-color", "standard") == "wide" ? .wide : .standard
-    return (SessionConfig(width: parts[0], height: parts[1], quality: quality, color: color), after)
 }

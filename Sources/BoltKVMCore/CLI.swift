@@ -58,11 +58,13 @@ private func installTerminationSignalHandling() {
 }
 
 // T3：客户端共用的 argv 小件（剪贴板上限、A-2 路由暂停钩子、
-// --request-size/--switch-size 解析）随握手闭环一起搬去了
-// ClientConnector.swift——CLI 客户端三处重复代码的统一抽取；两个客户端
-// 入口的运行器也并入那边，本文件只剩分发转发。剪贴板上限的两个小件虽然
-// serveAcceptedSession 也在用，但它们是同模块内可见的全局函数，调用方
-// 不受文件位置影响。
+// --request-size 解析）随握手闭环一起搬去了 ClientConnector.swift——CLI 客户端
+// 三处重复代码的统一抽取；两个客户端入口的运行器也并入那边，本文件只剩
+// 分发转发。（T5 复查注：曾随搬运的中途 config 切换钩子（--switch-* 参数族
+// 与 afterHandshake 钩子）已随 T4 热切退役整链删除——服务端忽略
+// mid-session `.config`，客户端再发只是死路径。）
+// 剪贴板上限的两个小件虽然 serveAcceptedSession 也在用，但它们是同模块内
+// 可见的全局函数，调用方不受文件位置影响。
 
 // MARK: - T6b control plane (helper half of the T6 helper IPC)
 

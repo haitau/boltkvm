@@ -168,17 +168,6 @@ private func sendDockNotification(_ name: String, argument: Int32 = 0) -> Bool {
     return status == 0
 }
 
-/// `com.apple.showdesktop.awake` is a *toggle*: call it twice and the windows
-/// come back, which reads as "the button did the wrong thing". The Dock also
-/// understands `com.apple.showdesktop.set` with an explicit 1/0, measured on
-/// macOS 15: set 1 twice keeps the desktop shown, set 0 restores the windows.
-private func setDesktopShown(_ shown: Bool) -> Bool {
-    let flag: Int32 = shown ? 1 : 0
-    guard sendDockNotification("com.apple.showdesktop.set", argument: flag) else { return false }
-    log("command: showDesktop set \(flag) via dock notification")
-    return true
-}
-
 func performRemoteAction(_ action: RemoteAction) {
     switch action {
     case .missionControl:
