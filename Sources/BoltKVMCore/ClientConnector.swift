@@ -157,9 +157,11 @@ final class ClientConnector: @unchecked Sendable {
         // 否则剪贴板等明文回调会跑起来（与旧 GUI 判定等价：装不上密钥时
         // hasSessionCipher 的守卫同样抛 EPROTO）。
         guard let challengeNonce, let challengeKey else { throw POSIXError(.EPROTO) }
+        let flags = authOkFlags(payload)
         try enableClientEncryption(
             conn: transport, nonce: challengeNonce, key: challengeKey,
-            forwardSecrecy: authOkFlags(payload) & FLAG_SUPPORTS_KEY_EXCHANGE != 0)
+            forwardSecrecy: flags & FLAG_SUPPORTS_KEY_EXCHANGE != 0,
+            preferAESGCM: flags & FLAG_SUPPORTS_AES_GCM != 0)
         guard transport.hasSessionCipher else { throw POSIXError(.EPROTO) }
         log("auth ok")
         // 认证通过 = 本端派生密钥与被控端同一把：它的指纹前缀与被控端
@@ -168,7 +170,6 @@ final class ClientConnector: @unchecked Sendable {
         onAuthenticated?(challengeKey)
         // 音频格式在服务端开始采集前协商：老服务端不发能力位、不认 config，
         // 双方维持 int16；config 发送失败也只降级，不结束会话。
-        let flags = authOkFlags(payload)
         let supportsAudio24 = flags & FLAG_SUPPORTS_AUDIO_24 != 0
         let supportsConfig = payload.count >= 1 && payload[payload.startIndex] == 1
         var use24 = false

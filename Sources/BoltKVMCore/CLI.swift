@@ -1033,45 +1033,93 @@ public enum CLI {
         let keys = deriveSessionKeys(psk: psk, nonce: nonce)
         var failures = 0
 
-        let send = SessionCipher(key: keys.c2s)
-        let recv = SessionCipher(key: keys.c2s)
-        var lastFrame = Data()
-        for i in 0..<1_000 {
-            let body = Data((0..<(i % 500)).map { _ in UInt8.random(in: 0...255) })
-            var frame = packet(type: .frame, flags: 0, ptsMicros: Int64(i), payload: body)
-            frame = send.seal(frame)
-            guard let head = PacketHeader.decode(frame.prefix(HEADER_SIZE)) else {
-                print("FAIL: header decode at \(i)"); failures += 1; break
+        for (label, algo) in [("chacha20-poly1305", SessionCipher.Algorithm.chachaPoly),
+                              ("aes-gcm", SessionCipher.Algorithm.aesGCM)] {
+            let send = SessionCipher(key: keys.c2s, algorithm: algo)
+            let recv = SessionCipher(key: keys.c2s, algorithm: algo)
+            var lastFrame = Data()
+            for i in 0..<1_000 {
+                let body = Data((0..<(i % 500)).map { _ in UInt8.random(in: 0...255) })
+                var frame = packet(type: .frame, flags: 0, ptsMicros: Int64(i), payload: body)
+                frame = send.seal(frame)
+                guard let head = PacketHeader.decode(frame.prefix(HEADER_SIZE)) else {
+                    print("FAIL[\(label)]: header decode at \(i)"); failures += 1; break
+                }
+                guard head.flags & FLAG_ENCRYPTED != 0 else {
+                    print("FAIL[\(label)]: encrypted flag missing at \(i)"); failures += 1; break
+                }
+                // Pass non-zero-startIndex slice directly to verify zero-copy open path.
+                let opened = try? recv.open(header: Data(frame.prefix(HEADER_SIZE)),
+                                            body: frame.dropFirst(HEADER_SIZE))
+                if opened != body { print("FAIL[\(label)]: payload mismatch at \(i)"); failures += 1; break }
+                lastFrame = frame
             }
-            guard head.flags & FLAG_ENCRYPTED != 0 else {
-                print("FAIL: encrypted flag missing at \(i)"); failures += 1; break
-            }
-            let opened = try? recv.open(header: Data(frame.prefix(HEADER_SIZE)), body: Data(frame.dropFirst(HEADER_SIZE)))
-            if opened != body { print("FAIL: payload mismatch at \(i)"); failures += 1; break }
-            lastFrame = frame
+
+            // Tampered body must fail authentication.
+            var tampered = lastFrame
+            tampered[tampered.count - 1] ^= 0xFF
+            let bodyTamper = try? SessionCipher(key: keys.c2s, algorithm: algo).open(
+                header: Data(tampered.prefix(HEADER_SIZE)), body: tampered.dropFirst(HEADER_SIZE))
+            if bodyTamper != nil { print("FAIL[\(label)]: tampered body accepted"); failures += 1 }
+
+            // Tampered header is AAD, so it must fail too.
+            var headerTampered = lastFrame
+            headerTampered[headerTampered.startIndex + 6] ^= 0x01
+            let headerTamper = try? SessionCipher(key: keys.c2s, algorithm: algo).open(
+                header: Data(headerTampered.prefix(HEADER_SIZE)), body: headerTampered.dropFirst(HEADER_SIZE))
+            if headerTamper != nil { print("FAIL[\(label)]: tampered header accepted"); failures += 1 }
+
+            // Wrong key must fail.
+            let wrong = SessionCipher(key: deriveSessionKeys(psk: Data(repeating: 0, count: 32), nonce: nonce).c2s,
+                                      algorithm: algo)
+            let wrongKey = try? wrong.open(header: Data(lastFrame.prefix(HEADER_SIZE)),
+                                           body: lastFrame.dropFirst(HEADER_SIZE))
+            if wrongKey != nil { print("FAIL[\(label)]: wrong key accepted"); failures += 1 }
         }
 
-        // Tampered body must fail authentication.
-        var tampered = lastFrame
-        tampered[tampered.count - 1] ^= 0xFF
-        let bodyTamper = try? SessionCipher(key: keys.c2s).open(
-            header: Data(tampered.prefix(HEADER_SIZE)), body: Data(tampered.dropFirst(HEADER_SIZE)))
-        if bodyTamper != nil { print("FAIL: tampered body accepted"); failures += 1 }
+        // T2 benchmark: compare 4 MB frame seal + open latency for ChaChaPoly vs AES-GCM.
+        let frameSize = 4 << 20
+        let sampleBody = Data((0..<frameSize).map { UInt8($0 & 0xFF) })
+        let plainHeader = PacketHeader(type: .frame, flags: 1, ptsMicros: 42,
+                                       payloadLength: UInt32(frameSize)).encode()
+        let rounds = 30
+        for (label, algo) in [("chacha20-poly1305", SessionCipher.Algorithm.chachaPoly),
+                              ("aes-gcm", SessionCipher.Algorithm.aesGCM)] {
+            let enc = SessionCipher(key: keys.c2s, algorithm: algo)
+            let dec = SessionCipher(key: keys.c2s, algorithm: algo)
+            // Warmup
+            let warm = enc.seal(header: plainHeader, body: sampleBody)
+            var warmWire = Data(capacity: warm.ciphertext.count + 16)
+            warmWire.append(warm.ciphertext)
+            warmWire.append(warm.tag)
+            _ = try? dec.open(header: warm.header, body: warmWire)
 
-        // Tampered header is AAD, so it must fail too.
-        var headerTampered = lastFrame
-        headerTampered[headerTampered.startIndex + 6] ^= 0x01
-        let headerTamper = try? SessionCipher(key: keys.c2s).open(
-            header: Data(headerTampered.prefix(HEADER_SIZE)), body: Data(headerTampered.dropFirst(HEADER_SIZE)))
-        if headerTamper != nil { print("FAIL: tampered header accepted"); failures += 1 }
+            var sealNs: UInt64 = 0
+            var openNs: UInt64 = 0
+            var wireBuf = Data(capacity: frameSize + 16)
+            for _ in 0..<rounds {
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                let s = enc.seal(header: plainHeader, body: sampleBody)
+                let t1 = DispatchTime.now().uptimeNanoseconds
+                sealNs += (t1 - t0)
+                wireBuf.removeAll(keepingCapacity: true)
+                wireBuf.append(s.ciphertext)
+                wireBuf.append(s.tag)
+                let t2 = DispatchTime.now().uptimeNanoseconds
+                let pt = try? dec.open(header: s.header, body: wireBuf)
+                let t3 = DispatchTime.now().uptimeNanoseconds
+                openNs += (t3 - t2)
+                if pt?.count != frameSize { failures += 1 }
+            }
+            let sealMs = Double(sealNs) / Double(rounds) / 1e6
+            let openMs = Double(openNs) / Double(rounds) / 1e6
+            let sealGBs = (Double(frameSize) / 1e9) / (sealMs / 1e3)
+            let openGBs = (Double(frameSize) / 1e9) / (openMs / 1e3)
+            print(String(format: "bench 4MB [%@]: seal=%.3fms (%.2f GB/s) open=%.3fms (%.2f GB/s)",
+                         label, sealMs, sealGBs, openMs, openGBs))
+        }
 
-        // Wrong key must fail.
-        let wrong = SessionCipher(key: deriveSessionKeys(psk: Data(repeating: 0, count: 32), nonce: nonce).c2s)
-        let wrongKey = try? wrong.open(header: Data(lastFrame.prefix(HEADER_SIZE)),
-                                       body: Data(lastFrame.dropFirst(HEADER_SIZE)))
-        if wrongKey != nil { print("FAIL: wrong key accepted"); failures += 1 }
-
-        print(failures == 0 ? "cryptotest PASS (1000 frames, 3 tamper cases)" : "cryptotest FAILED (\(failures))")
+        print(failures == 0 ? "cryptotest PASS (2000 frames, 6 tamper cases, 4MB bench)" : "cryptotest FAILED (\(failures))")
         exit(failures == 0 ? 0 : 1)
     }
 

@@ -25,6 +25,10 @@ let FLAG_SUPPORTS_KEY_EXCHANGE: UInt8 = 1
 /// 2 = the server understands the packed 24-bit PCM audio wire format.
 /// Clients that do not see this bit must ask for 16-bit (or send no config).
 let FLAG_SUPPORTS_AUDIO_24: UInt8 = 2
+/// 4 = the server supports hardware-accelerated AES-256-GCM session encryption
+/// negotiated during the X25519 `authExchange` upgrade. Older peers ignore this
+/// bit and stay on ChaCha20-Poly1305.
+let FLAG_SUPPORTS_AES_GCM: UInt8 = 4
 
 enum PacketType: UInt8 {
     /// Not a real type: `decode` maps anything it does not know here so a newer
@@ -598,24 +602,35 @@ func deriveSessionKeys(psk: Data, nonce: Data,
 /// Nonce is a 64-bit counter in the last 8 bytes; TCP is ordered, so both ends
 /// stay in step without a replay window.
 final class SessionCipher {
+    enum Algorithm: Equatable {
+        case chachaPoly
+        case aesGCM
+    }
+
+    let algorithm: Algorithm
     private let key: SymmetricKey
     private var counter: UInt64 = 0
     /// The counter must advance exactly once per sealed frame and in the same
     /// order the bytes hit the wire; two senders on one connection would
-    /// otherwise reuse a nonce (fatal for ChaCha20-Poly1305) or hand the peer
-    /// counters in the wrong order.
+    /// otherwise reuse a nonce (fatal for AEAD) or hand the peer counters in
+    /// the wrong order.
     private let lock = NSLock()
 
-    init(key: SymmetricKey) { self.key = key }
+    init(key: SymmetricKey, algorithm: Algorithm = .chachaPoly) {
+        self.key = key
+        self.algorithm = algorithm
+    }
 
-    private func nextNonce() -> ChaChaPoly.Nonce {
-        var bytes = [UInt8](repeating: 0, count: 12)
+    private func nextNonceBytes() -> Data {
+        var bytes = Data(count: 12)
         var c = counter.bigEndian
-        withUnsafeBytes(of: &c) { raw in
-            for i in 0..<8 { bytes[4 + i] = raw[i] }
+        bytes.withUnsafeMutableBytes { dst in
+            withUnsafeBytes(of: &c) { src in
+                dst.baseAddress!.advanced(by: 4).copyMemory(from: src.baseAddress!, byteCount: 8)
+            }
         }
         counter &+= 1
-        return try! ChaChaPoly.Nonce(data: Data(bytes))
+        return bytes
     }
 
     func seal(_ frame: Data) -> Data {
@@ -627,11 +642,27 @@ final class SessionCipher {
         header[6] |= FLAG_ENCRYPTED
         let newLength = UInt32(body.count + 16)
         header.replaceSubrange(8..<12, with: withUnsafeBytes(of: newLength.bigEndian) { Data($0) })
-        let sealed = try! ChaChaPoly.seal(body, using: key, nonce: nextNonce(), authenticating: header)
-        var out = Data(capacity: HEADER_SIZE + sealed.ciphertext.count + 16)
+        let nonceBytes = nextNonceBytes()
+        let ciphertext: Data
+        let tag: Data
+        switch algorithm {
+        case .chachaPoly:
+            let sealed = try! ChaChaPoly.seal(body, using: key,
+                                              nonce: try! ChaChaPoly.Nonce(data: nonceBytes),
+                                              authenticating: header)
+            ciphertext = sealed.ciphertext
+            tag = sealed.tag
+        case .aesGCM:
+            let sealed = try! AES.GCM.seal(body, using: key,
+                                           nonce: try! AES.GCM.Nonce(data: nonceBytes),
+                                           authenticating: header)
+            ciphertext = sealed.ciphertext
+            tag = sealed.tag
+        }
+        var out = Data(capacity: HEADER_SIZE + ciphertext.count + 16)
         out.append(header)
-        out.append(sealed.ciphertext)
-        out.append(sealed.tag)
+        out.append(ciphertext)
+        out.append(tag)
         return out
     }
 
@@ -657,21 +688,41 @@ final class SessionCipher {
         hdr[6] |= FLAG_ENCRYPTED
         let newLength = UInt32(body.count + 16)
         hdr.replaceSubrange(8..<12, with: withUnsafeBytes(of: newLength.bigEndian) { Data($0) })
-        let sealed = try! ChaChaPoly.seal(body, using: key, nonce: nextNonce(), authenticating: hdr)
-        return (hdr, sealed.ciphertext, sealed.tag)
+        let nonceBytes = nextNonceBytes()
+        switch algorithm {
+        case .chachaPoly:
+            let sealed = try! ChaChaPoly.seal(body, using: key,
+                                              nonce: try! ChaChaPoly.Nonce(data: nonceBytes),
+                                              authenticating: hdr)
+            return (hdr, sealed.ciphertext, sealed.tag)
+        case .aesGCM:
+            let sealed = try! AES.GCM.seal(body, using: key,
+                                           nonce: try! AES.GCM.Nonce(data: nonceBytes),
+                                           authenticating: hdr)
+            return (hdr, sealed.ciphertext, sealed.tag)
+        }
     }
 
     func open(header: Data, body: Data) throws -> Data {
         lock.lock()
         defer { lock.unlock() }
         guard body.count >= 16 else { throw POSIXError(.EBADMSG) }
-        // T1 zero-copy: pass Data slices directly as DataProtocol rather than
+        // T1/T2 zero-copy: pass Data slices directly as DataProtocol rather than
         // copying the entire ciphertext via `Data(body.dropLast(16))`. Safe
         // for slices with arbitrary `startIndex != 0`.
         let ct = body.dropLast(16)
         let tag = body.suffix(16)
-        let box = try ChaChaPoly.SealedBox(nonce: nextNonce(), ciphertext: ct, tag: tag)
-        return try ChaChaPoly.open(box, using: key, authenticating: header)
+        let nonceBytes = nextNonceBytes()
+        switch algorithm {
+        case .chachaPoly:
+            let box = try ChaChaPoly.SealedBox(nonce: try ChaChaPoly.Nonce(data: nonceBytes),
+                                               ciphertext: ct, tag: tag)
+            return try ChaChaPoly.open(box, using: key, authenticating: header)
+        case .aesGCM:
+            let box = try AES.GCM.SealedBox(nonce: try AES.GCM.Nonce(data: nonceBytes),
+                                            ciphertext: ct, tag: tag)
+            return try AES.GCM.open(box, using: key, authenticating: header)
+        }
     }
 
     /// 原始方向密钥，供 QUIC 的每流子密钥派生（deriveStreamKeys）读取。

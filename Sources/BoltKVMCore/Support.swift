@@ -238,7 +238,7 @@ func authenticateServer(conn: SessionTransport, secret: String,
             // and ignore the trailing flag byte, so the layout stays compatible.
             var ok = Data([1])
             ok.appendInt64BE(Int64(Date().timeIntervalSince1970 * 1_000_000))
-            ok.append(FLAG_SUPPORTS_KEY_EXCHANGE | FLAG_SUPPORTS_AUDIO_24)
+            ok.append(FLAG_SUPPORTS_KEY_EXCHANGE | FLAG_SUPPORTS_AUDIO_24 | FLAG_SUPPORTS_AES_GCM)
             try conn.send(packet(type: .authOk, ptsMicros: 0, payload: ok))
             // Auth ok is the last plaintext packet: everything after it is sealed.
             let keys = deriveSessionKeys(psk: accepted.key, nonce: accepted.transportSalt)
@@ -268,10 +268,15 @@ private func awaitClientUpgrade(conn: SessionTransport, key: Data, nonce: Data) 
     defer { conn.setRecvTimeout(TCPConnection.sessionRecvTimeout) }
     let (head, body) = try conn.recvFrame()
 
-    if head.type == .authExchange, body.count == 32 {
+    if head.type == .authExchange, body.count == 32 || body.count == 33 {
         // The exchange consumed the first frame; the size request (if any)
-        // is the next one.
-        guard try finishKeyExchange(conn: conn, key: key, nonce: nonce, peerPublic: body) else {
+        // is the next one. A 33-byte payload carries trailing capability flags
+        // (currently FLAG_SUPPORTS_AES_GCM) from a T2+ client.
+        let peerPublic = Data(body.prefix(32))
+        let useAESGCM = body.count == 33 && (body[body.startIndex + 32] & FLAG_SUPPORTS_AES_GCM != 0)
+        guard try finishKeyExchange(conn: conn, key: key, nonce: nonce,
+                                    peerPublic: peerPublic,
+                                    algorithm: useAESGCM ? .aesGCM : .chachaPoly) else {
             return nil
         }
         return try conn.nextConfig()
@@ -293,43 +298,52 @@ private extension SessionTransport {
 
 /// Server half of the X25519 exchange: reply with our public key using the
 /// PSK-derived cipher, then switch both directions to keys that also depend on
-/// the shared secret.
+/// the shared secret (and AES-GCM when both ends confirmed support).
 private func finishKeyExchange(conn: SessionTransport, key: Data, nonce: Data,
-                               peerPublic: Data) throws -> Bool {
+                               peerPublic: Data,
+                               algorithm: SessionCipher.Algorithm = .chachaPoly) throws -> Bool {
     let pair = Curve25519.KeyAgreement.PrivateKey()
     let peer = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerPublic)
     let shared = try pair.sharedSecretFromKeyAgreement(with: peer)
-    try conn.send(packet(type: .authExchange, ptsMicros: 0,
-                         payload: Data(pair.publicKey.rawRepresentation)))
+    var reply = Data(pair.publicKey.rawRepresentation)
+    if algorithm == .aesGCM {
+        reply.append(FLAG_SUPPORTS_AES_GCM)
+    }
+    try conn.send(packet(type: .authExchange, ptsMicros: 0, payload: reply))
     installSessionKeys(conn: conn, psk: key, nonce: nonce,
-                       extra: shared.withUnsafeBytes { Data($0) }, client: false)
-    log("auth: forward secrecy on (X25519)")
+                       extra: shared.withUnsafeBytes { Data($0) },
+                       client: false, algorithm: algorithm)
+    log("auth: forward secrecy on (X25519, cipher=\(algorithm == .aesGCM ? "aes-gcm" : "chacha20-poly1305"))")
     return true
 }
 
 private func installSessionKeys(conn: SessionTransport, psk: Data, nonce: Data, extra: Data,
-                                client: Bool) {
+                                client: Bool, algorithm: SessionCipher.Algorithm = .chachaPoly) {
     let keys = deriveSessionKeys(psk: psk, nonce: nonce, extra: extra)
     // Both roles install at the same protocol point, but each direction has its
     // own key: the client sends with c2s and reads with s2c, the server the other
     // way round. Swapping them makes the first re-keyed packet fail to decrypt.
-    conn.setSessionCiphers(send: SessionCipher(key: client ? keys.c2s : keys.s2c),
-                           recv: SessionCipher(key: client ? keys.s2c : keys.c2s))
+    conn.setSessionCiphers(send: SessionCipher(key: client ? keys.c2s : keys.s2c, algorithm: algorithm),
+                           recv: SessionCipher(key: client ? keys.s2c : keys.c2s, algorithm: algorithm))
 }
 
 /// Installs the session ciphers once the server confirms auth. Both sides set
 /// them at the same point (right after authOk), which keeps the nonce counters
 /// aligned in each direction. `nonce` is the same transport salt the MAC used.
 func enableClientEncryption(conn: SessionTransport, nonce: Data, key: Data,
-                            forwardSecrecy: Bool = false) throws {
+                            forwardSecrecy: Bool = false,
+                            preferAESGCM: Bool = false) throws {
     let keys = deriveSessionKeys(psk: key, nonce: nonce)
     conn.setSessionCiphers(send: SessionCipher(key: keys.c2s),
                            recv: SessionCipher(key: keys.s2c))
     guard forwardSecrecy else { return }
 
     let pair = Curve25519.KeyAgreement.PrivateKey()
-    try conn.send(packet(type: .authExchange, ptsMicros: 0,
-                         payload: Data(pair.publicKey.rawRepresentation)))
+    var exchangePayload = Data(pair.publicKey.rawRepresentation)
+    if preferAESGCM {
+        exchangePayload.append(FLAG_SUPPORTS_AES_GCM)
+    }
+    try conn.send(packet(type: .authExchange, ptsMicros: 0, payload: exchangePayload))
     conn.setRecvTimeout(2)
     // After the handshake the client expects a heartbeat every second and pings
     // every three; a ten second silence means the peer is gone. Without this the
@@ -337,12 +351,17 @@ func enableClientEncryption(conn: SessionTransport, nonce: Data, key: Data,
     // keeps claiming it is streaming.
     defer { conn.setRecvTimeout(TCPConnection.sessionRecvTimeout) }
     let (head, body) = try conn.recvFrame()
-    guard head.type == .authExchange, body.count == 32 else { throw POSIXError(.EPROTO) }
-    let peer = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: body)
+    guard head.type == .authExchange, body.count == 32 || body.count == 33 else {
+        throw POSIXError(.EPROTO)
+    }
+    let peer = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: body.prefix(32))
     let shared = try pair.sharedSecretFromKeyAgreement(with: peer)
+    let serverConfirmedAESGCM = body.count == 33 && (body[body.startIndex + 32] & FLAG_SUPPORTS_AES_GCM != 0)
+    let algorithm: SessionCipher.Algorithm = (preferAESGCM && serverConfirmedAESGCM) ? .aesGCM : .chachaPoly
     installSessionKeys(conn: conn, psk: key, nonce: nonce,
-                       extra: shared.withUnsafeBytes { Data($0) }, client: true)
-    log("auth: forward secrecy on (X25519)")
+                       extra: shared.withUnsafeBytes { Data($0) },
+                       client: true, algorithm: algorithm)
+    log("auth: forward secrecy on (X25519, cipher=\(algorithm == .aesGCM ? "aes-gcm" : "chacha20-poly1305"))")
 }
 
 /// Client side of the handshake: parse the challenge (nonce plus an optional

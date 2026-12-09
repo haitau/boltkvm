@@ -197,4 +197,101 @@ final class CryptoTests: XCTestCase {
         XCTAssertThrowsError(try receiver3.open(header: Data(badHeader.prefix(HEADER_SIZE)),
                                                 body: badHeader.dropFirst(HEADER_SIZE)))
     }
+
+    // MARK: - T2 AES-GCM negotiation & round-trip
+
+    func testAESGCMRoundTripSliceAndTamperRejection() throws {
+        let keys = deriveSessionKeys(psk: psk, nonce: nonce)
+        let sender = SessionCipher(key: keys.c2s, algorithm: .aesGCM)
+        let receiver = SessionCipher(key: keys.c2s, algorithm: .aesGCM)
+
+        for i in 0..<25 {
+            let body = Data((0..<(i * 97 + 13)).map { UInt8($0 & 0xFF) })
+            let sealed = sender.seal(packet(type: .frame, flags: 1, ptsMicros: Int64(i), payload: body))
+            let header = Data(sealed.prefix(HEADER_SIZE))
+            XCTAssertNotEqual(header[6] & FLAG_ENCRYPTED, 0)
+            XCTAssertEqual(Int(header.readUInt32BE(8)), body.count + 16)
+            // Non-zero startIndex slice zero-copy open
+            let opened = try receiver.open(header: header, body: sealed.dropFirst(HEADER_SIZE))
+            XCTAssertEqual(opened, body)
+        }
+
+        // Tampered ciphertext and tampered AAD header must reject.
+        let one = SessionCipher(key: keys.s2c, algorithm: .aesGCM)
+            .seal(packet(type: .frame, flags: 0, ptsMicros: 7, payload: Data(repeating: 0x33, count: 256)))
+        var badBody = one
+        badBody[HEADER_SIZE + 5] ^= 0x01
+        XCTAssertThrowsError(try SessionCipher(key: keys.s2c, algorithm: .aesGCM)
+            .open(header: Data(badBody.prefix(HEADER_SIZE)), body: badBody.dropFirst(HEADER_SIZE)))
+
+        var badHeader = one
+        badHeader[5] = PacketType.input.rawValue
+        XCTAssertThrowsError(try SessionCipher(key: keys.s2c, algorithm: .aesGCM)
+            .open(header: Data(badHeader.prefix(HEADER_SIZE)), body: badHeader.dropFirst(HEADER_SIZE)))
+    }
+
+    func testAESGCMNegotiationAndLegacyFallbackOverSocketpair() throws {
+        func makePair() throws -> (TCPConnection, TCPConnection) {
+            var fds: [Int32] = [-1, -1]
+            XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+            return (TCPConnection(fd: fds[0]), TCPConnection(fd: fds[1]))
+        }
+
+        let secretStr = String(repeating: "a", count: 64)
+
+        // (a) New client + new server -> upgrades to AES-GCM
+        do {
+            let (clientConn, serverConn) = try makePair()
+            defer { clientConn.close(); serverConn.close() }
+            let done = expectation(description: "server auth aes-gcm")
+            var serverErr: Error?
+            DispatchQueue.global().async {
+                do { _ = try authenticateServer(conn: serverConn, secret: secretStr) }
+                catch { serverErr = error }
+                done.fulfill()
+            }
+            let (chHead, chBody) = try clientConn.recvFrame()
+            XCTAssertEqual(chHead.type, .authChallenge)
+            let derived = try respondToAuthChallenge(conn: clientConn, payload: chBody, secret: secretStr)
+            let (okHead, okBody) = try clientConn.recvFrame()
+            XCTAssertEqual(okHead.type, .authOk)
+            let flags = authOkFlags(okBody)
+            XCTAssertNotEqual(flags & FLAG_SUPPORTS_AES_GCM, 0)
+            try enableClientEncryption(conn: clientConn, nonce: derived.transportSalt,
+                                       key: derived.key,
+                                       forwardSecrecy: flags & FLAG_SUPPORTS_KEY_EXCHANGE != 0,
+                                       preferAESGCM: flags & FLAG_SUPPORTS_AES_GCM != 0)
+            try clientConn.send(packet(type: .config, payload: SessionConfig(width: 1920, height: 1080, quality: 0).encode()))
+            wait(for: [done], timeout: 5)
+            XCTAssertNil(serverErr)
+            XCTAssertEqual(clientConn.outCipher?.algorithm, .aesGCM)
+            XCTAssertEqual(serverConn.inCipher?.algorithm, .aesGCM)
+        }
+
+        // (b) Legacy client (preferAESGCM = false) + new server -> falls back to ChaChaPoly
+        do {
+            let (clientConn, serverConn) = try makePair()
+            defer { clientConn.close(); serverConn.close() }
+            let done = expectation(description: "server auth legacy fallback")
+            var serverErr: Error?
+            DispatchQueue.global().async {
+                do { _ = try authenticateServer(conn: serverConn, secret: secretStr) }
+                catch { serverErr = error }
+                done.fulfill()
+            }
+            let (_, chBody) = try clientConn.recvFrame()
+            let derived = try respondToAuthChallenge(conn: clientConn, payload: chBody, secret: secretStr)
+            let (_, okBody) = try clientConn.recvFrame()
+            let flags = authOkFlags(okBody)
+            try enableClientEncryption(conn: clientConn, nonce: derived.transportSalt,
+                                       key: derived.key,
+                                       forwardSecrecy: flags & FLAG_SUPPORTS_KEY_EXCHANGE != 0,
+                                       preferAESGCM: false)
+            try clientConn.send(packet(type: .config, payload: SessionConfig(width: 1920, height: 1080, quality: 0).encode()))
+            wait(for: [done], timeout: 5)
+            XCTAssertNil(serverErr)
+            XCTAssertEqual(clientConn.outCipher?.algorithm, .chachaPoly)
+            XCTAssertEqual(serverConn.inCipher?.algorithm, .chachaPoly)
+        }
+    }
 }
