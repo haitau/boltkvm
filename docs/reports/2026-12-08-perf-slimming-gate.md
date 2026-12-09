@@ -98,8 +98,9 @@ dd if=/dev/zero bs=1m count=48000 | ssh <对端该链路地址> 'cat > /dev/null
 
 ---
 
-## 3. 实验 C：6K 原生（6016×3384）Hybrid444 vs ProRes 422 对照（【未经核实 / PENDING】）
+## 3. 实验 C：6K 原生（6016×3384）Hybrid444 vs ProRes 422 对照（【未经核实 / 用户接管，未执行】）
 
+- **状态（用户裁决 2026-12-09）**：不在场窗口暂不执行，此项移交用户线下自验；无实测数据回填，本节表格维持 PENDING。编码栈收敛据此维持现状（三栈并存），T5 编码栈删减冻结直至另行拍板。
 - **阻塞原因**：需双端 6K 虚拟显示实跑真实 IDE 打字、长文档滚动与全屏视频三场景——三个场景都需要真人在主控端操作（2026-12-09 复核：mini 经 SSH 拉起的裸二进制无 TCC，服务端必须在 mini 的 Terminal.app 里人工启动才有 Screen Recording 权限；主控端输入转发走 Pro 现场操作）。
 - **待办**：用户在场窗口执行（每场景 60 s × 2 编码栈 × 2 链路，共 12 轮），命令：
 
@@ -128,11 +129,11 @@ dd if=/dev/zero bs=1m count=48000 | ssh <对端该链路地址> 'cat > /dev/null
 | --- | --- | --- | --- |
 | 加密算法默认协商 | 硬件 `AES-256-GCM`（兼容回退 `ChaChaPoly`） | **GO（已通过实测）** | 4 MiB 帧实测提速 **8.66×**（8.825 ms → 1.019 ms） |
 | 传输栈收敛方向（T5 输入） | A. 收敛为纯 QUIC（删 TCP） / B. 收敛为纯 TCP（删 QUIC） / C. 暂保留双栈 | **C. 暂保留双栈（用户拍板 2026-12-09）** | 实验 B 实测（§2）：QUIC 在 1GbE 饱和下控制面 P95 优 3.7×（11.7 vs 46.2 ms）但 CPU 偏高；TCP CPU 轻、承担 macOS<26 兼容回退。后续若收敛，数据支持「QUIC 为主、TCP 兜底」方向，删栈需另行拍板 |
-| 编码栈收敛方向（T5 输入） | A. 收敛为 Hybrid444 + HEVC（删 ProRes） / B. 保留 ProRes + HEVC（删 Hybrid444） / C. 暂保留三栈 | **PENDING（待实验 C 实测）** | 实验 C 需用户在场驱动三场景（§3），T5 编码栈删减在其裁决前不得执行 |
+| 编码栈收敛方向（T5 输入） | A. 收敛为 Hybrid444 + HEVC（删 ProRes） / B. 保留 ProRes + HEVC（删 Hybrid444） / C. 暂保留三栈 | **C. 暂保留三栈（用户拍板 2026-12-09：实验 C 移交用户线下自验，不再作为前置）** | 实验 C 无实测数据（§3）；T5 编码栈删减冻结，删减需另行拍板 |
 
 ---
 
 ## 5. T5/T6 执行记录（2026-12-09）
 
 - **T5 无争议部分**（提交 `b8a770c`）：删除已退役热切验证链（`parseSwitchTarget`、`afterHandshake` 钩子、headless 赋值块）与 `showDesktop` set 死代码 `setDesktopShown`，净减 50 行（+7/-57）；传输/编码栈按 §4 裁决 C 保持不动。`git grep` 反向验证零残留。
-- **T6 SwiftUI 迁移**（提交 `4ed0b21`）：`RoleChooser`/`ServerSettingsController`/`HostListController` 迁 SwiftUI + `NSHostingController` 托管，窗口外壳与对外接口不变，AppMain/ServerAppController 接线零改动；`ClientController`/`Renderer`/`InputCapture` 未触碰。行数 973 → 962（-1.1%），**未达任务书 -35% 门禁**——CLT 工具链无 SwiftUI 宏插件（`@State`/`@Binding` 宏编不过，改用 `ObservableObject` + `@Published` + 手工 `Binding`）抵消了布局行收益，且为保行为等价保留了 Bonjour 对账/指纹规则逻辑原样；门禁口径待用户裁决。验证：debug/release 构建、`./scripts/test.sh`（321 tests 0 failures）、`./Packaging/build-app.sh` 全绿；GUI 人工冒烟待执行。
+- **T6 SwiftUI 迁移**（提交 `4ed0b21`）：`RoleChooser`/`ServerSettingsController`/`HostListController` 迁 SwiftUI + `NSHostingController` 托管，窗口外壳与对外接口不变，AppMain/ServerAppController 接线零改动；`ClientController`/`Renderer`/`InputCapture` 未触碰。行数 973 → 962（-1.1%），**未达任务书 -35% 门禁**——CLT 工具链无 SwiftUI 宏插件（`@State`/`@Binding` 宏编不过，改用 `ObservableObject` + `@Published` + 手工 `Binding`）抵消了布局行收益，且为保行为等价保留了 Bonjour 对账/指纹规则逻辑原样；门禁口径待用户裁决。验证：debug/release 构建、`./scripts/test.sh`（321 tests 0 failures）、`./Packaging/build-app.sh` 全绿；GUI 人工冒烟由用户接管（线下自验，2026-12-09 用户确认不再阻塞；无可复核冒烟记录）。
