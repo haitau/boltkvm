@@ -195,9 +195,10 @@ final class CursorSyncTests: XCTestCase {
         XCTAssertNil(overflow.packet)
     }
 
-    /// 客户端按包内 scale 把位图 px 折回 pt：1x/2x 包渲染尺寸正确，
-    /// 越界 scale 被 1...4 钳制（替代已移除的 displayScale——scale 现在
-    /// 由位图自身 px/pt 比例自描述，见 2026-12-08 光标过大回归）。
+    /// 客户端按包内 scale 把位图 px 折回 pt：scale 由位图自身 px/pt 比例
+    /// 自描述（服务端实测 28×40pt 箭头返回 280×400px，ratio=10），上限只防
+    /// UInt8 溢出、不再钳 4——2026-12-09 巨型箭头回归的根因（旧 1...4 钳制
+    /// 是 2026-12-08 光标过大回归的启发式，被 ratio=10 证伪）。
     func testMakeCursorScaleDivisionAndClamp() throws {
         let pixels = try XCTUnwrap(NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: 32, pixelsHigh: 16,
@@ -210,12 +211,14 @@ final class CursorSyncTests: XCTestCase {
         let oneX = try XCTUnwrap(ClientCursorApplier.makeCursor(packet))
         XCTAssertEqual(oneX.image.size.width, 16, "2x 位图按 scale=2 折回 16pt")
         XCTAssertEqual(oneX.hotSpot.x, 8, "hotspot 同步折算")
-        let clamped = CursorPacket(seed: 2, width: 32, height: 16,
-                                   hotX: 16, hotY: 8, scale: 9,
-                                   visible: true, png: png)
-        let clampedCursor = try XCTUnwrap(ClientCursorApplier.makeCursor(clamped))
-        XCTAssertGreaterThanOrEqual(clampedCursor.image.size.width, 8)
-        XCTAssertLessThanOrEqual(clampedCursor.image.size.width, 32)
+        let nineX = CursorPacket(seed: 2, width: 32, height: 16,
+                                 hotX: 16, hotY: 8, scale: 9,
+                                 visible: true, png: png)
+        let nineCursor = try XCTUnwrap(ClientCursorApplier.makeCursor(nineX))
+        XCTAssertEqual(nineCursor.image.size.width, 32.0 / 9.0, accuracy: 0.01,
+                       "9× 位图按 scale=9 忠实折回（不钳 4）")
+        XCTAssertGreaterThanOrEqual(nineCursor.hotSpot.x, 0)
+        XCTAssertLessThanOrEqual(nineCursor.hotSpot.x, 16)
     }
 
     // MARK: ClientCursorApplier（客户端 seed 缓存）

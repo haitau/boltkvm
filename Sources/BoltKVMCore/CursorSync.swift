@@ -145,6 +145,9 @@ enum CGSCursorSupport {
     /// NSCursor 回退位图：`currentSystem` 图像 + hotspot。scale 取位图自身的
     /// px/pt 比例——不用 NSScreen.backingScaleFactor 推断（helper 进程里它报 1
     /// 时 2x 位图在主控端放大一圈）；位图自带比例是自描述的，与屏幕无关。
+    /// 2026-12-09 实测：后台/守护上下文里 28×40pt 的箭头返回 280×400px 位图
+    /// （ratio=10）——旧的 min(4,…) 钳制把 scale 压到 4，客户端按 70×100pt
+    /// 渲染出巨型箭头。UInt8 容量 255 足够，钳制只防溢出不改真值。
     private static func captureWithNSCursor(seed: UInt32) -> ServerCursorTracker.Frame? {
         guard let cursor = NSCursor.currentSystem else { return nil }
         let image = cursor.image
@@ -155,7 +158,7 @@ enum CGSCursorSupport {
         let pixelW = Double(rep.pixelsWide), pixelH = Double(rep.pixelsHigh)
         let sx = pixelW / max(1, Double(image.size.width))
         let sy = pixelH / max(1, Double(image.size.height))
-        let scale = UInt8(max(1, min(4, ((sx + sy) / 2).rounded())))
+        let scale = UInt8(max(1, min(255, ((sx + sy) / 2).rounded())))
         let hotX = max(0, min(Int(pixelW) - 1, Int((Double(cursor.hotSpot.x) * sx).rounded())))
         let hotY = max(0, min(Int(pixelH) - 1, Int((Double(cursor.hotSpot.y) * sy).rounded())))
         return ServerCursorTracker.Frame(seed: seed, width: Int(pixelW), height: Int(pixelH),
@@ -417,7 +420,10 @@ final class ClientCursorApplier {
     /// hotspot 同步折算；位图实际像素以 representations 为准。
     static func makeCursor(_ packet: CursorPacket) -> NSCursor? {
         guard packet.visible, !packet.png.isEmpty, let image = NSImage(data: packet.png) else { return nil }
-        let scale = Double(max(1, min(4, packet.scale)))
+        // 与服务端 snapshot 的 scale 语义配对（位图像素 ÷ 点尺寸），上限同为
+        // 255：钳在 4 会把 10× 超采样位图的箭头渲染成 2.5 倍巨型光标
+        // （2026-12-09 实测）。
+        let scale = Double(max(1, min(255, packet.scale)))
         let pixels = image.representations.first.map { NSSize(width: CGFloat($0.pixelsWide), height: CGFloat($0.pixelsHigh)) } ?? image.size
         guard pixels.width >= 1, pixels.height >= 1 else { return nil }
         image.size = NSSize(width: CGFloat(Double(pixels.width) / scale),
