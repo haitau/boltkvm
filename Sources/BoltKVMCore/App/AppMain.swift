@@ -52,6 +52,13 @@ public enum AppMain {
             exit(0)
         }
         let app = NSApplication.shared
+        // KVM 控制器绝不允许被系统自动终止：全屏会话窗口在别的 Space 上时，
+        // AppKit 的 TAL（自动终止）把「无可见窗口」的应用判成可牺牲——
+        // 2026-12-09 实测：用户 ⌃← 切回本机桌面后应用被静默终止（无崩溃
+        // 报告、无 RunningBoard 强杀记录，被控端收到的是协作式断开）。
+        // 会话中断对被控端是断线，对用户是丢工作现场。
+        ProcessInfo.processInfo.disableAutomaticTermination("kvm controller session")
+        ProcessInfo.processInfo.disableSuddenTermination()
         let delegate = AppDelegate()
         delegateStore = delegate
         app.delegate = delegate

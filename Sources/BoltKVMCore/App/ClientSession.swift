@@ -57,11 +57,28 @@ final class ClientSession: @unchecked Sendable {
     private var clipboard: ClipboardSync?
     private var decoder: VideoDecoder?
     private(set) var state: State = .idle
+    /// 会话期间的 activity assertion（与 CLI 渲染端同款）：阻止 App Nap 与
+    /// 系统空闲判定，保证远控会话期间进程调度与显示不被降级/终止。
+    private var activity: NSObjectProtocol?
     /// Bumped by every connect/disconnect. A detached task compares it after
     /// each blocking step: a window closed or a role switched mid-connect must
     /// not leave a live session behind that nobody can disconnect.
     private var generation = 0
     private let lifecycleLock = NSLock()
+
+    /// 会话开始时挂 activity（connect 在主线程调用，begin/end 无需额外锁）。
+    private func beginSessionActivity() {
+        endSessionActivity()
+        activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .idleDisplaySleepDisabled, .latencyCritical],
+            reason: "BoltKVM remote session")
+    }
+
+    private func endSessionActivity() {
+        guard let activity else { return }
+        self.activity = nil
+        ProcessInfo.processInfo.endActivity(activity)
+    }
 
     init(renderer: Renderer) {
         self.renderer = renderer
@@ -106,6 +123,7 @@ final class ClientSession: @unchecked Sendable {
     func connect(host: String, port: UInt16, secret: String?, forwardInput: Bool, playAudio: Bool,
                  shareClipboard: Bool = true) {
         disconnect()
+        beginSessionActivity()
         let gen = bumpGeneration()
         // --key on the CLI, $BOLTKVM_KEY, then ~/.boltkvm-key; the app never exits
         // when the key is missing, it just reports it in the status line. R-4: the
@@ -314,6 +332,7 @@ final class ClientSession: @unchecked Sendable {
             self.audio = nil
             self.decoder = nil
             self.cursorApplier.endSession()
+            self.endSessionActivity()
             self.onStats?("")
             if case .failed = self.state {} else { self.setState(.idle) }
             self.onEnd?()
@@ -472,6 +491,7 @@ final class ClientSession: @unchecked Sendable {
         // return，每轮 teardown 里的 endSession 对这条路径不可达。这里
         // 显式 pop 远端光标并清空 seed 缓存，把指针还给本地 UI。
         cursorApplier.endSession()
+        endSessionActivity()
         // Presentation is a separate leg from decoding: report it too, otherwise
         // "connected, frames arriving" can hide a black window.
         renderer.report()
