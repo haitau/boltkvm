@@ -198,11 +198,14 @@ final class ServerCursorTracker {
     private let queue: DispatchQueue
     private let lock = NSLock()
     private var lastSentSeed: UInt32?
+    private var lastSendFailureAt: UInt64 = 0
     private var stopped = false
     private var timer: DispatchSourceTimer?
     let hooks: Hooks
-    /// 生产路径发 `.cursor`；测试注入收集器。发送失败即停表（会话已在拆除，
-    /// heartbeat 会先于它报错）。
+    /// 生产路径发 `.cursor`；测试注入收集器。发送失败不终止跟踪：光标包是
+    /// latest-wins 状态，丢一包零语义损失。视频大帧在共享 TCP 上背压时，
+    /// SO_SNDTIMEO 会误伤小包——2026-12-09 实测一次超时曾让跟踪器永久停摆
+    /// （`var sendFailed` 闩），客户端光标卡死在旧形态直到会话结束。
     var sendHandler: ((CursorPacket) -> Void)?
     /// 测试/日志自省（锁内更新）。
     private(set) var snapshotCalls = 0
@@ -218,18 +221,35 @@ final class ServerCursorTracker {
     /// 走同一构造器（send 语义一致），不再有按 tcpConnection 的降级分支。
     convenience init(transport: SessionTransport) {
         self.init(hooks: CGSCursorSupport.trackerHooks())
-        var sendFailed = false
         sendHandler = { [weak self] pkt in
-            guard let self, !sendFailed else { return }
+            guard let self else { return }
             do {
                 try transport.send(packet(type: .cursor, payload: pkt.encode()))
                 self.noteSent()
             } catch {
-                sendFailed = true
-                log("cursor: send failed (\(error.localizedDescription)); tracker stopped")
-                self.stop()
+                // 丢弃本包并清掉该 seed 的已发标记，让下一次 30 Hz tick 重发；
+                // 断管（会话已拆）同样安全——pollOnce 的 alive 检查兜底。
+                let armed = self.noteSendFailure(seed: pkt.seed)
+                if armed {
+                    log("cursor: send failed (\(error.localizedDescription)); dropped, resending on next seed poll")
+                }
             }
         }
+    }
+
+    /// 发送失败后的恢复：清掉该 seed 的 lastSentSeed，让 30 Hz tick 重发；
+    /// 限频 500 ms（背压持续时最多 ~2 次/秒的快照+发送尝试，不烧 CPU）。
+    /// 返回 true 表示本次触发了重发（调用方可据此限频打日志）。
+    func noteSendFailure(seed: UInt32) -> Bool {
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        let due = now &- lastSendFailureAt >= 500_000_000
+        if due {
+            lastSendFailureAt = now
+            if lastSentSeed == seed { lastSentSeed = nil }
+        }
+        lock.unlock()
+        return due
     }
 
     private func noteSent() {
