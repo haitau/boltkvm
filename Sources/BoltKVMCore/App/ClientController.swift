@@ -190,8 +190,12 @@ final class ClientController: NSWindowController, NSWindowDelegate {
         cursorMoveMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
         ) { [weak self] event in
-            if event.window === self?.window {
-                self?.session?.cursorApplier.refresh()
+            guard let self else { return event }
+            if event.window === self.window || event.window === self.hudPanel {
+                self.session?.cursorApplier.refresh()
+                if self.hud?.isShown == true {
+                    self.evaluateHUDVisibility()
+                }
             }
             return event
         }
@@ -226,10 +230,17 @@ final class ClientController: NSWindowController, NSWindowDelegate {
               let videoView, let content = window.contentView else { return .outside }
         let mouse = window.mouseLocationOutsideOfEventStream
         let inContent = content.convert(mouse, from: nil)
-        if let hud = FullScreenHUDView.current, hud.window === window, hud.isShown {
-            let hudFrame = content.convert(hud.frame, from: hud.superview ?? content)
-            if hudFrame.contains(inContent) {
-                return ClientCursorApplier.PointerContext(inVideo: false, overHUD: true)
+        if let hud = FullScreenHUDView.current, hud.isShown {
+            if let panel = hudPanel, hud.window === panel {
+                let hudOnScreen = panel.convertToScreen(hud.convert(hud.bounds, to: nil))
+                if hudOnScreen.contains(NSEvent.mouseLocation) {
+                    return ClientCursorApplier.PointerContext(inVideo: false, overHUD: true)
+                }
+            } else if hud.window === window {
+                let hudFrame = content.convert(hud.frame, from: hud.superview ?? content)
+                if hudFrame.contains(inContent) {
+                    return ClientCursorApplier.PointerContext(inVideo: false, overHUD: true)
+                }
             }
         }
         let local = videoView.convert(inContent, from: content)
@@ -486,7 +497,7 @@ final class ClientController: NSWindowController, NSWindowDelegate {
                 self?.hudPanel?.ignoresMouseEvents = false
                 self?.hud?.show()
             },
-            pointerLeft: { [weak self] in self?.scheduleHUDHide() }
+            pointerLeft: { [weak self] in self?.evaluateHUDVisibility() }
         ))
         let panel = NSPanel(contentRect: NSRect(x: screenFrame.minX,
                                                 y: screenFrame.maxY - FullScreenHUDView.panelHeight,
@@ -533,12 +544,42 @@ final class ClientController: NSWindowController, NSWindowDelegate {
         hudHideWorkItem = nil
     }
 
+    private func isPointerInHUDSafeZone() -> Bool {
+        guard let window, let hud,
+              let screenFrame = (window.screen ?? NSScreen.main)?.frame else { return false }
+        hud.layoutSubtreeIfNeeded()
+        let capsuleFrame = FullScreenHUDHoverPolicy.settledCapsuleScreenFrame(
+            screenFrame: screenFrame,
+            capsuleSize: hud.fittingSize
+        )
+        return FullScreenHUDHoverPolicy.shouldKeepVisible(
+            mouseScreenPoint: NSEvent.mouseLocation,
+            screenFrame: screenFrame,
+            capsuleScreenFrame: capsuleFrame
+        )
+    }
+
+    /// 以屏幕坐标安全区作为唯一真源：指针仍在顶边触发带、0..4 pt 顶边缝隙
+    /// 或胶囊宽容边距内时立即取消隐藏；离开安全区后按宽限时长收起。
+    private func evaluateHUDVisibility() {
+        if isPointerInHUDSafeZone() {
+            cancelHUDHide()
+        } else {
+            scheduleHUDHide()
+        }
+    }
+
     private func scheduleHUDHide() {
-        cancelHUDHide()
+        // 已在倒计时则不重复重置，避免持续移动鼠标导致 HUD 一直拖着不收。
+        guard hudHideWorkItem == nil else { return }
         let item = DispatchWorkItem { [weak self] in
-            self?.hud?.hide()
+            guard let self else { return }
+            self.hudHideWorkItem = nil
+            // 到期前二次复核屏幕坐标：若指针此时已回到顶边或胶囊安全区则不隐藏。
+            guard !self.isPointerInHUDSafeZone() else { return }
+            self.hud?.hide()
             // 淡出动画在面板内进行；期间面板已开始忽略鼠标，收尾立即恢复穿透。
-            self?.hudPanel?.ignoresMouseEvents = true
+            self.hudPanel?.ignoresMouseEvents = true
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.hudHideGrace, execute: item)
         hudHideWorkItem = item
@@ -561,7 +602,7 @@ final class ClientController: NSWindowController, NSWindowDelegate {
     }
 
     private func hudDidLeaveTriggerBand() {
-        scheduleHUDHide()
+        evaluateHUDVisibility()
     }
 
     deinit {
@@ -893,6 +934,58 @@ extension ClientController: NSToolbarDelegate {
         default:
             return nil
         }
+    }
+}
+
+// MARK: - Fullscreen HUD hover policy
+
+/// 全屏胶囊 HUD 悬停安全区纯几何策略（AppKit 全局屏幕坐标，原点左下，
+/// `maxY` 为屏幕最顶边）。无状态，直接供单元测试钉住边界。
+enum FullScreenHUDHoverPolicy {
+    /// 胶囊左右/底部的轻微宽容边距（pt），避免指针擦过圆角边缘即误收。
+    static let horizontalGracePadding: CGFloat = 12
+    static let bottomGracePadding: CGFloat = 10
+
+    /// 判断当前屏幕指针是否仍在「保持 HUD 展开」的安全区内：
+    /// 1. 屏幕顶部触发带（全宽 × `triggerBandHeight`）：指针贴顶或横向滑向胶囊途中不收回；
+    /// 2. 胶囊本体 + 顶边无缝桥接区（延伸至 `screenFrame.maxY`）+ 左右/底部宽容边距：
+    ///    把 `0..topInset` 的 4 pt 顶边空隙包进安全区，消灭死区并免疫 `hudPanel`
+    ///    遮挡 `hudTrigger` 引发的虚假 `mouseExited`。
+    static func shouldKeepVisible(
+        mouseScreenPoint: CGPoint,
+        screenFrame: CGRect,
+        capsuleScreenFrame: CGRect,
+        triggerBandHeight: CGFloat = FullScreenHUDView.topTriggerBandHeight,
+        horizontalGrace: CGFloat = horizontalGracePadding,
+        bottomGrace: CGFloat = bottomGracePadding
+    ) -> Bool {
+        guard screenFrame.width > 0, screenFrame.height > 0 else { return false }
+        if mouseScreenPoint.x >= screenFrame.minX,
+           mouseScreenPoint.x <= screenFrame.maxX,
+           mouseScreenPoint.y >= screenFrame.maxY - max(0, triggerBandHeight),
+           mouseScreenPoint.y <= screenFrame.maxY {
+            return true
+        }
+        guard capsuleScreenFrame.width > 0, capsuleScreenFrame.height > 0 else { return false }
+        let minX = capsuleScreenFrame.minX - max(0, horizontalGrace)
+        let maxX = capsuleScreenFrame.maxX + max(0, horizontalGrace)
+        let minY = capsuleScreenFrame.minY - max(0, bottomGrace)
+        let maxY = max(screenFrame.maxY, capsuleScreenFrame.maxY)
+        return mouseScreenPoint.x >= minX && mouseScreenPoint.x <= maxX
+            && mouseScreenPoint.y >= minY && mouseScreenPoint.y <= maxY
+    }
+
+    /// 胶囊展开落位后的目标屏幕坐标矩形（与入场/退场动画瞬时进度无关）。
+    static func settledCapsuleScreenFrame(
+        screenFrame: CGRect,
+        capsuleSize: CGSize,
+        topInset: CGFloat = FullScreenHUDView.topInset
+    ) -> CGRect {
+        let width = ceil(max(0, capsuleSize.width))
+        let height = ceil(max(0, capsuleSize.height))
+        let x = (screenFrame.midX - width / 2).rounded(.down)
+        let y = screenFrame.maxY - topInset - height
+        return CGRect(x: x, y: y, width: width, height: height)
     }
 }
 

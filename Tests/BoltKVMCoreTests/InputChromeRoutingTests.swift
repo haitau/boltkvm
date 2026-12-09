@@ -392,4 +392,99 @@ final class InputChromeRoutingTests: XCTestCase {
         XCTAssertEqual(stub.frames.count, 1)
         XCTAssertEqual(stub.frames[0].0.type, .input)
     }
+
+    // MARK: 全屏胶囊 HUD 悬停安全区策略（2026-12-09 回归：顶边 4 pt 缝隙死区与双窗口振荡）
+
+    func testFullScreenHUDHoverPolicyKeepsVisibleInTopEdgeGapAboveCapsule() {
+        let screen = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+        let capsuleSize = CGSize(width: 540, height: 36)
+        let capsule = FullScreenHUDHoverPolicy.settledCapsuleScreenFrame(screenFrame: screen, capsuleSize: capsuleSize)
+        // 胶囊正上方 0..4 pt 空隙（y ∈ [1113, 1117]）：此前离开胶囊跟踪区即收回。
+        XCTAssertTrue(
+            FullScreenHUDHoverPolicy.shouldKeepVisible(
+                mouseScreenPoint: CGPoint(x: capsule.midX, y: screen.maxY - 1),
+                screenFrame: screen,
+                capsuleScreenFrame: capsule
+            ),
+            "胶囊正上方 0..4 pt 顶边空隙必须保持展开"
+        )
+        XCTAssertTrue(
+            FullScreenHUDHoverPolicy.shouldKeepVisible(
+                mouseScreenPoint: CGPoint(x: capsule.midX, y: screen.maxY),
+                screenFrame: screen,
+                capsuleScreenFrame: capsule
+            ),
+            "指针顶死屏幕最上沿（maxY）必须保持展开"
+        )
+    }
+
+    func testFullScreenHUDHoverPolicyKeepsVisibleAcrossTopTriggerBandAndGracePadding() {
+        let screen = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+        let capsuleSize = CGSize(width: 540, height: 36)
+        let capsule = FullScreenHUDHoverPolicy.settledCapsuleScreenFrame(screenFrame: screen, capsuleSize: capsuleSize)
+
+        // 顶部触发带但在胶囊左侧/右侧（横向滑向胶囊途中）
+        XCTAssertTrue(
+            FullScreenHUDHoverPolicy.shouldKeepVisible(
+                mouseScreenPoint: CGPoint(x: 100, y: screen.maxY - 2),
+                screenFrame: screen,
+                capsuleScreenFrame: capsule
+            )
+        )
+        // 胶囊本体内与左右/底部宽容边距内
+        XCTAssertTrue(
+            FullScreenHUDHoverPolicy.shouldKeepVisible(
+                mouseScreenPoint: CGPoint(x: capsule.minX - FullScreenHUDHoverPolicy.horizontalGracePadding,
+                                          y: capsule.minY - FullScreenHUDHoverPolicy.bottomGracePadding),
+                screenFrame: screen,
+                capsuleScreenFrame: capsule
+            )
+        )
+    }
+
+    func testFullScreenHUDHoverPolicyHidesWhenPointerLeavesSafeZone() {
+        let screen = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+        let capsuleSize = CGSize(width: 540, height: 36)
+        let capsule = FullScreenHUDHoverPolicy.settledCapsuleScreenFrame(screenFrame: screen, capsuleSize: capsuleSize)
+
+        // 向下移出胶囊底边 + 宽容边距
+        XCTAssertFalse(
+            FullScreenHUDHoverPolicy.shouldKeepVisible(
+                mouseScreenPoint: CGPoint(x: capsule.midX,
+                                          y: capsule.minY - FullScreenHUDHoverPolicy.bottomGracePadding - 1),
+                screenFrame: screen,
+                capsuleScreenFrame: capsule
+            )
+        )
+        // 胶囊左侧下方（已低于触发带且不在胶囊水平范围内）
+        XCTAssertFalse(
+            FullScreenHUDHoverPolicy.shouldKeepVisible(
+                mouseScreenPoint: CGPoint(x: 100,
+                                          y: screen.maxY - FullScreenHUDView.topTriggerBandHeight - 10),
+                screenFrame: screen,
+                capsuleScreenFrame: capsule
+            )
+        )
+    }
+
+    func testFullScreenHUDHoverPolicyHandlesSecondaryDisplayNonZeroOrigin() {
+        let screen = CGRect(x: 1920, y: 0, width: 2560, height: 1440)
+        let capsuleSize = CGSize(width: 540, height: 36)
+        let capsule = FullScreenHUDHoverPolicy.settledCapsuleScreenFrame(screenFrame: screen, capsuleSize: capsuleSize)
+
+        XCTAssertTrue(
+            FullScreenHUDHoverPolicy.shouldKeepVisible(
+                mouseScreenPoint: CGPoint(x: capsule.midX, y: screen.maxY - 2),
+                screenFrame: screen,
+                capsuleScreenFrame: capsule
+            )
+        )
+        XCTAssertFalse(
+            FullScreenHUDHoverPolicy.shouldKeepVisible(
+                mouseScreenPoint: CGPoint(x: screen.minX + 50, y: screen.maxY - 20),
+                screenFrame: screen,
+                capsuleScreenFrame: capsule
+            )
+        )
+    }
 }
