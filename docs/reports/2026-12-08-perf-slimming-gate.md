@@ -133,7 +133,12 @@ dd if=/dev/zero bs=1m count=48000 | ssh <对端该链路地址> 'cat > /dev/null
 
 ---
 
-## 5. T5/T6 执行记录（2026-12-09）
+## 5. T5/T6 执行记录与部署后修复链（2026-12-09）
 
 - **T5 无争议部分**（提交 `b8a770c`）：删除已退役热切验证链（`parseSwitchTarget`、`afterHandshake` 钩子、headless 赋值块）与 `showDesktop` set 死代码 `setDesktopShown`，净减 50 行（+7/-57）；传输/编码栈按 §4 裁决 C 保持不动。`git grep` 反向验证零残留。
-- **T6 SwiftUI 迁移**（提交 `4ed0b21`）：`RoleChooser`/`ServerSettingsController`/`HostListController` 迁 SwiftUI + `NSHostingController` 托管，窗口外壳与对外接口不变，AppMain/ServerAppController 接线零改动；`ClientController`/`Renderer`/`InputCapture` 未触碰。行数 973 → 962（-1.1%），**未达任务书 -35% 门禁**——CLT 工具链无 SwiftUI 宏插件（`@State`/`@Binding` 宏编不过，改用 `ObservableObject` + `@Published` + 手工 `Binding`）抵消了布局行收益，且为保行为等价保留了 Bonjour 对账/指纹规则逻辑原样；门禁口径待用户裁决。验证：debug/release 构建、`./scripts/test.sh`（321 tests 0 failures）、`./Packaging/build-app.sh` 全绿；GUI 人工冒烟由用户接管（线下自验，2026-12-09 用户确认不再阻塞；无可复核冒烟记录）。
+- **T6 SwiftUI 迁移**（提交 `4ed0b21`）：`RoleChooser`/`ServerSettingsController`/`HostListController` 迁 SwiftUI + `NSHostingController` 托管，窗口外壳与对外接口不变，AppMain/ServerAppController 接线零改动；`ClientController`/`Renderer`/`InputCapture` 未触碰。行数 973 → 962（-1.1%），**未达任务书 -35% 门禁**——CLT 工具链无 SwiftUI 宏插件（`@State`/`@Binding` 宏编不过，改用 `ObservableObject` + `@Published` + 手工 `Binding`）抵消了布局行收益，且为保行为等价保留了 Bonjour 对账/指纹规则逻辑原样；门禁口径待用户裁决。验证：debug/release 构建、`./scripts/test.sh`（321 tests 0 failures）、`./Packaging/build-app.sh` 全绿；用户 2026-12-09 日常使用完成冒烟（发现并驱动了下方修复链的三个缺陷）。
+- **部署后实测修复链**（T1–T3 随 362 起部署到双端后，用户实机使用暴露并当日修复）：
+  - **切 Space 后应用静默退出 → 362 已修**（提交 `9f1003c`）：全屏会话中 ⌃← 切回本机桌面，应用被 AppKit TAL 自动终止（无崩溃报告、无 RunningBoard 强杀记录、被控端收到协作式断开）。修复：启动即禁用 TAL/突然终止，会话期挂 activity assertion。【事实】修复后用户切 Space 未再退出。
+  - **光标卡死 → 363 已修**（提交 `dc901c4`）：光标包与 5.7MB 视频大帧共享 TCP，视频背压时光标小包 SO_SNDTIMEO 误伤超时，旧逻辑一次失败即永久停摆跟踪器（被控端日志多次 `cursor: send failed; tracker stopped`；`showsCursor=false` 下光标全靠 T7 通道）。修复：丢包零语义损失，限频 500ms 重发当前形态。
+  - **巨型箭头 → 364 已修**（提交 `8d6bd6f`）：被控端探针实测光标位图与 image.size 比例达 **10:1**（28×40pt 箭头返回 280×400px），两端旧 scale 上限 4 把 ratio 钳成 4 → 客户端按 70×100pt 渲染。修复：scale 由位图自身 px/pt 比例自描述、上限只防 UInt8 溢出（255）。12-08 的 1...4 钳制（displayScale 替代方案）被 ratio=10 证伪。
+  - 【事实】用户 2026-12-09 19:17 确认：364 上日常使用未再复现上述问题。此前观察到的 sent 冻结卡顿在本次验证窗口未复现（是否覆盖高负载工况未定，停摆探测器继续在岗，根因待实机数据）。
