@@ -56,57 +56,69 @@ cryptotest PASS (2000 frames, 6 tamper cases, 4MB bench)
 
 ---
 
-## 2. 实验 B：QUIC（T3 去双重加密）vs TCP（T1+T2 AES-GCM）双端对照（【未经核实 / PENDING】）
+## 2. 实验 B：QUIC（T3 去双重加密）vs TCP（T1+T2 AES-GCM）双端对照（【事实】2026-12-09 双端实测）
 
-- **阻塞原因**：当前沙箱禁止网络/SSH 访问对端 Mac，需在真实双端雷雳桥与有线 1GbE 链路执行。
-- **双端复跑命令**：
+- **拓扑（反向接线，R-2/R-6 先例）**：被控端角色由 **Pro（M5 Pro）** 承担——采集内置虚拟屏 6016×3384 + ProRes 422 推流；**mini（M4 Pro）** 跑无头客户端。原因【事实】：mini 经 SSH 拉起的裸二进制 TCC 四项全 FAIL（`boltkvm doctor --role server` 实测记录），无法在 SSH 上下文采集；Pro 的 dev 二进制 TCC 全 PASS。
+- **内容发生器**：`scripts/agent/fullmotion --display-id <虚拟屏 id>`（R-1 同款满动态源，gitignore 不入库），6K 满动态 ProRes 422 需求 ~590 Mbps（与 R-1 一致）。
+- **打满方法（R-6 先例）**：同链路 2 路 `dd if=/dev/zero | ssh 'cat > /dev/null'` 洪泛注入，SIGINT 取 dd 汇总结算注入速率。
+- **Control RTT 口径**：客户端 3s `timeSync` 心跳的往返 RTT（`time sync rtt=` 日志行），P50/P95 为会话内全部样本（干净轮 n=9，打满轮 n=15/16）。
+- **认证**：一次性 64-hex 测试密钥（--key 会话级传入，不入库）；双端 fingerprint 一致，QUIC TLS 1.3 单层（T3 后不叠加应用层 seal）+ 内层 aes-gcm 能力协商成功；mini 侧 `cryptotest` PASS（T2 代码就位）。
+- **原始日志**：服务端 `/tmp/expB/<cell>-server.log`（Pro）、客户端 `/tmp/expB/<cell>-client.log`（mini），未入库；复跑脚本 `scripts/agent/expb-matrix.sh`（gitignore）。
+
+复跑命令（地址占位符化）：
 
 ```bash
-# 1) QUIC（T3 已移除 TLS 1.3 上层重复 ChaChaPoly 加密）
-# 被控端：
-.build/release/boltkvm server --transport quic --codec prores --seconds 75
-# 主控端：
-.build/release/boltkvm client --host <雷雳桥地址> --transport quic --render --seconds 60
+# 服务端（Pro，反向接线；--transport 二选一，--bind 指向雷雳桥/有线本端地址）
+.build/release/boltkvm server --transport quic --codec prores --width 6016 --height 3384 \
+  --seconds 57 --bind <雷雳桥地址> --key <一次性测试密钥>
+scripts/agent/fullmotion --display-id <虚拟屏 id>   # 服务端创建虚拟屏后定向注入满动态内容
 
-# 2) TCP（T1 writev 零拷贝 + T2 AES-GCM）
-# 被控端：
-.build/release/boltkvm server --transport tcp --codec prores --seconds 75
-# 主控端：
-.build/release/boltkvm client --host <雷雳桥地址> --transport tcp --render --seconds 60
+# 客户端（mini，无头）
+.build/release/boltkvm client --host <Pro 雷雳桥地址> --transport quic --seconds 45 --key <一次性测试密钥>
+
+# 打满注入（同链路两路并发，35 s 后 SIGINT 取速率）
+dd if=/dev/zero bs=1m count=48000 | ssh <对端该链路地址> 'cat > /dev/null'
 ```
 
-| 场景 | 传输栈 | 吞吐（Mbps） | Bulk 打满 Control P95（ms） | 双端 CPU% | 状态 |
-| --- | --- | --- | --- | --- | --- |
-| 雷雳桥 | QUIC（TLS 1.3 单层） | PENDING | PENDING | PENDING | 待实测 |
-| 雷雳桥 | TCP（writev + AES-GCM） | PENDING | PENDING | PENDING | 待实测 |
-| 有线 1GbE | QUIC（TLS 1.3 单层） | PENDING | PENDING | PENDING | 待实测 |
-| 有线 1GbE | TCP（writev + AES-GCM） | PENDING | PENDING | PENDING | 待实测 |
+| 链路 | 传输栈 | 视频吞吐（干净稳态） | Control RTT P50/P95（干净，n=9） | Control RTT P50/P95（打满） | 打满注入量 | 打满时视频投递 sent/cap（dropped） | CPU% 服务端/客户端（ps 衰减均值采样，方向性） |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 雷雳桥 | QUIC（TLS 1.3 单层） | 590.8 Mbps @ 59.9 fps | 0.9 / 17.1 ms | **0.4 / 1.3 ms** | ~5.5 Gbps（2.80+2.78） | 2687/2717（26） | 稳态~20–24 / 18–20；1GbE 打满冲 41–45（见下） |
+| 雷雳桥 | TCP（writev + AES-GCM） | 590.4 Mbps @ 59.9 fps | 0.5 / 19.2 ms | **0.2 / 0.6 ms** | ~5.5 Gbps（2.75+2.70） | 2683/2698（14） | 稳态~8–19 / 15；打满 ~3–15 |
+| 有线 1GbE | QUIC（TLS 1.3 单层） | 590.8 Mbps @ 60.0 fps | 8.8 / 25.3 ms | **10.1 / 11.7 ms** | 781 Mbps（390×2） | 1701/2699（**997**） | 服务端打满 31–45 |
+| 有线 1GbE | TCP（writev + AES-GCM） | 590.1 Mbps @ 59.8 fps | 6.8 / 16.4 ms | **37.4 / 46.2 ms** | 587 Mbps（294×2） | 2256/2705（448） | 服务端打满 ~15 |
+
+结论：
+
+- 【事实】干净链路上两栈吞吐完全一致（590.1–590.8 Mbps，需求受限口径），encLat 6.7–8.7 ms，dropped ≤27——传输栈不是稳态吞吐的瓶颈。
+- 【事实】**1GbE 真饱和时（洪泛+视频贴线），控制面 P95：QUIC 11.7 ms vs TCP 46.2 ms（≈3.7×）**。TCP 控制帧与 bulk 视频同 socket 队头阻塞（46 ms ≈ 数个 1.2 MB 帧在 1GbE 上的串行化时间），QUIC 多流隔离生效——T8「bulk 打满不拖住 control」的设计意图首次拿到双端实测支撑。
+- 【事实】雷雳桥打满（~5.5 Gbps 注入，与 R-6 的桥容量实测一致）后两栈控制面都不饿死（P95 0.6–1.3 ms）：桥容量远大于视频需求，bulk 无需牺牲。
+- 【事实】打满时投递策略差异符合设计：QUIC 牺牲 bulk（dropped 997，发送队列帽按帧独立丢弃）保住 control；TCP 少丢帧（448）但 control 队头阻塞。两种取舍无对错，对应不同 SLA 侧重。
+- 【推断】QUIC 栈 CPU 高于 TCP（同一链路同一负载下服务端 ~2–3×；1GbE 打满时 QUIC 服务端冲 41–45% vs TCP ~15%，重传/流控 churn 所致）。ps %cpu 为衰减均值、采样 2–3 点，只做方向对比，不作精确结论。
+- 【事实】干净轮 control P95（16–25 ms）明显高于打满轮（0.6–1.3 ms）的异常来自握手后解码预热期样本（n=9 的 P95 即次大值），非稳态差异；两栈干净轮之间无显著差异。
 
 ---
 
 ## 3. 实验 C：6K 原生（6016×3384）Hybrid444 vs ProRes 422 对照（【未经核实 / PENDING】）
 
-- **阻塞原因**：需双端 6K 虚拟显示实跑真实 IDE 打字、长文档滚动与全屏视频三场景。
-- **双端复跑命令**：
+- **阻塞原因**：需双端 6K 虚拟显示实跑真实 IDE 打字、长文档滚动与全屏视频三场景——三个场景都需要真人在主控端操作（2026-12-09 复核：mini 经 SSH 拉起的裸二进制无 TCC，服务端必须在 mini 的 Terminal.app 里人工启动才有 Screen Recording 权限；主控端输入转发走 Pro 现场操作）。
+- **待办**：用户在场窗口执行（每场景 60 s × 2 编码栈 × 2 链路，共 12 轮），命令：
 
 ```bash
-# Hybrid444：
-.build/release/boltkvm server --codec hybrid --width 6016 --height 3384 --seconds 75
-.build/release/boltkvm client --host <雷雳桥地址> --render --input --seconds 60
-
-# ProRes 422：
-.build/release/boltkvm server --codec prores --width 6016 --height 3384 --seconds 75
-.build/release/boltkvm client --host <雷雳桥地址> --render --input --seconds 60
+# mini（Terminal.app 手动启动，TCC 来自 Terminal；地址用本端雷雳桥/有线地址）
+.build/release/boltkvm server --codec hybrid --width 6016 --height 3384 --seconds 75 --bind <本端地址> --key <一次性测试密钥>
+# 或 --codec prores
+# Pro（主控端，--input 人工驱动 IDE 打字/长文档滚动/全屏视频三场景）
+.build/release/boltkvm client --host <mini 地址> --render --input --seconds 60 --key <一次性测试密钥>
 ```
 
 | 场景（6016×3384） | 编码栈 | `capture→present` P50 / P95 | 带宽（Mbps） | FPS | 静态文字画质 | 状态 |
 | --- | --- | --- | --- | --- | --- | --- |
-| IDE 打字 | Hybrid444 | PENDING | PENDING | PENDING | PENDING | 待实测 |
-| IDE 打字 | ProRes 422 | PENDING | PENDING | PENDING | PENDING | 待实测 |
-| 长文档滚动 | Hybrid444 | PENDING | PENDING | PENDING | PENDING | 待实测 |
-| 长文档滚动 | ProRes 422 | PENDING | PENDING | PENDING | PENDING | 待实测 |
-| 全屏视频 | Hybrid444 | PENDING | PENDING | PENDING | PENDING | 待实测 |
-| 全屏视频 | ProRes 422 | PENDING | PENDING | PENDING | PENDING | 待实测 |
+| IDE 打字 | Hybrid444 | PENDING | PENDING | PENDING | PENDING | 待用户在场实测 |
+| IDE 打字 | ProRes 422 | PENDING | PENDING | PENDING | PENDING | 待用户在场实测 |
+| 长文档滚动 | Hybrid444 | PENDING | PENDING | PENDING | PENDING | 待用户在场实测 |
+| 长文档滚动 | ProRes 422 | PENDING | PENDING | PENDING | PENDING | 待用户在场实测 |
+| 全屏视频 | Hybrid444 | PENDING | PENDING | PENDING | PENDING | 待用户在场实测 |
+| 全屏视频 | ProRes 422 | PENDING | PENDING | PENDING | PENDING | 待用户在场实测 |
 
 ---
 
@@ -115,5 +127,12 @@ cryptotest PASS (2000 frames, 6 tamper cases, 4MB bench)
 | 决策项 | 候选项 | 当前裁决 | 备注 |
 | --- | --- | --- | --- |
 | 加密算法默认协商 | 硬件 `AES-256-GCM`（兼容回退 `ChaChaPoly`） | **GO（已通过实测）** | 4 MiB 帧实测提速 **8.66×**（8.825 ms → 1.019 ms） |
-| 传输栈收敛方向（T5 输入） | A. 收敛为纯 QUIC（删 TCP） / B. 收敛为纯 TCP（删 QUIC） / C. 暂保留双栈 | **PENDING（待实验 B 双端实测或人工拍板）** | T5 在此裁决确定前不得删除任何传输栈 |
-| 编码栈收敛方向（T5 输入） | A. 收敛为 Hybrid444 + HEVC（删 ProRes） / B. 保留 ProRes + HEVC（删 Hybrid444） / C. 暂保留三栈 | **PENDING（待实验 C 双端实测或人工拍板）** | T5 在此裁决确定前不得删除任何编码栈 |
+| 传输栈收敛方向（T5 输入） | A. 收敛为纯 QUIC（删 TCP） / B. 收敛为纯 TCP（删 QUIC） / C. 暂保留双栈 | **C. 暂保留双栈（用户拍板 2026-12-09）** | 实验 B 实测（§2）：QUIC 在 1GbE 饱和下控制面 P95 优 3.7×（11.7 vs 46.2 ms）但 CPU 偏高；TCP CPU 轻、承担 macOS<26 兼容回退。后续若收敛，数据支持「QUIC 为主、TCP 兜底」方向，删栈需另行拍板 |
+| 编码栈收敛方向（T5 输入） | A. 收敛为 Hybrid444 + HEVC（删 ProRes） / B. 保留 ProRes + HEVC（删 Hybrid444） / C. 暂保留三栈 | **PENDING（待实验 C 实测）** | 实验 C 需用户在场驱动三场景（§3），T5 编码栈删减在其裁决前不得执行 |
+
+---
+
+## 5. T5/T6 执行记录（2026-12-09）
+
+- **T5 无争议部分**（提交 `b8a770c`）：删除已退役热切验证链（`parseSwitchTarget`、`afterHandshake` 钩子、headless 赋值块）与 `showDesktop` set 死代码 `setDesktopShown`，净减 50 行（+7/-57）；传输/编码栈按 §4 裁决 C 保持不动。`git grep` 反向验证零残留。
+- **T6 SwiftUI 迁移**（提交 `4ed0b21`）：`RoleChooser`/`ServerSettingsController`/`HostListController` 迁 SwiftUI + `NSHostingController` 托管，窗口外壳与对外接口不变，AppMain/ServerAppController 接线零改动；`ClientController`/`Renderer`/`InputCapture` 未触碰。行数 973 → 962（-1.1%），**未达任务书 -35% 门禁**——CLT 工具链无 SwiftUI 宏插件（`@State`/`@Binding` 宏编不过，改用 `ObservableObject` + `@Published` + 手工 `Binding`）抵消了布局行收益，且为保行为等价保留了 Bonjour 对账/指纹规则逻辑原样；门禁口径待用户裁决。验证：debug/release 构建、`./scripts/test.sh`（321 tests 0 failures）、`./Packaging/build-app.sh` 全绿；GUI 人工冒烟待执行。
