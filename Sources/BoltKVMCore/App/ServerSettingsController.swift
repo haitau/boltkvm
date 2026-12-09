@@ -1,245 +1,34 @@
 import AppKit
+import SwiftUI
 
-/// The 被控端 panel: what you get when you switch this Mac to server role.
-///
-/// Switching used to be silent — no window, and if Screen Recording had not been
-/// granted the only hint was a menu-bar item nobody was looking at. This panel is
-/// the visible landing place, and it carries the initial configuration
-/// (resolution / quality / port) the user asked for.
-final class ServerSettingsController: NSWindowController {
-    private weak var server: ServerAppController?
+// T6：被控端设置面板迁 SwiftUI。窗口外壳（NSWindowController）与对外接口
+// （init(server:) / showWindow / reload / updateStatus）保持不变——
+// ServerAppController 的接线零改动；内容换 NSHostingView + ObservableObject。
+// 确认类对话框仍走 NSAlert（runModal 语义与文案键与旧版逐字一致）。
 
-    private let statusLabel = NSTextField(labelWithString: "")
-    private let versionLabel = NSTextField(labelWithString: "BoltKVM \(AppVersion.display)")
-    private let statusDot = NSView()
-    private let permissionButton = NSButton(title: L.t("server.panel.openSettings"),
-                                            target: nil, action: nil)
-    private let accessibilityButton = NSButton(title: L.t("server.panel.openAccessibility"),
-                                               target: nil, action: nil)
-    private let resolutionPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    private let qualityPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    private let portField = NSTextField(string: "")
-    private let toggleButton = NSButton(title: "", target: nil, action: nil)
-    private let rotateButton = NSButton(title: L.t("server.panel.rotate"),
-                                        target: nil, action: nil)
-    private let copyButton = NSButton(title: L.t("server.panel.copy"), target: nil, action: nil)
-    /// Advanced alternative to the 8-character password: a 256-bit key for people
-    /// who would rather paste 64 hex characters than a 40-bit password.
-    private let staticButton = NSButton(title: L.t("server.panel.static"), target: nil, action: nil)
-    /// What `copyButton` puts on the pasteboard (nil when the key is not a
+/// 面板状态与动作。发布字段全部在主线程更新（updateStatus 由
+/// ServerAppController 从主队列回调）。
+final class ServerSettingsModel: ObservableObject {
+    @Published var statusText = ""
+    @Published var connected = false
+    @Published var needsPermission = false
+    @Published var needsAccessibility = false
+    @Published var wantedState = false
+    @Published var hint = ""
+    @Published var canCopyPassword = false
+    @Published var resolutionKeys: [String] = []
+    @Published var resolutionSelection = ""
+    @Published var qualityStandard = true
+    @Published var portText = ""
+
+    weak var server: ServerAppController?
+    /// What the copy button puts on the pasteboard (nil when the key is not a
     /// generated password, e.g. an old 64-hex file).
-    private var currentPassword: String?
-    private let hintLabel = NSTextField(wrappingLabelWithString: L.t("server.panel.hint"))
+    private(set) var currentPassword: String?
+    /// 由控制器注入：SwiftUI 的关闭按钮只关窗口，不销毁控制器。
+    var onClose: (() -> Void)?
 
-    init(server: ServerAppController) {
-        self.server = server
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 400),
-                              styleMask: [.titled, .closable],
-                              backing: .buffered,
-                              defer: false)
-        window.title = "\(L.t("server.panel.title"))  ·  \(AppVersion.display)"
-        window.isReleasedWhenClosed = false
-        super.init(window: window)
-        build()
-        window.center()
-        reload()
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("not supported") }
-
-    private func build() {
-        guard let content = window?.contentView else { return }
-
-        let title = NSTextField(labelWithString: L.t("server.panel.heading"))
-        title.font = .systemFont(ofSize: 15, weight: .semibold)
-        title.frame = NSRect(x: 24, y: 352, width: 300, height: 22)
-        content.addSubview(title)
-
-        versionLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .regular)
-        versionLabel.textColor = .secondaryLabelColor
-        versionLabel.alignment = .right
-        versionLabel.frame = NSRect(x: 330, y: 354, width: 126, height: 16)
-        content.addSubview(versionLabel)
-
-        statusDot.wantsLayer = true
-        statusDot.layer?.cornerRadius = 5
-        statusDot.frame = NSRect(x: 24, y: 320, width: 10, height: 10)
-        content.addSubview(statusDot)
-
-        statusLabel.font = .systemFont(ofSize: 12)
-        statusLabel.frame = NSRect(x: 42, y: 314, width: 410, height: 20)
-        content.addSubview(statusLabel)
-
-        permissionButton.target = self
-        permissionButton.action = #selector(openPrivacySettings)
-        permissionButton.bezelStyle = .rounded
-        permissionButton.frame = NSRect(x: 24, y: 284, width: 210, height: 24)
-        permissionButton.isHidden = false
-        content.addSubview(permissionButton)
-
-        // Screen Recording and Accessibility are independent TCC services.
-        // Both controls stay visible; a missing one must not hide the other.
-        accessibilityButton.target = self
-        accessibilityButton.action = #selector(openAccessibilitySettings)
-        accessibilityButton.bezelStyle = .rounded
-        accessibilityButton.frame = NSRect(x: 242, y: 284, width: 210, height: 24)
-        accessibilityButton.isHidden = false
-        content.addSubview(accessibilityButton)
-
-        let resolutionLabel = NSTextField(labelWithString: L.t("server.menu.resolution"))
-        resolutionLabel.alignment = .right
-        resolutionLabel.frame = NSRect(x: 24, y: 246, width: 80, height: 20)
-        content.addSubview(resolutionLabel)
-
-        resolutionPopup.frame = NSRect(x: 110, y: 242, width: 240, height: 26)
-        resolutionPopup.target = self
-        resolutionPopup.action = #selector(settingsChanged)
-        content.addSubview(resolutionPopup)
-
-        let customButton = NSButton(title: L.t("server.panel.custom"), target: self,
-                                    action: #selector(addCustomResolution))
-        customButton.bezelStyle = .rounded
-        customButton.frame = NSRect(x: 356, y: 242, width: 90, height: 26)
-        content.addSubview(customButton)
-
-        let qualityLabel = NSTextField(labelWithString: L.t("server.menu.quality"))
-        qualityLabel.alignment = .right
-        qualityLabel.frame = NSRect(x: 24, y: 206, width: 80, height: 20)
-        content.addSubview(qualityLabel)
-
-        qualityPopup.frame = NSRect(x: 110, y: 202, width: 240, height: 26)
-        qualityPopup.addItems(withTitles: [L.t("server.menu.quality.standard"),
-                                           L.t("server.menu.quality.pixel")])
-        qualityPopup.target = self
-        qualityPopup.action = #selector(settingsChanged)
-        content.addSubview(qualityPopup)
-
-        let portLabel = NSTextField(labelWithString: L.t("server.panel.port"))
-        portLabel.alignment = .right
-        portLabel.frame = NSRect(x: 24, y: 166, width: 80, height: 20)
-        content.addSubview(portLabel)
-
-        portField.frame = NSRect(x: 110, y: 162, width: 100, height: 24)
-        portField.target = self
-        portField.action = #selector(settingsChanged)
-        content.addSubview(portField)
-
-        hintLabel.font = .systemFont(ofSize: 11)
-        hintLabel.textColor = .secondaryLabelColor
-        hintLabel.frame = NSRect(x: 24, y: 84, width: 430, height: 64)
-        content.addSubview(hintLabel)
-
-        toggleButton.bezelStyle = .rounded
-        toggleButton.keyEquivalent = "\r"
-        toggleButton.target = self
-        toggleButton.action = #selector(toggleService)
-        toggleButton.frame = NSRect(x: 24, y: 24, width: 140, height: 30)
-        content.addSubview(toggleButton)
-
-        copyButton.bezelStyle = .rounded
-        copyButton.target = self
-        copyButton.action = #selector(copyPassword)
-        copyButton.frame = NSRect(x: 24, y: 56, width: 130, height: 24)
-        content.addSubview(copyButton)
-
-        staticButton.bezelStyle = .rounded
-        staticButton.target = self
-        staticButton.action = #selector(useStaticKey)
-        staticButton.frame = NSRect(x: 180, y: 56, width: 150, height: 24)
-        content.addSubview(staticButton)
-
-        rotateButton.bezelStyle = .rounded
-        rotateButton.target = self
-        rotateButton.action = #selector(rotatePassword)
-        rotateButton.frame = NSRect(x: 180, y: 24, width: 120, height: 30)
-        content.addSubview(rotateButton)
-
-        let close = NSButton(title: L.t("server.panel.close"), target: self, action: #selector(closePanel))
-        close.bezelStyle = .rounded
-        close.frame = NSRect(x: 356, y: 24, width: 100, height: 30)
-        content.addSubview(close)
-    }
-
-    /// Typing 8 characters on another keyboard is the annoying part, so make the
-    /// panel's password one click away (selecting the hint text also works).
-    @objc private func copyPassword() {
-        guard let password = currentPassword else { return }
-        let board = NSPasteboard.general
-        board.clearContents()
-        board.setString(password, forType: .string)
-    }
-
-    /// Rotation breaks every stored client key, so it is confirmed first and then
-    /// the helper restarts with the new file (clients get `auth failed` until they
-    /// are given the new password).
-    @objc private func rotatePassword() {
-        let alert = NSAlert()
-        alert.messageText = L.t("server.panel.rotate.confirm.title")
-        alert.informativeText = L.t("server.panel.rotate.confirm.body")
-        alert.addButton(withTitle: L.t("server.panel.rotate"))
-        alert.addButton(withTitle: L.t("common.cancel"))
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        do {
-            let password = try PSK.writeNewPassword()
-            log("app: rotated connection password")
-            server?.restartForSettings()
-            reload()
-            let done = NSAlert()
-            done.messageText = L.f("server.panel.rotate.done", password)
-            done.addButton(withTitle: L.t("common.ok"))
-            done.runModal()
-        } catch {
-            let failed = NSAlert()
-            failed.messageText = L.f("server.panel.rotate.failed", error.localizedDescription)
-            failed.addButton(withTitle: L.t("common.ok"))
-            failed.runModal()
-        }
-    }
-
-    /// Swaps the 8-character password for a 256-bit key. Same effect as rotation
-    /// (every client needs the new value), so it gets the same confirmation.
-    @objc private func useStaticKey() {
-        let alert = NSAlert()
-        alert.messageText = L.t("server.panel.static.confirm.title")
-        alert.informativeText = L.t("server.panel.static.confirm.body")
-        alert.addButton(withTitle: L.t("server.panel.static"))
-        alert.addButton(withTitle: L.t("common.cancel"))
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        do {
-            let key = try PSK.writeStaticKey()
-            log("app: switched to a 256-bit static key")
-            server?.restartForSettings()
-            reload()
-            let done = NSAlert()
-            done.messageText = L.f("server.panel.static.done", key)
-            done.addButton(withTitle: L.t("common.ok"))
-            done.runModal()
-        } catch {
-            let failed = NSAlert()
-            failed.messageText = L.f("server.panel.rotate.failed", error.localizedDescription)
-            failed.addButton(withTitle: L.t("common.ok"))
-            failed.runModal()
-        }
-    }
-
-    /// Called by the controller on every state change.
-    func updateStatus(_ text: String, connected: Bool, needsPermission: Bool) {
-        statusLabel.stringValue = text
-        // Keep both permission buttons available even after one is granted;
-        // hiding the granted one is what previously left users with a single
-        // button and no obvious way back to the other settings page.
-        permissionButton.isHidden = false
-        accessibilityButton.isHidden = false
-        let needsAccessibility = server?.needsAccessibility == true
-        let color: NSColor = (needsPermission || needsAccessibility)
-            ? .systemOrange
-            : (connected ? .systemGreen : .secondaryLabelColor)
-        statusDot.layer?.backgroundColor = color.cgColor
-        toggleButton.title = server?.wantedState == true
-            ? L.t("server.menu.stop")
-            : L.t("server.menu.start")
-    }
+    init(server: ServerAppController?) { self.server = server }
 
     func reload() {
         // The PSK is the one setting you cannot set here (both ends must hold the
@@ -260,43 +49,115 @@ final class ServerSettingsController: NSWindowController {
         } else {
             hint += "\n" + L.t("server.panel.nokey")
         }
-        hintLabel.stringValue = hint
-        copyButton.isHidden = currentPassword == nil
+        canCopyPassword = currentPassword != nil
         let current = Prefs.serverDisplaySize
-        resolutionPopup.removeAllItems()
         var options = Prefs.displayOptions
         if let size = DisplaySize.parse(current),
            !options.contains(where: { $0.0 == size.width && $0.1 == size.height }) {
             options.append((size.width, size.height))
         }
-        let keys = options.map { "\($0.0)x\($0.1)" }
-        resolutionPopup.addItems(withTitles: options.map { Prefs.displayTitle("\($0.0)x\($0.1)") })
-        for (index, key) in keys.enumerated() {
-            resolutionPopup.item(at: index)?.representedObject = key
-        }
-        if let index = keys.firstIndex(of: current) {
-            resolutionPopup.selectItem(at: index)
-        }
-        qualityPopup.selectItem(at: Prefs.serverQuality == "standard" ? 0 : 1)
-        portField.stringValue = String(Prefs.serverPort)
+        resolutionKeys = options.map { "\($0.0)x\($0.1)" }
+        resolutionSelection = current
+        qualityStandard = Prefs.serverQuality == "standard"
+        portText = String(Prefs.serverPort)
         updateStatus(server?.statusText ?? "", connected: server?.clientConnected == true,
                      needsPermission: server?.needsScreenRecording == true)
     }
 
+    /// Called by the controller on every state change.
+    func updateStatus(_ text: String, connected: Bool, needsPermission: Bool) {
+        statusText = text
+        // Keep both permission buttons available even after one is granted;
+        // hiding the granted one is what previously left users with a single
+        // button and no obvious way back to the other settings page.
+        needsAccessibility = server?.needsAccessibility == true
+        self.connected = connected
+        self.needsPermission = needsPermission
+        wantedState = server?.wantedState == true
+    }
+
     // MARK: - Actions
 
-    @objc private func settingsChanged() {
-        if let key = resolutionPopup.selectedItem?.representedObject as? String {
-            Prefs.serverDisplaySize = key
+    func settingsChanged() {
+        if resolutionKeys.contains(resolutionSelection) {
+            Prefs.serverDisplaySize = resolutionSelection
         }
-        Prefs.serverQuality = qualityPopup.indexOfSelectedItem == 0 ? "standard" : "pixel"
-        let port = Int(portField.stringValue) ?? Prefs.serverPort
+        Prefs.serverQuality = qualityStandard ? "standard" : "pixel"
+        let port = Int(portText) ?? Prefs.serverPort
         Prefs.serverPort = max(1, min(65535, port))
         // Resolution/quality/port only take effect on a fresh helper process.
         server?.restartForSettings()
     }
 
-    @objc private func addCustomResolution() {
+    /// Typing 8 characters on another keyboard is the annoying part, so make the
+    /// panel's password one click away (selecting the hint text also works).
+    func copyPassword() {
+        guard let password = currentPassword else { return }
+        let board = NSPasteboard.general
+        board.clearContents()
+        board.setString(password, forType: .string)
+    }
+
+    /// Rotation breaks every stored client key, so it is confirmed first and then
+    /// the helper restarts with the new file (clients get `auth failed` until they
+    /// are given the new password).
+    func rotatePassword() {
+        let alert = NSAlert()
+        alert.messageText = L.t("server.panel.rotate.confirm.title")
+        alert.informativeText = L.t("server.panel.rotate.confirm.body")
+        alert.addButton(withTitle: L.t("server.panel.rotate"))
+        alert.addButton(withTitle: L.t("common.cancel"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        do {
+            let password = try PSK.writeNewPassword()
+            log("app: rotated connection password")
+            server?.restartForSettings()
+            reload()
+            let done = NSAlert()
+            done.messageText = L.f("server.panel.rotate.done", password)
+            done.addButton(withTitle: L.t("common.ok"))
+            done.runModal()
+        } catch {
+            Self.showFailure(error)
+        }
+    }
+
+    /// Swaps the 8-character password for a 256-bit key. Same effect as rotation
+    /// (every client needs the new value), so it gets the same confirmation.
+    func useStaticKey() {
+        let alert = NSAlert()
+        alert.messageText = L.t("server.panel.static.confirm.title")
+        alert.informativeText = L.t("server.panel.static.confirm.body")
+        alert.addButton(withTitle: L.t("server.panel.static"))
+        alert.addButton(withTitle: L.t("common.cancel"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        do {
+            let key = try PSK.writeStaticKey()
+            log("app: switched to a 256-bit static key")
+            server?.restartForSettings()
+            reload()
+            let done = NSAlert()
+            done.messageText = L.f("server.panel.static.done", key)
+            done.addButton(withTitle: L.t("common.ok"))
+            done.runModal()
+        } catch {
+            Self.showFailure(error)
+        }
+    }
+
+    private static func showFailure(_ error: Error) {
+        let failed = NSAlert()
+        failed.messageText = L.f("server.panel.rotate.failed", error.localizedDescription)
+        failed.addButton(withTitle: L.t("common.ok"))
+        failed.runModal()
+    }
+
+    func toggleService() {
+        if server?.wantedState == true { server?.stop() } else { server?.start() }
+        reload()
+    }
+
+    func addCustomResolution() {
         let alert = NSAlert()
         alert.messageText = L.t("server.panel.custom")
         alert.addButton(withTitle: L.t("common.ok"))
@@ -304,16 +165,7 @@ final class ServerSettingsController: NSWindowController {
         let current = DisplaySize.parse(Prefs.serverDisplaySize)
         let widthField = NSTextField(string: String(current?.width ?? 3008))
         let heightField = NSTextField(string: String(current?.height ?? 1692))
-        let form = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 72))
-        for (index, pair) in [(L.t("client.hosts.width"), widthField), (L.t("client.hosts.height"), heightField)].enumerated() {
-            let label = NSTextField(labelWithString: pair.0)
-            label.alignment = .right
-            label.frame = NSRect(x: 0, y: 46 - index * 32, width: 70, height: 22)
-            form.addSubview(label)
-            pair.1.frame = NSRect(x: 80, y: 45 - index * 32, width: 200, height: 24)
-            form.addSubview(pair.1)
-        }
-        alert.accessoryView = form
+        alert.accessoryView = Self.widthHeightForm(width: widthField, height: heightField)
         guard alert.runModal() == .alertFirstButtonReturn,
               let size = DisplaySize.parse("\(widthField.stringValue)x\(heightField.stringValue)")
         else { return }
@@ -323,29 +175,174 @@ final class ServerSettingsController: NSWindowController {
         server?.restartForSettings()
     }
 
-    @objc private func toggleService() {
-        if server?.wantedState == true {
-            server?.stop()
-        } else {
-            server?.start()
+    /// 自定义分辨率对话框共用的 W×H 输入行（被控端面板与主机编辑面板同款）。
+    static func widthHeightForm(width: NSTextField, height: NSTextField) -> NSView {
+        let form = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 72))
+        for (index, pair) in [(L.t("client.hosts.width"), width),
+                              (L.t("client.hosts.height"), height)].enumerated() {
+            let label = NSTextField(labelWithString: pair.0)
+            label.alignment = .right
+            label.frame = NSRect(x: 0, y: 46 - index * 32, width: 70, height: 22)
+            form.addSubview(label)
+            pair.1.frame = NSRect(x: 80, y: 45 - index * 32, width: 200, height: 24)
+            form.addSubview(pair.1)
         }
-        reload()
+        return form
     }
 
-    @objc private func openPrivacySettings() {
+    func openPrivacySettings() {
         _ = CGRequestScreenCaptureAccess()
         guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") else { return }
         NSWorkspace.shared.open(url)
     }
 
-    @objc private func openAccessibilitySettings() {
+    func openAccessibilitySettings() {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
         guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") else { return }
         NSWorkspace.shared.open(url)
     }
+}
 
-    @objc private func closePanel() {
-        window?.close()
+/// 面板内容视图。布局沿用旧版的信息顺序：标题/版本 → 状态 → 两个权限按钮 →
+/// 分辨率/画质/端口 → 密钥提示 → 底部按钮组。
+struct ServerSettingsView: View {
+    @ObservedObject var model: ServerSettingsModel
+
+    private var dotColor: Color {
+        (model.needsPermission || model.needsAccessibility)
+            ? Color(nsColor: .systemOrange)
+            : (model.connected ? Color(nsColor: .systemGreen) : Color(nsColor: .secondaryLabelColor))
     }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(L.t("server.panel.heading")).font(.system(size: 15, weight: .semibold))
+                Spacer()
+                Text("BoltKVM \(AppVersion.display)")
+                    .font(.system(size: 10).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: 8) {
+                Circle().fill(dotColor).frame(width: 10, height: 10)
+                Text(model.statusText).font(.system(size: 12)).lineLimit(1)
+            }
+            HStack(spacing: 8) {
+                // Screen Recording and Accessibility are independent TCC services.
+                // Both controls stay visible; a missing one must not hide the other.
+                Button(L.t("server.panel.openSettings")) { model.openPrivacySettings() }
+                    .buttonStyle(.bordered)
+                Button(L.t("server.panel.openAccessibility")) { model.openAccessibilitySettings() }
+                    .buttonStyle(.bordered)
+            }
+            LabeledRow(label: L.t("server.menu.resolution")) {
+                Picker("", selection: $model.resolutionSelection) {
+                    ForEach(model.resolutionKeys, id: \.self) { key in
+                        Text(Prefs.displayTitle(key)).tag(key)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 240)
+                .onChange(of: model.resolutionSelection) { model.settingsChanged() }
+                Button(L.t("server.panel.custom")) { model.addCustomResolution() }
+                    .buttonStyle(.bordered)
+            }
+            LabeledRow(label: L.t("server.menu.quality")) {
+                Picker("", selection: $model.qualityStandard) {
+                    Text(L.t("server.menu.quality.standard")).tag(true)
+                    Text(L.t("server.menu.quality.pixel")).tag(false)
+                }
+                .labelsHidden()
+                .frame(width: 240)
+                .onChange(of: model.qualityStandard) { model.settingsChanged() }
+            }
+            LabeledRow(label: L.t("server.panel.port")) {
+                TextField("", text: $model.portText)
+                    .frame(width: 100)
+                    .onSubmit { model.settingsChanged() }
+            }
+            Text(model.hint)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            HStack(spacing: 8) {
+                Button(L.t("server.panel.copy")) { model.copyPassword() }
+                    .buttonStyle(.bordered)
+                    .disabled(!model.canCopyPassword)
+                Button(L.t("server.panel.static")) { model.useStaticKey() }
+                    .buttonStyle(.bordered)
+                Spacer()
+            }
+            HStack(spacing: 8) {
+                Button(model.wantedState ? L.t("server.menu.stop") : L.t("server.menu.start")) {
+                    model.toggleService()
+                }
+                .buttonStyle(.bordered)
+                .keyboardShortcut(.defaultAction)
+                Button(L.t("server.panel.rotate")) { model.rotatePassword() }
+                    .buttonStyle(.bordered)
+                Spacer()
+                Button(L.t("server.panel.close")) { model.onClose?() }
+                    .buttonStyle(.bordered)
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
+/// 「右对齐标签 + 控件」一行（分辨率/画质/端口共用）。
+struct LabeledRow<Content: View>: View {
+    let label: String
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(label)
+                .font(.system(size: 12))
+                .foregroundStyle(.primary)
+                .frame(width: 80, alignment: .trailing)
+            content
+        }
+    }
+}
+
+/// The 被控端 panel: what you get when you switch this Mac to server role.
+///
+/// Switching used to be silent — no window, and if Screen Recording had not been
+/// granted the only hint was a menu-bar item nobody was looking at. This panel is
+/// the visible landing place, and it carries the initial configuration
+/// (resolution / quality / port) the user asked for.
+final class ServerSettingsController: NSWindowController {
+    private let model: ServerSettingsModel
+
+    init(server: ServerAppController) {
+        model = ServerSettingsModel(server: server)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 400),
+                              styleMask: [.titled, .closable],
+                              backing: .buffered,
+                              defer: false)
+        window.title = "\(L.t("server.panel.title"))  ·  \(AppVersion.display)"
+        window.isReleasedWhenClosed = false
+        super.init(window: window)
+        window.contentView = NSHostingView(rootView: ServerSettingsView(model: model))
+        model.onClose = { [weak self] in self?.window?.close() }
+        window.center()
+        reload()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not supported") }
+
+    /// closePanel 的桥：SwiftUI 按钮只关窗口，不销毁控制器。
+    func closePanel() { window?.close() }
+
+    /// Called by the controller on every state change.
+    func updateStatus(_ text: String, connected: Bool, needsPermission: Bool) {
+        model.updateStatus(text, connected: connected, needsPermission: needsPermission)
+    }
+
+    func reload() { model.reload() }
 }

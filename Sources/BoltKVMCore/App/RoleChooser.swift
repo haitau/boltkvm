@@ -1,4 +1,61 @@
 import AppKit
+import SwiftUI
+
+// T6：角色选择窗从 AppKit 手工约束迁到 SwiftUI。窗口外壳（NSWindowController
+// + 固定尺寸 + isReleasedWhenClosed=false）保持不变，AppMain 的 showChooser
+// 接线零改动；内容视图换成 NSHostingView 承载的 SwiftUI 声明式布局。
+
+/// 角色选择的内容视图：两枚「标题 + 说明」大按钮，一次决策——本机是被控端
+/// 还是主控端。
+struct RoleChooserView: View {
+    let onPick: (Role) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(L.t("chooser.title"))
+                .font(.system(size: 22, weight: .semibold))
+            Text(L.t("chooser.subtitle"))
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            RoleChoiceButton(title: L.t("chooser.server"),
+                             detail: L.t("chooser.server.detail")) { onPick(.server) }
+            RoleChoiceButton(title: L.t("chooser.client"),
+                             detail: L.t("chooser.client.detail")) { onPick(.client) }
+            Text(L.t("chooser.hint"))
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
+            Spacer(minLength: 0)
+        }
+        .padding(EdgeInsets(top: 28, leading: 28, bottom: 24, trailing: 28))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
+/// 「标题\n说明」双行大按钮（旧 NSButton 两行文案的等价物，64pt 高）。
+struct RoleChoiceButton: View {
+    let title: String
+    let detail: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.primary)
+                Text(detail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, minHeight: 62)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.large)
+    }
+}
 
 /// First run (and "Choose Role Again") lands here. Two buttons, one decision: this
 /// machine is either the one being driven or the one driving.
@@ -16,70 +73,10 @@ final class RoleChooserController: NSWindowController {
         window.title = "BoltKVM"
         window.isReleasedWhenClosed = false
         super.init(window: window)
-        build(in: window)
+        window.contentView = NSHostingView(rootView: RoleChooserView(onPick: onPick))
         window.center()
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
-
-    private func build(in window: NSWindow) {
-        let title = NSTextField(labelWithString: L.t("chooser.title"))
-        title.font = .systemFont(ofSize: 22, weight: .semibold)
-
-        let subtitle = NSTextField(labelWithString: L.t("chooser.subtitle"))
-        subtitle.font = .systemFont(ofSize: 13)
-        subtitle.textColor = .secondaryLabelColor
-        subtitle.lineBreakMode = .byWordWrapping
-        subtitle.maximumNumberOfLines = 3
-
-        let server = makeButton(
-            title: L.t("chooser.server"),
-            detail: L.t("chooser.server.detail"),
-            action: #selector(pickServer)
-        )
-        let client = makeButton(
-            title: L.t("chooser.client"),
-            detail: L.t("chooser.client.detail"),
-            action: #selector(pickClient)
-        )
-
-        let hint = NSTextField(labelWithString: L.t("chooser.hint"))
-        hint.font = .systemFont(ofSize: 11)
-        hint.textColor = .tertiaryLabelColor
-
-        let stack = NSStackView(views: [title, subtitle, server, client, hint])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 14
-        stack.edgeInsets = NSEdgeInsets(top: 28, left: 28, bottom: 24, right: 28)
-        stack.setCustomSpacing(6, after: title)
-        stack.setCustomSpacing(24, after: subtitle)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-
-        let content = window.contentView!
-        content.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: content.topAnchor),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor),
-        ])
-        for view in [server, client] {
-            view.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -56).isActive = true
-        }
-    }
-
-    private func makeButton(title: String, detail: String, action: Selector) -> NSButton {
-        let button = NSButton(title: "\(title)\n\(detail)", target: self, action: action)
-        button.bezelStyle = .rounded
-        button.font = .systemFont(ofSize: 13)
-        button.setButtonType(.momentaryPushIn)
-        button.wantsLayer = true
-        button.heightAnchor.constraint(equalToConstant: 64).isActive = true
-        return button
-    }
-
-    @objc private func pickServer() { onPick(.server) }
-    @objc private func pickClient() { onPick(.client) }
 }
