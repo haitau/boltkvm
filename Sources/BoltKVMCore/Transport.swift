@@ -313,8 +313,11 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
     private let isClient: Bool
     private let sendQueues: [StreamClass: DispatchQueue]   // 每流串行发送管道
     private let cipherLock = NSLock()
-    private var sendCiphers: [StreamClass: SessionCipher] = [:]
-    private var recvCiphers: [StreamClass: SessionCipher] = [:]
+    /// T3：QUIC 底层强制跑在 TLS 1.3 上，不再叠加每帧应用层 ChaChaPoly/AES-GCM
+    /// 双重加密。这里保留认证完成门卫：未调用 `setSessionCiphers` 前严格为
+    /// false，调用后置为 true，保证 `SessionPump.requireSession()` 对未认证
+    /// 对端的帧拦截语义与 TCP 一致。
+    private var sessionAuthenticated = false
     private let streamLock = NSLock()
     private var streams: [StreamClass: QUIC.Stream<QUICStream>] = [:]
     private var registeredLanes: Set<StreamClass> = []
@@ -343,25 +346,21 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
         sendQueues = queues
     }
 
-    // MARK: ciphers
+    // MARK: ciphers (TLS 1.3 single-layer encryption gate)
 
     var hasSessionCipher: Bool {
-        // 四路的 recv 子密钥都装好了才算（与 TCPConnection 的双向判定对应）。
+        // 未完成应用层 PSK 认证前严格为 false；完成后为 true（链路加密由
+        // QUIC 强制 TLS 1.3 承担，避免应用层重复 AEAD 双重加密）。
         cipherLock.lock(); defer { cipherLock.unlock() }
-        return StreamClass.allCases.allSatisfy { sendCiphers[$0] != nil && recvCiphers[$0] != nil }
+        return sessionAuthenticated
     }
 
-    /// 一次性安装（与 TCPConnection.setSessionCiphers 同协议点：authOk 之后）。
-    /// 客户端发送用 c2s、服务端用 s2c，两端派生规则对称，各流密钥一致。
+    /// 一次性安装会话认证状态（与 TCPConnection.setSessionCiphers 同协议点：
+    /// authOk 之后）。QUIC 底层已强制启用 TLS 1.3，这里不再做每帧应用层二次
+    /// 加密，仅确立认证门卫。
     func setSessionCiphers(send: SessionCipher?, recv: SessionCipher?) {
-        guard let send, let recv, let sendRaw = send.rawKey, let recvRaw = recv.rawKey else { return }
         cipherLock.lock()
-        for cls in StreamClass.allCases {
-            sendCiphers[cls] = SessionCipher(key: deriveStreamKeys(
-                sessionKey: sendRaw, streamClass: cls, infoSuffix: isClient ? "c2s" : "s2c"))
-            recvCiphers[cls] = SessionCipher(key: deriveStreamKeys(
-                sessionKey: recvRaw, streamClass: cls, infoSuffix: isClient ? "s2c" : "c2s"))
-        }
+        sessionAuthenticated = (send != nil && recv != nil)
         cipherLock.unlock()
     }
 
@@ -381,7 +380,7 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
             try submit(on: .control, headerData: frame, body: Data())
             return
         }
-        let body = frame.subdata(in: HEADER_SIZE..<frame.count)
+        let body = frame.dropFirst(HEADER_SIZE)
         try submit(on: StreamClass.streamClass(for: head.type),
                    headerData: PacketHeader(type: head.type, flags: head.flags,
                                             ptsMicros: head.ptsMicros,
@@ -389,40 +388,33 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
                    body: body)
     }
 
-    /// 提交一帧（header + ciphertext + tag 分片提交）。取 sendCiphers[cls]、
-    /// seal 与流上写入全在本流的串行 queue.sync 内完成：「取 nonce → 加密 →
-    /// 发出」严格原子串行——并发写同一流时后 seal 的帧不可能先上线（nonce
-    /// 乱序会让对端解密失败断连；T2 反向验证即用并发 .control 测试钉住），
-    /// 与 TCPConnection 的「seal 与写同锁」语义一致；bulk 打满时自然形成背压
-    /// （超时由 idleTimeout 30 s 兜底）。
+    /// 提交一帧（T3：TLS 1.3 单层加密，不再叠加应用层 seal 与整帧拷贝）。
+    /// 同流所有写入在本流的串行 queue.sync 内按序发出，保持流内严格有序；
+    /// 载荷超过 `sendChunkBytes`（256 KiB）时以零拷贝切片分块发送。
     private func submit(on cls: StreamClass, headerData: Data, body: Data) throws {
         guard let queue = sendQueues[cls] else { throw POSIXError(.EBADF) }
         nonisolated(unsafe) var thrown: Error?
         let sem = DispatchSemaphore(value: 0)
         queue.sync {
-            cipherLock.lock()
-            let cipher = sendCiphers[cls]
-            cipherLock.unlock()
-            let (sealedHeader, sealedBody, sealedTag) =
-                cipher.map { $0.seal(header: headerData, body: body) } ?? (headerData, body, Data())
-            // ChaChaPoly.SealedBox.ciphertext 是 combined 的切片（startIndex=12）：
-            // 分片 subdata 用绝对索引，必须先 Data(...) 拷贝重定基，否则 slice 上
-            // 0..<count 直接越界崩溃（2026-12-07 实测）。
-            let headData = Data(sealedHeader), bodyData = Data(sealedBody), tagData = Data(sealedTag)
             streamLock.lock()
             let s = streams[cls]
             streamLock.unlock()
             let task = Task {
                 do {
                     guard let s else { throw POSIXError(.EBADF) }
-                    try await s.send(headData)
-                    var offset = 0
-                    while offset < bodyData.count {
-                        let end = min(offset + Self.sendChunkBytes, bodyData.count)
-                        try await s.send(bodyData.subdata(in: offset..<end))
-                        offset = end
+                    try await s.send(headerData)
+                    let base = body.startIndex
+                    let total = body.count
+                    if total > 0 && total <= Self.sendChunkBytes {
+                        try await s.send(body)
+                    } else {
+                        var offset = 0
+                        while offset < total {
+                            let end = min(offset + Self.sendChunkBytes, total)
+                            try await s.send(body[(base + offset)..<(base + end)])
+                            offset = end
+                        }
                     }
-                    if !tagData.isEmpty { try await s.send(tagData) }
                 } catch { thrown = normalizeTransportError(error) }
                 sem.signal()
             }
@@ -531,42 +523,49 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
 
     // MARK: 入站流读取
 
-    /// 从缓冲头剥出一个完整帧。payloadLength 已含 16B 认证 tag（与
-    /// TCPConnection.recvFrame 一致——多加 16 会让读端永远等不到帧尾）；
-    /// 不完整返回 nil，超上限抛 EBADMSG。
-    private static func popFrame(_ carry: inout Data) throws -> (header: PacketHeader, headerData: Data, body: Data)? {
-        guard carry.count >= HEADER_SIZE,
-              let head = PacketHeader.decode(carry.prefix(HEADER_SIZE)) else { return nil }
+    /// 从缓冲游标位置剥出一个完整帧（T3：读写游标替代每帧 O(N) 拷贝）。
+    /// 不完整返回 nil；坏魔数/版本或超 `maxPayload` 抛 `EBADMSG`。
+    /// 当 `readOffset` 到达末尾或累计已消费 >= 64 KiB 且超过缓冲一半时才
+    /// 一次性紧缩，避免高频小包/连续视频帧反复搬移尾部。
+    internal static func popFrame(_ carry: inout Data, readOffset: inout Int) throws -> (header: PacketHeader, body: Data)? {
+        let available = carry.count - readOffset
+        guard available >= HEADER_SIZE else { return nil }
+        let base = carry.startIndex + readOffset
+        guard let head = PacketHeader.decode(carry[base..<(base + HEADER_SIZE)]) else {
+            throw POSIXError(.EBADMSG)
+        }
         let bodyLen = Int(head.payloadLength)
         guard head.payloadLength <= UInt32(TCPConnection.maxPayload) else { throw POSIXError(.EBADMSG) }
-        guard carry.count >= HEADER_SIZE + bodyLen else { return nil }
-        // dropFirst/prefix + Data(...) 重定基：carry 会一直 removeSubrange，
-        // 绝对索引迟早踩 slice 陷阱。
-        let hd = Data(carry.prefix(HEADER_SIZE))
-        let body = Data(carry.dropFirst(HEADER_SIZE).prefix(bodyLen))
-        carry = Data(carry.dropFirst(HEADER_SIZE + bodyLen))
-        return (head, hd, body)
+        let frameLen = HEADER_SIZE + bodyLen
+        guard available >= frameLen else { return nil }
+        let body = Data(carry[(base + HEADER_SIZE)..<(base + frameLen)])
+        readOffset += frameLen
+        if readOffset == carry.count {
+            carry.removeAll(keepingCapacity: true)
+            readOffset = 0
+        } else if readOffset >= 65_536 && readOffset * 2 >= carry.count {
+            carry.removeSubrange(carry.startIndex..<(carry.startIndex + readOffset))
+            readOffset = 0
+        }
+        return (head, body)
     }
 
-    /// 帧解密：加密帧必须已装 recv 子密钥；装了密钥之后来的明文帧是协议
-    /// 错误——与 TCPConnection.recvFrame 的判定一致。
-    private func decrypt(_ head: PacketHeader, _ hd: Data, _ body: Data, cls: StreamClass) throws -> Data {
-        cipherLock.lock()
-        let cipher = recvCiphers[cls]
-        cipherLock.unlock()
+    /// T3 帧校验：QUIC 链路已由强制 TLS 1.3 加密，不再做应用层二次解密。
+    /// 若跨版本对端发来带 `FLAG_ENCRYPTED` 的帧，明确以 `EPROTO` 拒收，
+    /// 绝不静默把密文当明文交上层。
+    private func verifyIncomingFrame(_ head: PacketHeader, _ body: Data) throws -> Data {
         if head.flags & FLAG_ENCRYPTED != 0 {
-            guard let cipher else { throw POSIXError(.EPROTO) }
-            return try cipher.open(header: hd, body: body)
+            throw POSIXError(.EPROTO)
         }
-        guard cipher == nil else { throw POSIXError(.EPROTO) }
         return body
     }
 
-    /// 一条入站流的读取循环：按帧长重组、解密、派发进归并队列。流内顺序
+    /// 一条入站流的读取循环：按帧长重组、校验、派发进归并队列。流内顺序
     /// 保持；跨流到达顺序即归并顺序。FIN 前压着的整帧照常交付（与 TCP 一致）。
     private func pumpStream(_ stream: QUIC.Stream<QUICStream>, cls: StreamClass) {
         let task = Task { [weak self] in
             var carry = Data()
+            var readOffset = 0
             do {
                 while true {
                     let (chunk, meta): (Data, QUICStream.Metadata)
@@ -579,8 +578,8 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
                         throw e
                     }
                     carry.append(chunk)
-                    while let (head, hd, body) = try Self.popFrame(&carry) {
-                        guard let plain = try self?.decrypt(head, hd, body, cls: cls) else { return }
+                    while let (head, body) = try Self.popFrame(&carry, readOffset: &readOffset) {
+                        guard let plain = try self?.verifyIncomingFrame(head, body) else { return }
                         self?.pushMerged(cls: cls, header: head, payload: plain)
                     }
                     if meta.endOfStream { break }
@@ -704,6 +703,9 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
         }
         engine.negotiatedTLSVersion =
             sec_protocol_metadata_get_negotiated_tls_protocol_version(conn.securityProtocolMetadata).rawValue
+        guard engine.negotiatedTLSVersion == 0x0304 else {
+            throw QUICTransportError.streamSetupFailed("TLS 1.3 required, got 0x\(String(engine.negotiatedTLSVersion, radix: 16))")
+        }
         // 四条流：control → audio → video → bulk，各带 1 字节等级标签。
         // 客户端建流只有 macOS 26+ 绑定这一条路（T8 结论）。
         for cls in StreamClass.allCases {

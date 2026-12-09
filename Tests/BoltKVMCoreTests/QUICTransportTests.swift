@@ -1076,4 +1076,63 @@ final class QUICTransportTests: XCTestCase {
         XCTAssertTrue(transport.hasSessionCipher)
         XCTAssertNil(connector.clipboard, "shareClipboard == false 不得建 ClipboardSync")
     }
+
+    // MARK: - T3 TLS 1.3 single-layer crypto gate & popFrame cursor buffer
+
+    func testQUICEngineAuthGateAndPopFrameCursorBuffer() throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("QUICEngine requires macOS 26+")
+        }
+
+        // 1. Auth gate must be false before setSessionCiphers and true after.
+        let engine = QUICEngine(isClient: true)
+        XCTAssertFalse(engine.hasSessionCipher)
+        let key = SymmetricKey(size: .bits256)
+        engine.setSessionCiphers(send: SessionCipher(key: key), recv: SessionCipher(key: key))
+        XCTAssertTrue(engine.hasSessionCipher)
+        engine.setSessionCiphers(send: nil, recv: nil)
+        XCTAssertFalse(engine.hasSessionCipher)
+
+        // 2. popFrame cursor buffer: sticky frames, split frames, compaction (>64KiB), 100 mixed frames.
+        var wire = Data()
+        var expected: [(pts: Int64, body: Data)] = []
+        for i in 0..<100 {
+            let size = (i % 5 == 0) ? 4096 : (i * 19 % 512)
+            let body = Data((0..<size).map { UInt8(($0 &+ i) & 0xFF) })
+            expected.append((Int64(i), body))
+            wire.append(packet(type: .frame, flags: 0, ptsMicros: Int64(i), payload: body))
+        }
+
+        // Feed in irregular chunks (7 bytes, 13 bytes, 1024 bytes...) to exercise half-frames & sticky frames.
+        var carry = Data()
+        var readOffset = 0
+        var decoded: [(pts: Int64, body: Data)] = []
+        var cursor = 0
+        let stepPattern = [7, 13, 3, 19, 1024, 333, 65537, 11]
+        var stepIdx = 0
+        while cursor < wire.count {
+            let step = min(stepPattern[stepIdx % stepPattern.count], wire.count - cursor)
+            stepIdx += 1
+            carry.append(wire[cursor..<(cursor + step)])
+            cursor += step
+            while let popped = try QUICEngine.popFrame(&carry, readOffset: &readOffset) {
+                decoded.append((popped.header.ptsMicros, popped.body))
+            }
+        }
+        XCTAssertEqual(decoded.count, expected.count)
+        for (a, b) in zip(decoded, expected) {
+            XCTAssertEqual(a.pts, b.pts)
+            XCTAssertEqual(a.body, b.body)
+        }
+        XCTAssertTrue(carry.isEmpty)
+        XCTAssertEqual(readOffset, 0)
+
+        // 3. Oversized payload (> maxPayload) must throw EBADMSG.
+        var badCarry = PacketHeader(type: .frame, flags: 0, ptsMicros: 0,
+                                    payloadLength: UInt32(TCPConnection.maxPayload + 1)).encode()
+        var badOffset = 0
+        XCTAssertThrowsError(try QUICEngine.popFrame(&badCarry, readOffset: &badOffset)) { err in
+            XCTAssertEqual((err as? POSIXError)?.code, .EBADMSG)
+        }
+    }
 }
