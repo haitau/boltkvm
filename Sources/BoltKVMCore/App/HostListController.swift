@@ -307,7 +307,12 @@ struct HostListView: View {
                         rowView(row)
                             .tag(row.id)
                             .contentShape(Rectangle())
-                            .onTapGesture(count: 2) { model.connectSelected() }
+                            // 双击直连必须走 simultaneousGesture：onTapGesture
+                            // 与 List 的选中手势互斥，单击选中从此失效（R1 交互
+                            // 契约：单击选中、双击直连、回车连接）。
+                            .simultaneousGesture(TapGesture(count: 2).onEnded {
+                                model.connectSelected()
+                            })
                     }
                 }
                 .listStyle(.inset)
