@@ -166,4 +166,35 @@ final class CryptoTests: XCTestCase {
             XCTAssertEqual(openedS2C, Data([UInt8(i), 1]))
         }
     }
+
+    /// T1 zero-copy slice regression: `SessionCipher.open` must accept `Data`
+    /// slices with `startIndex != 0` directly without out-of-bounds traps, and
+    /// still reject tampered ciphertext or AAD headers.
+    func testOpenAcceptsNonZeroStartIndexSliceAndRejectsTampering() throws {
+        let keys = deriveSessionKeys(psk: psk, nonce: nonce)
+        let sender = SessionCipher(key: keys.c2s)
+        let receiver = SessionCipher(key: keys.c2s)
+
+        let payload = Data((0..<4096).map { UInt8(truncatingIfNeeded: $0 &* 13 &+ 5) })
+        let sealed = sender.seal(packet(type: .frame, flags: 1, ptsMicros: 99, payload: payload))
+        // `sealed.dropFirst(HEADER_SIZE)` is a Data slice with startIndex == 20.
+        let bodySlice = sealed.dropFirst(HEADER_SIZE)
+        XCTAssertEqual(bodySlice.startIndex, HEADER_SIZE)
+        let opened = try receiver.open(header: Data(sealed.prefix(HEADER_SIZE)), body: bodySlice)
+        XCTAssertEqual(opened, payload)
+
+        // Tamper 1 byte in ciphertext slice -> must reject.
+        var badCipher = sealed
+        badCipher[HEADER_SIZE + 10] ^= 0x80
+        let receiver2 = SessionCipher(key: keys.c2s)
+        XCTAssertThrowsError(try receiver2.open(header: Data(badCipher.prefix(HEADER_SIZE)),
+                                                body: badCipher.dropFirst(HEADER_SIZE)))
+
+        // Tamper 1 byte in AAD header -> must reject.
+        var badHeader = sealed
+        badHeader[5] = PacketType.input.rawValue
+        let receiver3 = SessionCipher(key: keys.c2s)
+        XCTAssertThrowsError(try receiver3.open(header: Data(badHeader.prefix(HEADER_SIZE)),
+                                                body: badHeader.dropFirst(HEADER_SIZE)))
+    }
 }

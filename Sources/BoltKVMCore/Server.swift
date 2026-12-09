@@ -1398,14 +1398,40 @@ final class Server: NSObject, SCStreamOutput {
             }
             if let dataBuffer = CMSampleBufferGetDataBuffer(sbuf) {
                 length = CMBlockBufferGetDataLength(dataBuffer)
-                var copy = Data(count: length)
-                let copyStatus = copy.withUnsafeMutableBytes { raw -> OSStatus in
-                    guard let base = raw.baseAddress else { return -1 }
-                    return CMBlockBufferCopyDataBytes(dataBuffer, atOffset: 0, dataLength: length, destination: base)
-                }
-                if copyStatus == noErr {
-                    data = copy
+                if length == 0 {
+                    data = Data()
                     dataOK = true
+                } else {
+                    // T1 zero-copy: when VideoToolbox hands us a contiguous
+                    // compressed CMBlockBuffer, wrap its pointer directly and
+                    // keep `dataBuffer` alive via Data's custom deallocator
+                    // until `sendQueue` finishes transmitting it. Non-contiguous
+                    // buffers fall back to CMBlockBufferCopyDataBytes.
+                    var ptr: UnsafeMutablePointer<CChar>?
+                    var lenAtOffset = 0
+                    if CMBlockBufferIsRangeContiguous(dataBuffer, atOffset: 0, length: length),
+                       CMBlockBufferGetDataPointer(dataBuffer, atOffset: 0,
+                                                   lengthAtOffsetOut: &lenAtOffset,
+                                                   totalLengthOut: nil,
+                                                   dataPointerOut: &ptr) == noErr,
+                       lenAtOffset >= length, let ptr {
+                        data = Data(bytesNoCopy: UnsafeMutableRawPointer(ptr),
+                                    count: length,
+                                    deallocator: .custom { _, _ in
+                                        _ = dataBuffer
+                                    })
+                        dataOK = true
+                    } else {
+                        var copy = Data(count: length)
+                        let copyStatus = copy.withUnsafeMutableBytes { raw -> OSStatus in
+                            guard let base = raw.baseAddress else { return -1 }
+                            return CMBlockBufferCopyDataBytes(dataBuffer, atOffset: 0, dataLength: length, destination: base)
+                        }
+                        if copyStatus == noErr {
+                            data = copy
+                            dataOK = true
+                        }
+                    }
                 }
             }
             let attachments = CMSampleBufferGetSampleAttachmentsArray(sbuf, createIfNecessary: false) as? [[CFString: Any]]

@@ -487,4 +487,48 @@ final class TransportSafetyTests: XCTestCase {
         sender.close()
         receiver.close()
     }
+
+    /// T1 writev regression: multi-part scatter-gather writes with empty parts
+    /// and a large encrypted payload (> socket buffer, forcing partial writev
+    /// iterations across iovec boundaries) must round-trip byte-for-byte.
+    func testWritevLargeEncryptedPayloadAndEmptyPartsRoundTrip() throws {
+        let (sender, receiver) = makePair()
+        let key = SymmetricKey(size: .bits256)
+        sender.setSessionCiphers(send: SessionCipher(key: key), recv: nil)
+        receiver.setSessionCiphers(send: nil, recv: SessionCipher(key: key))
+
+        // 2 MB payload exceeds AF_UNIX socket buffer so writev must handle
+        // multiple partial writes across header/ciphertext/tag iovecs.
+        let large = Data((0..<(2 << 20)).map { UInt8(truncatingIfNeeded: ($0 &* 37) ^ ($0 >> 7)) })
+        let empty = Data()
+
+        let done = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var received: [Data] = []
+        nonisolated(unsafe) var readErr: Error?
+        DispatchQueue.global().async {
+            do {
+                let (_, b1) = try receiver.recvFrame()
+                let (_, b2) = try receiver.recvFrame()
+                received = [b1, b2]
+            } catch {
+                readErr = error
+            }
+            done.signal()
+        }
+
+        try sender.send(header: PacketHeader(type: .frame, flags: 1, ptsMicros: 100,
+                                             payloadLength: UInt32(large.count)),
+                        payload: large)
+        try sender.send(header: PacketHeader(type: .heartbeat, flags: 0, ptsMicros: 101,
+                                             payloadLength: 0),
+                        payload: empty)
+
+        XCTAssertEqual(done.wait(timeout: .now() + 15), .success, "reader timed out on large writev")
+        XCTAssertNil(readErr, "reader failed: \(String(describing: readErr))")
+        XCTAssertEqual(received.count, 2)
+        XCTAssertEqual(received[0], large)
+        XCTAssertEqual(received[1], empty)
+        sender.close()
+        receiver.close()
+    }
 }

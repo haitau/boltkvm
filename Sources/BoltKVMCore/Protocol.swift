@@ -623,12 +623,13 @@ final class SessionCipher {
         defer { lock.unlock() }
         guard frame.count >= HEADER_SIZE else { return frame }
         var header = Data(frame.prefix(HEADER_SIZE))
-        let body = Data(frame.dropFirst(HEADER_SIZE))
+        let body = frame.dropFirst(HEADER_SIZE)
         header[6] |= FLAG_ENCRYPTED
         let newLength = UInt32(body.count + 16)
         header.replaceSubrange(8..<12, with: withUnsafeBytes(of: newLength.bigEndian) { Data($0) })
         let sealed = try! ChaChaPoly.seal(body, using: key, nonce: nextNonce(), authenticating: header)
-        var out = header
+        var out = Data(capacity: HEADER_SIZE + sealed.ciphertext.count + 16)
+        out.append(header)
         out.append(sealed.ciphertext)
         out.append(sealed.tag)
         return out
@@ -664,8 +665,11 @@ final class SessionCipher {
         lock.lock()
         defer { lock.unlock() }
         guard body.count >= 16 else { throw POSIXError(.EBADMSG) }
-        let ct = Data(body.dropLast(16))
-        let tag = Data(body.suffix(16))
+        // T1 zero-copy: pass Data slices directly as DataProtocol rather than
+        // copying the entire ciphertext via `Data(body.dropLast(16))`. Safe
+        // for slices with arbitrary `startIndex != 0`.
+        let ct = body.dropLast(16)
+        let tag = body.suffix(16)
         let box = try ChaChaPoly.SealedBox(nonce: nextNonce(), ciphertext: ct, tag: tag)
         return try ChaChaPoly.open(box, using: key, authenticating: header)
     }
@@ -804,19 +808,69 @@ final class TCPConnection: @unchecked Sendable {
         }
     }
 
-    /// Writes every part in order under one `sendLock` hold. On a stream
-    /// socket this is byte-identical to sending the concatenation, and it
-    /// never builds that concatenation: the frame leaves straight from the
-    /// buffers that already hold the header, the ciphertext and the tag.
-    private func sendParts(_ parts: [Data]) throws {
-        for part in parts {
-            try part.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-                guard let base = raw.baseAddress else { return }
-                var sent = 0
+    /// Reusable ciphertext receive buffer for encrypted `recvFrame()` calls
+    /// (single-reader TCP stream). Never handed directly to callers: decrypted
+    /// plaintext is returned as a fresh `Data` owned by the caller.
+    private var recvCipherBuf = Data()
+
+    /// Pins up to 16 non-empty `Data` parts simultaneously as `iovec` entries
+    /// and invokes `body` while all raw pointers remain valid.
+    private func withPinnedIOVecs(_ parts: ArraySlice<Data>, accumulated: inout [iovec],
+                                  _ body: ([iovec]) throws -> Void) throws {
+        guard let first = parts.first else {
+            try body(accumulated)
+            return
+        }
+        let rest = parts.dropFirst()
+        if first.isEmpty {
+            try withPinnedIOVecs(rest, accumulated: &accumulated, body)
+            return
+        }
+        try first.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            if let base = raw.baseAddress, raw.count > 0 {
+                accumulated.append(iovec(iov_base: UnsafeMutableRawPointer(mutating: base),
+                                         iov_len: raw.count))
+            }
+            try withPinnedIOVecs(rest, accumulated: &accumulated, body)
+        }
+    }
+
+    /// Writes every part in order under one `sendLock` hold using `writev(2)`
+    /// scatter-gather I/O so `[header, ciphertext, tag]` leaves in a single
+    /// syscall without materialising a concatenated buffer.
+    internal func sendParts(_ parts: [Data]) throws {
+        let nonEmpty = parts.filter { !$0.isEmpty }
+        guard !nonEmpty.isEmpty else { return }
+        let batchLimit = 16
+        var offset = 0
+        while offset < nonEmpty.count {
+            let end = min(offset + batchLimit, nonEmpty.count)
+            var pinned: [iovec] = []
+            pinned.reserveCapacity(end - offset)
+            try withPinnedIOVecs(nonEmpty[offset..<end], accumulated: &pinned) { initial in
+                var iovs = initial
+                var idx = 0
                 var stalls = 0
-                while sent < raw.count {
-                    let n = Darwin.send(fd, base.advanced(by: sent), raw.count - sent, 0)
-                    if n > 0 { sent += n; stalls = 0; continue }
+                while idx < iovs.count {
+                    let count = Int32(iovs.count - idx)
+                    let n = iovs.withUnsafeMutableBufferPointer { buf -> Int in
+                        Darwin.writev(fd, buf.baseAddress!.advanced(by: idx), count)
+                    }
+                    if n > 0 {
+                        stalls = 0
+                        var left = n
+                        while idx < iovs.count && left > 0 {
+                            if left >= iovs[idx].iov_len {
+                                left -= iovs[idx].iov_len
+                                idx += 1
+                            } else {
+                                iovs[idx].iov_base = iovs[idx].iov_base.advanced(by: left)
+                                iovs[idx].iov_len -= left
+                                left = 0
+                            }
+                        }
+                        continue
+                    }
                     if n < 0 && errno == EINTR { continue }
                     if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
                         // SO_SNDTIMEO fired: the peer is not draining. Give it one
@@ -828,6 +882,7 @@ final class TCPConnection: @unchecked Sendable {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
             }
+            offset = end
         }
     }
 
@@ -851,10 +906,10 @@ final class TCPConnection: @unchecked Sendable {
         }
     }
 
-    func recvExact(_ count: Int) throws -> Data {
+    private func recvExactInto(_ out: inout Data, count: Int) throws {
         guard beginIO() else { throw POSIXError(.EBADF) }
         defer { endIO() }
-        var out = Data(count: count)
+        if out.count < count { out.count = count }
         var got = 0
         while got < count {
             let n: Int = out.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> Int in
@@ -868,6 +923,11 @@ final class TCPConnection: @unchecked Sendable {
             }
             got += n
         }
+    }
+
+    func recvExact(_ count: Int) throws -> Data {
+        var out = Data(count: count)
+        try recvExactInto(&out, count: count)
         return out
     }
 
@@ -884,11 +944,13 @@ final class TCPConnection: @unchecked Sendable {
         guard head.payloadLength <= UInt32(Self.maxPayload) else {
             throw POSIXError(.EBADMSG)
         }
-        let body = try recvExact(Int(head.payloadLength))
+        let payloadLen = Int(head.payloadLength)
         if head.flags & FLAG_ENCRYPTED != 0 {
             guard let cipher = inCipher else { throw POSIXError(.EPROTO) }
-            return (head, try cipher.open(header: hd, body: body))
+            try recvExactInto(&recvCipherBuf, count: payloadLen)
+            return (head, try cipher.open(header: hd, body: recvCipherBuf.prefix(payloadLen)))
         }
+        let body = try recvExact(payloadLen)
         // Once the session ciphers are in place every frame must be sealed: the
         // flag lives in the clear and is not covered by a MAC on plaintext
         // frames, so accepting one would let anyone on the link inject input or
