@@ -471,4 +471,163 @@ final class CryptoTests: XCTestCase {
                            3 * SessionCipher.aeadChunkSize)
         }
     }
+
+    /// T12 场景 A（新客户端 ↔ 新服务端）：完整握手协商出分片 AEAD 后，
+    /// 一帧非对齐 4.5 MiB（18 分片 → 37 个 writev 部件，超过 16 个 iovec
+    /// 上限，必然跨多轮批次）走池化解密路径，紧跟的小控制帧证明分片
+    /// 计数器与整帧计数器交错不错位。
+    func testChunkedAEADLargeFrameAndInterleavedControlOverSocketpair() throws {
+        var fds: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        let (clientConn, serverConn) = (TCPConnection(fd: fds[0]), TCPConnection(fd: fds[1]))
+        defer { clientConn.close(); serverConn.close() }
+
+        let secretStr = String(repeating: "a", count: 64)
+        let bigPayload = Data((0..<(4 * 1024 * 1024 + 524_288 + 123))
+            .map { UInt8(truncatingIfNeeded: $0) })
+        let smallPayload = Data("heartbeat-after-big-frame".utf8)
+
+        let done = expectation(description: "server auth + frame sends")
+        var serverErr: Error?
+        DispatchQueue.global().async {
+            do {
+                _ = try authenticateServer(conn: serverConn, secret: secretStr)
+                try serverConn.send(header: PacketHeader(type: .frame, flags: 0, ptsMicros: 1,
+                                                         payloadLength: UInt32(bigPayload.count)),
+                                    payload: bigPayload)
+                try serverConn.send(header: PacketHeader(type: .heartbeat, flags: 0, ptsMicros: 2,
+                                                         payloadLength: UInt32(smallPayload.count)),
+                                    payload: smallPayload)
+            } catch { serverErr = error }
+            done.fulfill()
+        }
+        let (chHead, chBody) = try clientConn.recvFrame()
+        XCTAssertEqual(chHead.type, .authChallenge)
+        let derived = try respondToAuthChallenge(conn: clientConn, payload: chBody, secret: secretStr)
+        let (okHead, okBody) = try clientConn.recvFrame()
+        XCTAssertEqual(okHead.type, .authOk)
+        let flags = authOkFlags(okBody)
+        XCTAssertNotEqual(flags & FLAG_SUPPORTS_CHUNKED_AEAD, 0)
+        try enableClientEncryption(conn: clientConn, nonce: derived.transportSalt,
+                                   key: derived.key,
+                                   forwardSecrecy: flags & FLAG_SUPPORTS_KEY_EXCHANGE != 0,
+                                   preferAESGCM: flags & FLAG_SUPPORTS_AES_GCM != 0,
+                                   preferChunkedAEAD: flags & FLAG_SUPPORTS_CHUNKED_AEAD != 0)
+        try clientConn.send(packet(type: .config,
+                                   payload: SessionConfig(width: 1920, height: 1080, quality: 0).encode()))
+        XCTAssertEqual(clientConn.outCipher?.chunkedAEAD, true)
+
+        // 大帧：FLAG_CHUNKED 置位、逐字节一致（AEAD 认证之外再钉内容）。
+        let (bigHead, bigBody) = try clientConn.recvFrame()
+        XCTAssertEqual(bigHead.type, .frame)
+        XCTAssertEqual(bigHead.flags & FLAG_CHUNKED, FLAG_CHUNKED)
+        XCTAssertEqual(bigBody, bigPayload)
+
+        // 紧跟的小控制帧：整帧路径（无 FLAG_CHUNKED），计数器衔接正确。
+        let (smallHead, smallBody) = try clientConn.recvFrame()
+        XCTAssertEqual(smallHead.type, .heartbeat)
+        XCTAssertEqual(smallHead.flags & FLAG_CHUNKED, 0)
+        XCTAssertEqual(smallBody, smallPayload)
+
+        wait(for: [done], timeout: 10)
+        XCTAssertNil(serverErr)
+        // 服务端方向同样协商成功（wait 之后读，避免与握手线程竞争）。
+        XCTAssertEqual(serverConn.outCipher?.chunkedAEAD, true)
+    }
+
+    /// T12 场景 B（旧客户端 0.20.1 口径 ↔ 新服务端）：客户端不认 bit 8，
+    /// 双方 chunkedAEAD 均为 false，>512 KiB 帧仍走整帧路径且线上无
+    /// FLAG_CHUNKED，载荷逐字节一致。
+    func testLegacyClientFallsBackToWholeFrameOverSocketpair() throws {
+        var fds: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        let (clientConn, serverConn) = (TCPConnection(fd: fds[0]), TCPConnection(fd: fds[1]))
+        defer { clientConn.close(); serverConn.close() }
+
+        let secretStr = String(repeating: "a", count: 64)
+        let midPayload = Data((0..<(600 * 1024)).map { UInt8(truncatingIfNeeded: $0 &+ 7) })
+
+        let done = expectation(description: "server auth legacy chunked fallback")
+        var serverErr: Error?
+        DispatchQueue.global().async {
+            do {
+                _ = try authenticateServer(conn: serverConn, secret: secretStr)
+                try serverConn.send(header: PacketHeader(type: .frame, flags: 0, ptsMicros: 1,
+                                                         payloadLength: UInt32(midPayload.count)),
+                                    payload: midPayload)
+            } catch { serverErr = error }
+            done.fulfill()
+        }
+        let (_, chBody) = try clientConn.recvFrame()
+        let derived = try respondToAuthChallenge(conn: clientConn, payload: chBody, secret: secretStr)
+        let (_, okBody) = try clientConn.recvFrame()
+        let flags = authOkFlags(okBody)
+        // 旧客户端口径：对 authOk 广告的 bit 8视而不见，不 offer。
+        try enableClientEncryption(conn: clientConn, nonce: derived.transportSalt,
+                                   key: derived.key,
+                                   forwardSecrecy: flags & FLAG_SUPPORTS_KEY_EXCHANGE != 0,
+                                   preferAESGCM: flags & FLAG_SUPPORTS_AES_GCM != 0,
+                                   preferChunkedAEAD: false)
+        try clientConn.send(packet(type: .config,
+                                   payload: SessionConfig(width: 1920, height: 1080, quality: 0).encode()))
+        XCTAssertEqual(clientConn.outCipher?.chunkedAEAD, false)
+
+        let (head, body) = try clientConn.recvFrame()
+        XCTAssertEqual(head.type, .frame)
+        XCTAssertEqual(head.flags & FLAG_CHUNKED, 0)
+        XCTAssertEqual(body, midPayload)
+
+        wait(for: [done], timeout: 10)
+        XCTAssertNil(serverErr)
+        XCTAssertEqual(serverConn.outCipher?.chunkedAEAD, false)
+    }
+
+    /// T12 场景 C（负向安全护栏）：未协商分片的已加密连接上，对端在线缆
+    /// 上写入带 FLAG_ENCRYPTED|FLAG_CHUNKED 的帧，recvFrame 必须以
+    /// EBADMSG 拒收（分片守卫在解密之前，密钥是否匹配无关紧要）。
+    func testUnnegotiatedChunkedFrameRejectedOverSocketpair() throws {
+        var fds: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        let (clientConn, serverConn) = (TCPConnection(fd: fds[0]), TCPConnection(fd: fds[1]))
+        defer { clientConn.close(); serverConn.close() }
+
+        let secretStr = String(repeating: "a", count: 64)
+        let done = expectation(description: "server auth for negative case")
+        var serverErr: Error?
+        DispatchQueue.global().async {
+            do { _ = try authenticateServer(conn: serverConn, secret: secretStr) }
+            catch { serverErr = error }
+            done.fulfill()
+        }
+        let (_, chBody) = try clientConn.recvFrame()
+        let derived = try respondToAuthChallenge(conn: clientConn, payload: chBody, secret: secretStr)
+        let (_, okBody) = try clientConn.recvFrame()
+        let flags = authOkFlags(okBody)
+        try enableClientEncryption(conn: clientConn, nonce: derived.transportSalt,
+                                   key: derived.key,
+                                   forwardSecrecy: flags & FLAG_SUPPORTS_KEY_EXCHANGE != 0,
+                                   preferAESGCM: flags & FLAG_SUPPORTS_AES_GCM != 0,
+                                   preferChunkedAEAD: false)
+        try clientConn.send(packet(type: .config,
+                                   payload: SessionConfig(width: 1920, height: 1080, quality: 0).encode()))
+        wait(for: [done], timeout: 10)
+        XCTAssertNil(serverErr)
+
+        // 用一把与真实会话无关的密钥构造分片帧，经 sendParts 原样写入
+        // 线缆（绕过会话密封），模拟混淆或恶意的对端。
+        let rogue = SessionCipher(key: SymmetricKey(size: .bits256),
+                                  algorithm: .aesGCM, chunkedAEAD: true)
+        let payload = Data(repeating: 0x33, count: 1024)
+        let plain = PacketHeader(type: .frame, flags: 0, ptsMicros: 0,
+                                 payloadLength: UInt32(payload.count)).encode()
+        let sealed = rogue.sealChunked(header: plain, body: payload)
+        try serverConn.sendParts([sealed.header] + sealed.parts)
+
+        XCTAssertThrowsError(try clientConn.recvFrame()) { error in
+            guard let e = error as? POSIXError else {
+                return XCTFail("expected POSIXError(.EBADMSG), got \(error)")
+            }
+            XCTAssertEqual(e.code, .EBADMSG)
+        }
+    }
 }
