@@ -300,23 +300,30 @@ struct HostListView: View {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List(selection: Binding(
-                    get: { model.selection },
-                    set: { model.selectionDidChange($0) })) {
+                // 选中不走 List(selection:)：macOS SwiftUI List 的选中机制与行
+                // 手势互斥且行为随版本漂移（onTapGesture 与 simultaneousGesture
+                // 两种形态都实测吞掉单击选中，2026-12-09/10）。这里显式接管
+                // 全部交互——单击选中、双击直连，高亮用 listRowBackground 手绘，
+                // model.selection 是唯一事实源。失去的只有 List 内建的方向键
+                // 移动选中（回车连接走 connect 按钮的 defaultAction 不受影响）。
+                List {
                     ForEach(model.rows) { row in
                         rowView(row)
-                            .tag(row.id)
                             .contentShape(Rectangle())
-                            // 双击直连必须走 simultaneousGesture：onTapGesture
-                            // 与 List 的选中手势互斥，单击选中从此失效（R1 交互
-                            // 契约：单击选中、双击直连、回车连接）。
-                            .simultaneousGesture(TapGesture(count: 2).onEnded {
-                                model.connectSelected()
-                            })
+                            .onTapGesture(count: 1) { model.selectionDidChange(row.id) }
+                            .onTapGesture(count: 2) { model.connectSelected() }
+                            .listRowBackground(
+                                RoundedRectangle(cornerRadius: 5)
+                                    .fill(row.id == model.selection
+                                          ? Color(nsColor: .selectedContentBackgroundColor).opacity(0.8)
+                                          : Color.clear)
+                            )
                     }
                 }
                 .listStyle(.inset)
                 .padding(.horizontal, 12)
+                .contentShape(Rectangle())
+                .onTapGesture { model.selectionDidChange(nil) }
             }
             HStack(spacing: 8) {
                 Button { model.addSelected() } label: { Image(systemName: "plus") }
