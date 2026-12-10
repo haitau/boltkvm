@@ -16,6 +16,8 @@ final class ClientController: NSWindowController, NSWindowDelegate {
     /// Connection state, mirrored into the toolbar's trailing label.
     private var stateText = L.t("client.state.idle")
     private var statsText = ""
+    /// 当前会话实际生效的传输层（QUIC / TCP），在状态栏与全屏 HUD 显式可见。
+    private var activeTransport: ClientSession.ActiveTransport?
     /// How much of 1:1 the picture gets, shown in the toolbar ("92%").
     private var scalePercent = 100
     /// Pixel size of the stream, kept so the percentage can be recomputed when
@@ -155,8 +157,14 @@ final class ClientController: NSWindowController, NSWindowDelegate {
         session?.onEnd = { [weak self] in
             guard let self else { return }
             self.stopReportTimer(report: true)
+            self.activeTransport = nil
             self.desktopHidden = false
             self.updateDesktopButton()
+            self.refreshToolbarStatus()
+        }
+        session?.onTransport = { [weak self] transport in
+            guard let self else { return }
+            self.activeTransport = transport
             self.refreshToolbarStatus()
         }
         session?.onFormat = { [weak self] width, height, color in
@@ -709,21 +717,42 @@ final class ClientController: NSWindowController, NSWindowDelegate {
         return measured > 0 ? measured : chromeHeight
     }
 
-    /// `已连接 · 24 fps · 385 Mbps · 92%` lives in the toolbar's trailing edge
+    /// 状态栏拼装纯函数（工具栏与全屏 HUD 共用）：显式包含当前生效传输层
+    /// （QUIC / TCP），禁止 auto 静默降级无感知。
+    static func formatStatusLine(stateText: String,
+                                 transport: ClientSession.ActiveTransport?,
+                                 statsText: String,
+                                 isActive: Bool,
+                                 scalePercent: Int,
+                                 streamColor: ColorMode) -> String {
+        var parts: [String] = []
+        if !stateText.isEmpty { parts.append(stateText) }
+        if isActive, let transport {
+            parts.append(transport.rawValue)
+        }
+        if !statsText.isEmpty { parts.append(statsText) }
+        if isActive, scalePercent < 100 {
+            parts.append("\(scalePercent)%")
+        }
+        if isActive, streamColor == .wide {
+            parts.append("P3")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    /// `已连接 · QUIC · 24 fps · 385 Mbps · 92%` lives in the toolbar's trailing edge
     /// while windowed and in the HUD's status label while fullscreen. The
     /// trailing percentage is the picture scale: 100% is 1:1 (sharp), lower
     /// means the window is smaller than the stream and the image is resampled.
     private var statusLine: String {
-        var parts: [String] = []
-        if !stateText.isEmpty { parts.append(stateText) }
-        if !statsText.isEmpty { parts.append(statsText) }
-        if session?.isActive == true, scalePercent < 100 {
-            parts.append("\(scalePercent)%")
-        }
-        if session?.isActive == true, streamColor == .wide {
-            parts.append("P3")
-        }
-        return parts.joined(separator: " · ")
+        Self.formatStatusLine(
+            stateText: stateText,
+            transport: activeTransport,
+            statsText: statsText,
+            isActive: session?.isActive == true,
+            scalePercent: scalePercent,
+            streamColor: streamColor
+        )
     }
 
     /// 菜单栏「远程」菜单的状态行（AppDelegate 在 menuNeedsUpdate 读取）。

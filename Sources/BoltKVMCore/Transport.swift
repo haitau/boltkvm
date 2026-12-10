@@ -127,10 +127,39 @@ func deriveStreamKeys(sessionKey: SymmetricKey, streamClass: StreamClass,
         outputByteCount: 32)
 }
 
+/// 进程内自签证书缓存（2 天有效期内缓存 24 小时）：服务端重启重试或
+/// 单测多次 `prepareListener` 不必反复拉起两次 openssl 子进程，缩短监听就绪窗口。
+private final class QUICIdentityCache: @unchecked Sendable {
+    static let shared = QUICIdentityCache()
+    private let lock = NSLock()
+    private var cached: (identity: sec_identity_t, expiresAt: Date)?
+
+    func getOrCreate(_ factory: () -> sec_identity_t?) -> sec_identity_t? {
+        let now = Date()
+        lock.lock()
+        if let entry = cached, entry.expiresAt > now {
+            lock.unlock()
+            return entry.identity
+        }
+        lock.unlock()
+        guard let created = factory() else { return nil }
+        lock.lock()
+        cached = (created, now.addingTimeInterval(24 * 3600))
+        lock.unlock()
+        return created
+    }
+}
+
 /// 运行时自签证书（openssl → 临时 PKCS#12 → SecPKCS12Import），用完即删，
 /// 不落盘不入库。TLS 1.3 只管链路加密；机器身份由其上的应用层 PSK 握手仲裁。
 /// 失败返回 nil，调用方降级（auto 回 TCP，quic 报错退出）。
 func makeQUICIdentity() -> sec_identity_t? {
+    QUICIdentityCache.shared.getOrCreate {
+        makeFreshQUICIdentity()
+    }
+}
+
+private func makeFreshQUICIdentity() -> sec_identity_t? {
     let openssl = ["/usr/bin/openssl", "/opt/homebrew/bin/openssl", "/usr/local/bin/openssl"]
         .first { FileManager.default.isExecutableFile(atPath: $0) }
     guard let openssl else {
@@ -196,9 +225,9 @@ var quicTransportAvailable: Bool {
     return false
 }
 
-enum QUICTransportError: Error, CustomStringConvertible {
+enum QUICTransportError: Error, LocalizedError, CustomStringConvertible {
     case unavailable           // macOS < 26 或引擎未装配
-    case handshakeTimeout
+    case handshakeTimeout(detail: String? = nil)
     case streamSetupFailed(String)
     case identityUnavailable
 
@@ -206,11 +235,17 @@ enum QUICTransportError: Error, CustomStringConvertible {
         switch self {
         case .unavailable:
             return "QUIC transport requires macOS 26+ (classic NWProtocolQUIC has no client-stream API)"
-        case .handshakeTimeout: return "QUIC handshake timed out"
+        case .handshakeTimeout(let detail):
+            if let detail, !detail.isEmpty {
+                return "QUIC handshake timed out (\(detail))"
+            }
+            return "QUIC handshake timed out"
         case .streamSetupFailed(let why): return "QUIC stream setup failed: \(why)"
         case .identityUnavailable: return "QUIC self-signed identity could not be created"
         }
     }
+
+    var errorDescription: String? { description }
 }
 
 /// NWError / NSError(POSIX domain) → POSIXError，QUIC 路径与 TCP 路径的失败
@@ -264,14 +299,26 @@ final class QUICTransport: SessionTransport, @unchecked Sendable {
 
     typealias Handle = any QUICListenerHandle
 
-    /// 客户端发起：连一条 QUIC 连接，开满四条流并打上等级标签。失败（对端
+    /// 异步客户端建连：纯 async/await，零 DispatchSemaphore 阻塞。
+    static func connectAsync(host: String, port: UInt16, timeoutSeconds: Double = 6) async throws -> QUICTransport {
+        guard #available(macOS 26.0, *) else { throw QUICTransportError.unavailable }
+        do {
+            let made = try await QUICEngine.connectAsClient(host: host, port: port, timeoutSeconds: timeoutSeconds)
+            return QUICTransport(engine: made)
+        } catch {
+            throw normalizeTransportError(error)
+        }
+    }
+
+    /// 客户端发起（供非 Swift 协作线程池的同步调用方使用，如 CLI / 专用会话
+    /// 线程 / 单测）：连一条 QUIC 连接，开满四条流并打上等级标签。失败（对端
     /// 不是 QUIC / 端口不通 / 握手超时）直接抛错；auto 语义由调用方降级到 TCP。
     static func connect(host: String, port: UInt16, timeoutSeconds: Double = 6) throws -> QUICTransport {
         guard #available(macOS 26.0, *) else { throw QUICTransportError.unavailable }
         let sem = DispatchSemaphore(value: 0)
         nonisolated(unsafe) var made: (any SessionTransport)?
         nonisolated(unsafe) var thrown: Error?
-        Task {
+        Task.detached(priority: .userInitiated) {
             do {
                 made = try await QUICEngine.connectAsClient(host: host, port: port, timeoutSeconds: timeoutSeconds)
             } catch {
@@ -309,9 +356,99 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
     /// 稳定（docs/reports/2026-12-07-m3-spikes.md 偏差记录 5）。
     static let sendChunkBytes = 256 * 1024
 
+    /// 每条流的入站有界容量上限：慢消费者只反压对应单流（借 QUIC 单流流控），
+    /// 绝不阻塞其他流（如 control 心跳/输入）也不允许内存无界堆积。
+    struct LaneLimits: Sendable {
+        let maxFrames: Int
+        let maxBytes: Int
+    }
+
+    static let defaultLaneLimits: [StreamClass: LaneLimits] = [
+        .control: LaneLimits(maxFrames: 256, maxBytes: 4 << 20),
+        .audio:   LaneLimits(maxFrames: 128, maxBytes: 4 << 20),
+        .video:   LaneLimits(maxFrames: 16,  maxBytes: 96 << 20),
+        .bulk:    LaneLimits(maxFrames: 64,  maxBytes: 32 << 20),
+    ]
+
+    /// 单测观测钩子：除常规 stderr `log(...)` 外，同步回调一份结构化 QUIC 诊断日志。
+    private static let logObserverLock = NSLock()
+    private nonisolated(unsafe) static var _diagnosticLogObserver: ((String) -> Void)?
+    internal static var diagnosticLogObserver: ((String) -> Void)? {
+        get {
+            logObserverLock.lock(); defer { logObserverLock.unlock() }
+            return _diagnosticLogObserver
+        }
+        set {
+            logObserverLock.lock()
+            _diagnosticLogObserver = newValue
+            logObserverLock.unlock()
+        }
+    }
+
+    internal static func logDiagnostic(_ message: String) {
+        log(message)
+        logObserverLock.lock()
+        let observer = _diagnosticLogObserver
+        logObserverLock.unlock()
+        observer?(message)
+    }
+
+    /// 格式化底层错误（保留 NWError 分支、错误域、错误码与描述），禁止静默丢弃上下文。
+    internal static func describeError(_ error: Error) -> String {
+        if let nw = error as? NWError {
+            switch nw {
+            case .posix(let code):
+                let msg = String(cString: strerror(code.rawValue))
+                return "NWError.posix(\(code.rawValue) \(msg))"
+            case .dns(let code):
+                return "NWError.dns(\(code))"
+            case .tls(let status):
+                return "NWError.tls(OSStatus=\(status))"
+            default:
+                return "NWError(\(nw))"
+            }
+        }
+        let ns = error as NSError
+        return "domain=\(ns.domain) code=\(ns.code) desc=\(ns.localizedDescription)"
+    }
+
+    /// `.waiting(err)` 中属于对端明确不可达/端口无监听的错误：立刻失败，不再干等超时。
+    internal static func isTerminalWaitingError(_ error: NWError) -> Bool {
+        switch error {
+        case .posix(let code):
+            return code == .ECONNREFUSED
+        case .dns:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private final class SendRequest: @unchecked Sendable {
+        let headerData: Data
+        let body: Data
+        private let onComplete: @Sendable (Error?) -> Void
+        private let lock = NSLock()
+        private var finished = false
+
+        init(headerData: Data, body: Data, onComplete: @escaping @Sendable (Error?) -> Void) {
+            self.headerData = headerData
+            self.body = body
+            self.onComplete = onComplete
+        }
+
+        func finish(_ error: Error?) {
+            lock.lock()
+            guard !finished else { lock.unlock(); return }
+            finished = true
+            lock.unlock()
+            onComplete(error)
+        }
+    }
+
     var tcpConnection: TCPConnection? { nil }   // QUIC 会话没有底层 TCP 连接
     private let isClient: Bool
-    private let sendQueues: [StreamClass: DispatchQueue]   // 每流串行发送管道
+    private let laneLimits: [StreamClass: LaneLimits]
     private let cipherLock = NSLock()
     /// T3：QUIC 底层强制跑在 TLS 1.3 上，不再叠加每帧应用层 ChaChaPoly/AES-GCM
     /// 双重加密。这里保留认证完成门卫：未调用 `setSessionCiphers` 前严格为
@@ -320,13 +457,19 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
     private var sessionAuthenticated = false
     private let streamLock = NSLock()
     private var streams: [StreamClass: QUIC.Stream<QUICStream>] = [:]
+    private var sendContinuations: [StreamClass: AsyncStream<SendRequest>.Continuation] = [:]
+    private var pendingSends: [StreamClass: [SendRequest]] = [:]
+    private var writerTasks: [Task<Void, Never>] = []
     private var registeredLanes: Set<StreamClass> = []
     // 归并入站队列：服务端/握手按到达顺序消费，客户端多流按等级过滤，不并存。
-    // NSCondition 一把锁兼护队列状态并挂条件等待：帧到达/EOF/错误即
-    // broadcast()，等待方各自按「本等级有帧或已结束」谓词复查——跨流错唤醒
-    // 不再空睡（T2：旧单信号量实现里错唤醒最高空等 1,000 ms）。
+    // NSCondition 一把锁兼护队列状态、每流有界配额并挂条件等待：帧到达/EOF/错误即
+    // broadcast()，等待方各自按「本等级有帧或已结束」谓词复查；入站满载时经
+    // `spaceWaiters` 挂起 async 续体（不阻塞 Swift 协作线程池）。
     private let mergedCondition = NSCondition()
     private var mergedQueue: [(streamClass: StreamClass, header: PacketHeader, payload: Data)] = []
+    private var queuedFrames: [StreamClass: Int] = [:]
+    private var queuedBytes: [StreamClass: Int] = [:]
+    private var spaceWaiters: [StreamClass: [CheckedContinuation<Void, Never>]] = [:]
     private var mergedEOF = false
     private var mergedError: Error?
     private let stateLock = NSLock()
@@ -337,13 +480,9 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
     private var readerTasks: [Task<Void, Never>] = []
     private(set) var negotiatedTLSVersion: UInt16 = 0
 
-    init(isClient: Bool) {
+    init(isClient: Bool, laneLimits: [StreamClass: LaneLimits] = QUICEngine.defaultLaneLimits) {
         self.isClient = isClient
-        var queues: [StreamClass: DispatchQueue] = [:]
-        for cls in StreamClass.allCases {
-            queues[cls] = DispatchQueue(label: "boltkvm.quic.send.\(cls)")
-        }
-        sendQueues = queues
+        self.laneLimits = laneLimits
     }
 
     // MARK: ciphers (TLS 1.3 single-layer encryption gate)
@@ -388,81 +527,226 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
                    body: body)
     }
 
+    /// 为刚注册的 QUIC 流装配单条常驻异步发送协程：同流所有写入经 FIFO
+    /// `AsyncStream` 严格有序发出，零每帧 Task 分配、零协作线程池信号量阻塞。
+    private func registerStream(_ stream: QUIC.Stream<QUICStream>, for cls: StreamClass) -> (fresh: Bool, complete: Bool) {
+        var reqStream: AsyncStream<SendRequest>?
+        streamLock.lock()
+        streams[cls] = stream
+        let fresh = registeredLanes.insert(cls).inserted
+        let complete = registeredLanes.count == StreamClass.allCases.count
+        if fresh {
+            let (asyncStream, continuation) = AsyncStream<SendRequest>.makeStream()
+            sendContinuations[cls] = continuation
+            reqStream = asyncStream
+        }
+        streamLock.unlock()
+
+        if let reqStream {
+            let writer = Task.detached(priority: cls == .video || cls == .control ? .userInitiated : .utility) { [weak self] in
+                for await req in reqStream {
+                    do {
+                        try await stream.send(req.headerData)
+                        let base = req.body.startIndex
+                        let total = req.body.count
+                        if total > 0 && total <= Self.sendChunkBytes {
+                            try await stream.send(req.body)
+                        } else if total > 0 {
+                            var offset = 0
+                            while offset < total {
+                                let end = min(offset + Self.sendChunkBytes, total)
+                                try await stream.send(req.body[(base + offset)..<(base + end)])
+                                offset = end
+                            }
+                        }
+                        self?.removePendingSend(req, cls: cls)
+                        req.finish(nil)
+                    } catch {
+                        let norm = normalizeTransportError(error)
+                        Self.logDiagnostic("quic: error [phase=send stream=\(cls) tag=0x\(String(cls.tag, radix: 16))] \(Self.describeError(error))")
+                        self?.removePendingSend(req, cls: cls)
+                        req.finish(norm)
+                    }
+                }
+                // close() 结束续体后尽力发优雅 FIN。
+                try? await stream.send(Data(), endOfStream: true)
+            }
+            streamLock.lock()
+            writerTasks.append(writer)
+            streamLock.unlock()
+        }
+        return (fresh, complete)
+    }
+
+    private func removePendingSend(_ req: SendRequest, cls: StreamClass) {
+        streamLock.lock()
+        pendingSends[cls]?.removeAll { $0 === req }
+        streamLock.unlock()
+    }
+
+    private func enqueueSend(on cls: StreamClass, headerData: Data, body: Data,
+                             completion: @escaping @Sendable (Error?) -> Void) {
+        stateLock.lock()
+        let isClosed = closedFlag
+        stateLock.unlock()
+        if isClosed {
+            completion(POSIXError(.ECONNRESET))
+            return
+        }
+        let req = SendRequest(headerData: headerData, body: body, onComplete: completion)
+        streamLock.lock()
+        guard let cont = sendContinuations[cls] else {
+            streamLock.unlock()
+            completion(POSIXError(.EBADF))
+            return
+        }
+        pendingSends[cls, default: []].append(req)
+        let result = cont.yield(req)
+        if case .terminated = result {
+            pendingSends[cls]?.removeAll { $0 === req }
+            streamLock.unlock()
+            completion(POSIXError(.ECONNRESET))
+            return
+        }
+        streamLock.unlock()
+    }
+
+    /// 异步发送入口：零阻塞挂起直到单流 writer 完成。
+    func submitAsync(on cls: StreamClass, headerData: Data, body: Data) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            enqueueSend(on: cls, headerData: headerData, body: body) { error in
+                if let error { cont.resume(throwing: error) }
+                else { cont.resume() }
+            }
+        }
+    }
+
     /// 提交一帧（T3：TLS 1.3 单层加密，不再叠加应用层 seal 与整帧拷贝）。
-    /// 同流所有写入在本流的串行 queue.sync 内按序发出，保持流内严格有序；
+    /// 同流所有写入由每流常驻异步 writer 按 FIFO 发出，保持流内严格有序；
     /// 载荷超过 `sendChunkBytes`（256 KiB）时以零拷贝切片分块发送。
     private func submit(on cls: StreamClass, headerData: Data, body: Data) throws {
-        guard let queue = sendQueues[cls] else { throw POSIXError(.EBADF) }
         nonisolated(unsafe) var thrown: Error?
         let sem = DispatchSemaphore(value: 0)
-        queue.sync {
-            streamLock.lock()
-            let s = streams[cls]
-            streamLock.unlock()
-            let task = Task {
-                do {
-                    guard let s else { throw POSIXError(.EBADF) }
-                    try await s.send(headerData)
-                    let base = body.startIndex
-                    let total = body.count
-                    if total > 0 && total <= Self.sendChunkBytes {
-                        try await s.send(body)
-                    } else {
-                        var offset = 0
-                        while offset < total {
-                            let end = min(offset + Self.sendChunkBytes, total)
-                            try await s.send(body[(base + offset)..<(base + end)])
-                            offset = end
-                        }
-                    }
-                } catch { thrown = normalizeTransportError(error) }
-                sem.signal()
-            }
-            sem.wait()
-            _ = task
+        enqueueSend(on: cls, headerData: headerData, body: body) { error in
+            thrown = error
+            sem.signal()
         }
+        sem.wait()
         if let thrown { throw thrown }
     }
 
-    // MARK: receive（归并队列）
+    // MARK: receive（有界归并队列 + 单流异步背压）
 
-    private func pushMerged(cls: StreamClass, header: PacketHeader, payload: Data) {
-        mergedCondition.lock()
-        mergedQueue.append((cls, header, payload))
-        mergedCondition.broadcast()
-        mergedCondition.unlock()
+    internal var queuedFrameCount: Int {
+        mergedCondition.lock(); defer { mergedCondition.unlock() }
+        return mergedQueue.count
     }
 
-    private func noteSessionEOF(_ error: Error?) {
+    internal func queuedCount(for cls: StreamClass) -> Int {
+        mergedCondition.lock(); defer { mergedCondition.unlock() }
+        return queuedFrames[cls, default: 0]
+    }
+
+    private func canAcceptLocked(cls: StreamClass, payloadBytes: Int) -> Bool {
+        let limit = laneLimits[cls] ?? LaneLimits(maxFrames: 64, maxBytes: 32 << 20)
+        let curFrames = queuedFrames[cls, default: 0]
+        if curFrames == 0 { return true } // 空队列保证单帧大包不死锁
+        let curBytes = queuedBytes[cls, default: 0]
+        return curFrames < limit.maxFrames && (curBytes + payloadBytes) <= limit.maxBytes
+    }
+
+    /// 同步尝试入队：队列未满则立刻入队并返回 true；已满返回 false 由异步调用方挂起。
+    private func tryPushMerged(cls: StreamClass, header: PacketHeader, payload: Data) -> Bool? {
+        mergedCondition.lock()
+        defer { mergedCondition.unlock() }
+        if mergedEOF { return nil }
+        guard canAcceptLocked(cls: cls, payloadBytes: payload.count) else { return false }
+        mergedQueue.append((cls, header, payload))
+        queuedFrames[cls, default: 0] += 1
+        queuedBytes[cls, default: 0] += payload.count
+        mergedCondition.broadcast()
+        return true
+    }
+
+    private func isMergedAlive() -> Bool {
+        mergedCondition.lock(); defer { mergedCondition.unlock() }
+        return !mergedEOF
+    }
+
+    private func awaitLaneSpace(cls: StreamClass, payloadBytes: Int) async -> Bool {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            mergedCondition.lock()
+            if mergedEOF || canAcceptLocked(cls: cls, payloadBytes: payloadBytes) {
+                mergedCondition.unlock()
+                cont.resume()
+                return
+            }
+            spaceWaiters[cls, default: []].append(cont)
+            mergedCondition.unlock()
+        }
+        return isMergedAlive()
+    }
+
+    /// 异步入队（供 `pumpStream` 及单测使用）：当本流达到有界上限时挂起
+    /// 协程（不阻塞协作线程），消费者取帧或会话 EOF 后自动恢复。
+    internal func pushMergedAsync(cls: StreamClass, header: PacketHeader, payload: Data) async {
+        while !Task.isCancelled {
+            switch tryPushMerged(cls: cls, header: header, payload: payload) {
+            case .some(true):
+                return
+            case .none:
+                return
+            case .some(false):
+                let alive = await awaitLaneSpace(cls: cls, payloadBytes: payload.count)
+                if !alive { return }
+            }
+        }
+    }
+
+    internal func noteSessionEOF(_ error: Error?) {
         mergedCondition.lock()
         mergedEOF = true
         if let error, mergedError == nil { mergedError = error }
+        let waiters = spaceWaiters.values.flatMap { $0 }
+        spaceWaiters.removeAll()
         mergedCondition.broadcast()
         mergedCondition.unlock()
+        for cont in waiters { cont.resume() }
     }
 
     /// 归并读公共循环：`match` 取第一帧（归并读）或按等级过滤（多流并发收包
     /// ——一条大视频帧不会拖住 audio/bulk 的消费）。超时 ETIMEDOUT，会话结束
-    /// ECONNRESET。等待挂在条件变量上，谓词是「本等级有帧或已 EOF/出错」：
-    /// 其他流的帧到达会 broadcast 唤醒，但本等级无帧时立即回睡且**等满剩余
-    /// 时限**（T2：删掉旧实现 `min(1000, ...)` 的 1 秒兜底上限，目标线程
-    /// 毫秒级唤醒，不再有空睡上限）。归并语义不变：流内顺序不变、跨流到达
-    /// 序即归并序；握手阶段无过滤读不受影响。
+    /// 返回保留的原始错误（优雅 EOF 返回 ECONNRESET）。出队后按流唤醒反压
+    /// 中的入站协程。
     private func recvFrame(where match: (StreamClass) -> Bool) throws -> (PacketHeader, Data) {
         stateLock.lock(); let timeout = recvTimeout; stateLock.unlock()
         let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(max(0, timeout)) * 1_000_000_000
         mergedCondition.lock()
-        defer { mergedCondition.unlock() }
         while true {
             if let idx = mergedQueue.firstIndex(where: { match($0.streamClass) }) {
                 let next = mergedQueue.remove(at: idx)
+                let cls = next.streamClass
+                queuedFrames[cls] = max(0, queuedFrames[cls, default: 0] - 1)
+                queuedBytes[cls] = max(0, queuedBytes[cls, default: 0] - next.payload.count)
+                let toResume = spaceWaiters.removeValue(forKey: cls) ?? []
+                mergedCondition.unlock()
+                for cont in toResume { cont.resume() }
                 return (next.header, next.payload)
             }
             let dead = mergedEOF, err = mergedError
-            if let err { throw err }
-            if dead { throw POSIXError(.ECONNRESET) }
+            if let err {
+                mergedCondition.unlock()
+                throw err
+            }
+            if dead {
+                mergedCondition.unlock()
+                throw POSIXError(.ECONNRESET)
+            }
             let now = DispatchTime.now().uptimeNanoseconds
-            if now >= deadline { throw POSIXError(.ETIMEDOUT) }
+            if now >= deadline {
+                mergedCondition.unlock()
+                throw POSIXError(.ETIMEDOUT)
+            }
             mergedCondition.wait(until: Date().addingTimeInterval(Double(deadline - now) / 1e9))
         }
     }
@@ -494,24 +778,52 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
         stateLock.lock(); recvTimeout = max(0, seconds); stateLock.unlock()
     }
 
-    /// 幂等关闭**本会话**：每条流走自己的发送管道发优雅 FIN（尽力而为），
-    /// 随后结束本连接的读者任务。T2 拆分后 close 不再触碰监听任务——
-    /// QUICListener 继续接受下一次连接（首个客户端断开不再杀死监听）。
-    /// 新绑定没有显式 cancel——连接级关闭 = 四条流 endOfStream，对端读者
-    /// 随之 EOF。
+    private func isClosed() -> Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return closedFlag
+    }
+
+    private func setConnection(_ conn: NetworkConnection<QUIC>?) {
+        stateLock.lock()
+        connection = conn
+        stateLock.unlock()
+    }
+
+    /// 幂等关闭**本会话**：结束所有发送续体（writer 自动补发优雅 FIN）、唤醒
+    /// 全部阻塞中的发送方/接收方/反压协程，并释放底层连接引用触发析构取消。
+    /// T2 拆分后 close 不再触碰监听任务——QUICListener 继续接受下一次连接。
     func close() {
         stateLock.lock()
         let first = !closedFlag
         closedFlag = true
+        let activeConn = connection
+        connection = nil
         stateLock.unlock()
         guard first else { return }
         streamLock.lock()
-        let streams = self.streams
-        self.streams = [:]
+        let conts = Array(sendContinuations.values)
+        sendContinuations = [:]
+        let pending = pendingSends.values.flatMap { $0 }
+        pendingSends = [:]
+        let activeStreams = Array(streams.values)
+        let writers = writerTasks
+        writerTasks = []
+        streams = [:]
         registeredLanes = []
         streamLock.unlock()
-        for (cls, s) in streams {
-            sendQueues[cls]?.async { Task { try? await s.send(Data(), endOfStream: true) } }
+        for c in conts { c.finish() }
+        for req in pending { req.finish(POSIXError(.ECONNRESET)) }
+        _ = writers
+        // 仅在存在已建流时为优雅 FIN 保活连接片刻，随后释放引用触发底层关闭；
+        // 握手超时/失败场景无流，activeConn 随函数返回立即析构取消。
+        if let activeConn, !activeStreams.isEmpty {
+            Task.detached(priority: .utility) {
+                for s in activeStreams {
+                    try? await s.send(Data(), endOfStream: true)
+                }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                _ = activeConn
+            }
         }
         noteSessionEOF(POSIXError(.ECONNRESET))
         readerLock.lock()
@@ -560,7 +872,22 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
         return body
     }
 
-    /// 一条入站流的读取循环：按帧长重组、校验、派发进归并队列。流内顺序
+    /// 统一记录流错误并保留原始错误类型上抛，禁止静默替换为无上下文 ECONNRESET。
+    internal func recordStreamError(_ error: Error, phase: String, cls: StreamClass?) {
+        let normalized = normalizeTransportError(error)
+        let streamInfo: String
+        if let cls {
+            streamInfo = "stream=\(cls) tag=0x\(String(cls.tag, radix: 16))"
+        } else {
+            streamInfo = "stream=none"
+        }
+        if !(isClosed() && (error is CancellationError || (normalized as? POSIXError)?.code == .ECANCELED)) {
+            Self.logDiagnostic("quic: error [phase=\(phase) \(streamInfo)] \(Self.describeError(error))")
+        }
+        noteSessionEOF(normalized)
+    }
+
+    /// 一条入站流的读取循环：按帧长重组、校验、经有界反压入队。流内顺序
     /// 保持；跨流到达顺序即归并顺序。FIN 前压着的整帧照常交付（与 TCP 一致）。
     private func pumpStream(_ stream: QUIC.Stream<QUICStream>, cls: StreamClass) {
         let task = Task { [weak self] in
@@ -575,19 +902,26 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
                         continue    // 空闲流 receive 超时：继续等（真断开不是这个错误）。
                     } catch let e as NWError {
                         if case .posix(.ETIMEDOUT) = e { continue }
+                        if case .posix(.ENOTCONN) = e {
+                            // macOS Network.framework QUIC stream.receive(atLeast: 1) 在对端
+                            // 优雅 FIN/关连且无剩余字节时抛 ENOTCONN(57)；先留结构化诊断日志，
+                            // 再按对端 EOF 收场（与 TCP recv()==0 → ECONNRESET 语义对齐）。
+                            Self.logDiagnostic("quic: peer closed stream [phase=pumpStream stream=\(cls) tag=0x\(String(cls.tag, radix: 16))] \(Self.describeError(e))")
+                            break
+                        }
                         throw e
                     }
                     carry.append(chunk)
                     while let (head, body) = try Self.popFrame(&carry, readOffset: &readOffset) {
-                        guard let plain = try self?.verifyIncomingFrame(head, body) else { return }
-                        self?.pushMerged(cls: cls, header: head, payload: plain)
+                        guard let self else { return }
+                        let plain = try self.verifyIncomingFrame(head, body)
+                        await self.pushMergedAsync(cls: cls, header: head, payload: plain)
                     }
                     if meta.endOfStream { break }
                 }
                 self?.noteSessionEOF(nil)
             } catch {
-                // 连接被关（close/对端断开）或坏流：读方以 ECONNRESET 收场。
-                self?.noteSessionEOF(POSIXError(.ECONNRESET))
+                self?.recordStreamError(error, phase: "pumpStream", cls: cls)
             }
         }
         track(task)
@@ -611,27 +945,25 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
     func adopt(connection conn: NetworkConnection<QUIC>,
                onComplete: @escaping @Sendable (QUICEngine) -> Void,
                onAbandoned: @escaping @Sendable (QUICEngine) -> Void) {
-        stateLock.lock(); connection = conn; stateLock.unlock()
+        setConnection(conn)
         let task = Task { [weak self] in
             do {
                 try await conn.inboundStreams { [weak self] stream in
                     guard let self else { return }
                     let (tagData, _) = try await stream.receive(exactly: 1)
-                    guard let tag = tagData.first, let cls = StreamClass.fromTag(tag) else { return }
-                    self.streamLock.lock()
-                    self.streams[cls] = stream
-                    let fresh = self.registeredLanes.insert(cls).inserted
-                    let complete = self.registeredLanes.count == StreamClass.allCases.count
-                    self.streamLock.unlock()
+                    guard let tag = tagData.first, let cls = StreamClass.fromTag(tag) else {
+                        let rawTag = tagData.first.map { String(format: "0x%02x", $0) } ?? "empty"
+                        Self.logDiagnostic("quic: error [phase=adopt tag=\(rawTag)] unknown stream class tag")
+                        throw POSIXError(.EPROTO)
+                    }
+                    let (fresh, complete) = self.registerStream(stream, for: cls)
                     guard fresh else { return }
                     self.pumpStream(stream, cls: cls)
                     if complete { onComplete(self) }
                 }
             } catch {
-                // 连接被关/坏流：结束会话（读方以 ECONNRESET 收场），并让
-                // 监听方丢弃这个未就位的引擎。
                 if let self {
-                    self.noteSessionEOF(POSIXError(.ECONNRESET))
+                    self.recordStreamError(error, phase: "adopt", cls: nil)
                     onAbandoned(self)
                 }
             }
@@ -675,46 +1007,142 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
 
     // MARK: client connect
 
+    /// 建连状态机单次续体收敛盒（供 `connectAsClient` 与单测共用）：
+    /// 显式处理 `.waiting(err)`（记录诊断日志、可判定不可达的立即失败）、
+    /// `.failed(err)`、`.cancelled` 与超时，确保续体严格只 resume 一次。
+    internal final class ConnectAwaiter: @unchecked Sendable {
+        private let lock = NSLock()
+        private let endpointLabel: String
+        private var continuation: CheckedContinuation<Void, Error>?
+        private var pendingResult: Result<Void, Error>?
+        private var finished = false
+        private(set) var lastWaitingError: NWError?
+
+        init(endpointLabel: String) {
+            self.endpointLabel = endpointLabel
+        }
+
+        func install(_ cont: CheckedContinuation<Void, Error>) {
+            lock.lock()
+            if let result = pendingResult {
+                pendingResult = nil
+                lock.unlock()
+                cont.resume(with: result)
+                return
+            }
+            continuation = cont
+            lock.unlock()
+        }
+
+        func handleState(_ state: NetworkChannel<QUIC>.State) {
+            switch state {
+            case .ready:
+                resolve(.success(()))
+            case .failed(let err):
+                QUICEngine.logDiagnostic("quic: connect failed [phase=connect endpoint=\(endpointLabel)] \(QUICEngine.describeError(err))")
+                resolve(.failure(normalizeTransportError(err)))
+            case .cancelled:
+                QUICEngine.logDiagnostic("quic: connect cancelled [phase=connect endpoint=\(endpointLabel)]")
+                resolve(.failure(QUICTransportError.streamSetupFailed("cancelled")))
+            case .waiting(let err):
+                lock.lock()
+                lastWaitingError = err
+                lock.unlock()
+                QUICEngine.logDiagnostic("quic: connect waiting [phase=connect endpoint=\(endpointLabel)] \(QUICEngine.describeError(err))")
+                if QUICEngine.isTerminalWaitingError(err) {
+                    resolve(.failure(normalizeTransportError(err)))
+                }
+            case .setup, .preparing:
+                break
+            @unknown default:
+                break
+            }
+        }
+
+        func handleTimeout() {
+            lock.lock()
+            let waitErr = lastWaitingError
+            lock.unlock()
+            let detail = waitErr.map { "waiting: \(QUICEngine.describeError($0))" }
+            QUICEngine.logDiagnostic("quic: connect timeout [phase=connect endpoint=\(endpointLabel)] \(detail ?? "no response")")
+            resolve(.failure(QUICTransportError.handshakeTimeout(detail: detail)))
+        }
+
+        func handleCancelled() {
+            resolve(.failure(CancellationError()))
+        }
+
+        private func resolve(_ result: Result<Void, Error>) {
+            lock.lock()
+            guard !finished else { lock.unlock(); return }
+            finished = true
+            let cont = continuation
+            continuation = nil
+            if cont == nil {
+                pendingResult = result
+            }
+            lock.unlock()
+            cont?.resume(with: result)
+        }
+    }
+
     static func connectAsClient(host: String, port: UInt16, timeoutSeconds: Double) async throws -> QUICEngine {
         let engine = QUICEngine(isClient: true)
-        // 监听侧 endpoint(for:port:) 同款安全写法：坏端口显式报错，不强制解包。
         guard let quicPort = NWEndpoint.Port(rawValue: port) else {
             throw QUICTransportError.streamSetupFailed("bad port \(port)")
         }
+        let endpointLabel = "\(host):\(port)"
         let conn = NetworkConnection<QUIC>(
             to: NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: quicPort),
             using: { makeOptions(identity: nil, trustPeer: true) })
-        engine.stateLock.lock(); engine.connection = conn; engine.stateLock.unlock()
-        let t0 = DispatchTime.now().uptimeNanoseconds
-        _ = conn.start()
-        while conn.state != .ready {
-            if case .failed(let e) = conn.state {
-                throw QUICTransportError.streamSetupFailed("\(e)")
-            }
-            if case .cancelled = conn.state {
-                throw QUICTransportError.streamSetupFailed("cancelled")
-            }
-            if Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e9 > timeoutSeconds {
-                // 新绑定没有显式 cancel；放弃连接引用即可（调用方拿到错误后
-                // 要么退出要么回 TCP，引擎对象随后释放）。
-                throw QUICTransportError.handshakeTimeout
-            }
-            try await Task.sleep(nanoseconds: 5_000_000)
+        let awaiter = ConnectAwaiter(endpointLabel: endpointLabel)
+        // onStateUpdate 不强捕获 conn，确保超时/失败时 conn 引用归零即析构取消底层 nw_connection。
+        conn.onStateUpdate { _, state in
+            awaiter.handleState(state)
         }
-        engine.negotiatedTLSVersion =
-            sec_protocol_metadata_get_negotiated_tls_protocol_version(conn.securityProtocolMetadata).rawValue
-        guard engine.negotiatedTLSVersion == 0x0304 else {
-            throw QUICTransportError.streamSetupFailed("TLS 1.3 required, got 0x\(String(engine.negotiatedTLSVersion, radix: 16))")
+        let timeoutNs = UInt64(max(0.05, timeoutSeconds) * 1_000_000_000)
+        let timeoutTask = Task.detached(priority: .userInitiated) {
+            try? await Task.sleep(nanoseconds: timeoutNs)
+            guard !Task.isCancelled else { return }
+            awaiter.handleTimeout()
         }
-        // 四条流：control → audio → video → bulk，各带 1 字节等级标签。
-        // 客户端建流只有 macOS 26+ 绑定这一条路（T8 结论）。
-        for cls in StreamClass.allCases {
-            let stream = try await conn.openStream()
-            try await stream.send(Data([cls.tag]))
-            engine.streamLock.lock(); engine.streams[cls] = stream; engine.streamLock.unlock()
-            engine.pumpStream(stream, cls: cls)
+        do {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    awaiter.install(cont)
+                    _ = conn.start()
+                    // 避免 start() 同步推进状态与 install 之间的竞态。
+                    let current = conn.state
+                    if current != .setup && current != .preparing {
+                        awaiter.handleState(current)
+                    }
+                }
+            } onCancel: {
+                awaiter.handleCancelled()
+            }
+            timeoutTask.cancel()
+            conn.onStateUpdate { _, _ in }
+
+            engine.setConnection(conn)
+            engine.negotiatedTLSVersion =
+                sec_protocol_metadata_get_negotiated_tls_protocol_version(conn.securityProtocolMetadata).rawValue
+            guard engine.negotiatedTLSVersion == 0x0304 else {
+                throw QUICTransportError.streamSetupFailed("TLS 1.3 required, got 0x\(String(engine.negotiatedTLSVersion, radix: 16))")
+            }
+            // 四条流：control → audio → video → bulk，各带 1 字节等级标签。
+            for cls in StreamClass.allCases {
+                let stream = try await conn.openStream()
+                try await stream.send(Data([cls.tag]))
+                _ = engine.registerStream(stream, for: cls)
+                engine.pumpStream(stream, cls: cls)
+            }
+            return engine
+        } catch {
+            timeoutTask.cancel()
+            conn.onStateUpdate { _, _ in }
+            engine.close()
+            throw error
         }
-        return engine
     }
 }
 

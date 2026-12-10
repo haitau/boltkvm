@@ -195,7 +195,7 @@ final class SessionSlot {
 }
 
 /// 服务端/客户端的 `--transport` 选项。tcp 是默认（既有部署的线序基线）。
-enum ServerTransportChoice: Equatable {
+enum ServerTransportChoice: String, Equatable {
     case tcp
     case quic
     case auto
@@ -222,7 +222,49 @@ public enum CLI {
     /// event loop only after the display's HiDPI negotiation has finished.
     public static var onVirtualDisplayReady: (() -> Void)?
 
-        /// T10：一次已接受连接上的完整会话（认证 → 分辨率协商 → 采集推流 →
+    /// 在独立队列上执行阻塞式 QUIC 监听准备，避免占住 Swift 协作线程池。
+    private static func prepareQUICListenerAsync(port: UInt16, bindSpec: String,
+                                                 txtRecord: [String: String]?) async throws -> QUICTransport.Handle {
+        try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    cont.resume(returning: try QUICTransport.prepareListener(
+                        port: port, bindSpec: bindSpec, txtRecord: txtRecord))
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// 在独立队列上等待 QUIC 入站连接，避免信号量 wait 阻塞 Swift 协作线程池。
+    private static func waitQUICConnectionAsync(_ handle: QUICTransport.Handle,
+                                                timeoutSeconds: Double) async throws -> QUICTransport? {
+        try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    cont.resume(returning: try handle.waitConnection(timeoutSeconds: timeoutSeconds))
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// 在独立队列上执行阻塞式应用层认证，避免阻塞 Swift 协作线程池。
+    private static func authenticateServerAsync(conn: SessionTransport, secret: String) async throws -> SessionConfig? {
+        try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    cont.resume(returning: try authenticateServer(conn: conn, secret: secret))
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// T10：一次已接受连接上的完整会话（认证 → 分辨率协商 → 采集推流 →
     /// 收场）。从 runServer 的 TCP 接受循环原样抽出，TCP 之外 QUIC 接受路径
     /// 走同一份代码——单一会话语义由 SessionSlot 串行化（auto 模式下两个
     /// 监听竞争同一块虚拟显示）。
@@ -233,7 +275,8 @@ public enum CLI {
                                      authSecret: String?, args: [String],
                                      width: Int, height: Int, codec: VideoCodec,
                                      dumpPath: String?, deadline: UInt64?,
-                                     slot: SessionSlot) async -> Bool {
+                                     slot: SessionSlot,
+                                     transportLabel: String? = nil) async -> Bool {
         // 单会话互斥：TCP 与 QUIC（auto 模式）都可能拿到连接；先到先得，
         // 后到者等当前会话结束（轮询 + 200ms 睡眠，deadline 到点放弃）。
         while !slot.tryAcquire() {
@@ -245,12 +288,16 @@ public enum CLI {
         }
         defer { slot.release() }
 
-    log("client connected")
+    if let transportLabel, !transportLabel.isEmpty {
+        log("client connected (\(transportLabel))")
+    } else {
+        log("client connected")
+    }
     controlServer?.send(.clientConnected)
     var requested: SessionConfig?
     if let secret = authSecret {
         do {
-            requested = try authenticateServer(conn: transport, secret: secret)
+            requested = try await authenticateServerAsync(conn: transport, secret: secret)
             log("auth ok")
         } catch {
             log("auth failed: \(error); closing")
@@ -546,8 +593,8 @@ public enum CLI {
                 var waitedForNetwork = false
                 while handle == nil {
                     do {
-                        handle = try QUICTransport.prepareListener(port: port, bindSpec: bindSpec,
-                                                                   txtRecord: advertiseTXT)
+                        handle = try await prepareQUICListenerAsync(port: port, bindSpec: bindSpec,
+                                                                    txtRecord: advertiseTXT)
                     } catch {
                         guard isTransientBindError(error) else { throw error }
                         if !waitedForNetwork {
@@ -574,21 +621,48 @@ public enum CLI {
                     let remaining: Double = deadline.map {
                         Double($0 - DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
                     } ?? 3600
-                    guard let qconn = try quicHandle.waitConnection(timeoutSeconds: min(1, remaining)) else {
+                    guard let qconn = try await waitQUICConnectionAsync(quicHandle, timeoutSeconds: min(1, remaining)) else {
                         continue
                     }
-                    log("client connected (QUIC)")
-                    controlServer?.send(.clientConnected)
                     _ = await CLI.serveAcceptedSession(
                         on: qconn, ctx: ctx, control: controlServer,
                         authSecret: authSecret, args: args,
                         width: width, height: height, codec: codec,
-                        dumpPath: dump, deadline: deadline, slot: sessionSlot)
+                        dumpPath: dump, deadline: deadline, slot: sessionSlot,
+                        transportLabel: "QUIC")
                     if let d = deadline, DispatchTime.now().uptimeNanoseconds >= d { break }
                 }
                 quicHandle.close()
                 controlServer?.stop()
                 exit(0)
+            }
+            // auto 模式先完成 QUIC 监听就绪，再对外开放 TCP 监听与接受连接，
+            // 彻底消除重启窗口内「TCP 先活、QUIC 还在生成证书/绑端口」导致的
+            // 客户端 auto 静默降级 TCP 竞态。
+            var autoQUICHandle: QUICTransport.Handle?
+            var waitedForNetwork = false
+            if transportChoice == .auto {
+                if quicTransportAvailable {
+                    while autoQUICHandle == nil {
+                        do {
+                            autoQUICHandle = try await prepareQUICListenerAsync(
+                                port: port, bindSpec: bindSpec, txtRecord: advertiseTXT)
+                        } catch {
+                            guard isTransientBindError(error) else {
+                                log("transport: QUIC 监听失败（\(error)）；auto 模式继续只提供 TCP")
+                                break
+                            }
+                            if !waitedForNetwork {
+                                log("network: QUIC 监听未就绪（\(error.localizedDescription)）；保留虚拟显示，每 2 s 重试")
+                                controlServer?.send(.displayOnly)
+                                waitedForNetwork = true
+                            }
+                            try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        }
+                    }
+                } else {
+                    log("transport: QUIC 不可用（需要 macOS 26+）；auto 模式只提供 TCP")
+                }
             }
             // The virtual display is already on screen at this point, and it is
             // owned by this process. Exiting because the port cannot be bound
@@ -598,7 +672,6 @@ public enum CLI {
             // new display, failed to bind and died again. On a remote console
             // that reads as the desktop flipping between two resolutions.
             // Keep the display and wait for a usable network instead.
-            var waitedForNetwork = false
             var listener: TCPListener
             while true {
                 do {
@@ -606,7 +679,10 @@ public enum CLI {
                     if waitedForNetwork { log("network: network is available again; starting to listen") }
                     break
                 } catch {
-                    guard isTransientBindError(error) else { throw error }
+                    guard isTransientBindError(error) else {
+                        autoQUICHandle?.close()
+                        throw error
+                    }
                     if !waitedForNetwork {
                         let reason = (error as? POSIXError)?.code == .EADDRINUSE
                             ? "port \(port) is still in use"
@@ -644,55 +720,34 @@ public enum CLI {
                     log("bind: hybrid444 (dirty-rect LZ4 + HEVC LL) selected; dual-machine validation pending, --codec hevc/prores stays the fallback (docs/reports/2026-12-07-m3-spikes.md)")
                 }
             }
-            // T10：--transport auto = TCP（主，行为不变）+ QUIC（可用才起，
-            // 显式选项）。两个监听竞争同一个 SessionSlot：同一时刻仍只有一条
-            // 活动会话（共用一块虚拟显示），后到者等当前会话结束。
-            if transportChoice == .auto {
-                if quicTransportAvailable {
-                    if let target = try? resolveBindAddress(bindSpec) {
-                        let bindKindName = CLI.bindKindName(target.kind)
-                        log("transport: QUIC 可用（macOS 26+），auto 模式与 TCP 并存（bind kind \(bindKindName)）；--transport tcp 保持原行为")
-                    }
-                    Task { [ctx, controlServer, authSecret, args, width, height, codec, dump,
-                            deadline, sessionSlot, port, bindSpec, advertiseTXT] in
-                        // 监听准备沿用「网络没就绪就等」语义；会话串行化由
-                        // serveAcceptedSession 内的 SessionSlot 完成。
-                        var handle: QUICTransport.Handle?
-                        while handle == nil {
-                            do {
-                                handle = try QUICTransport.prepareListener(
-                                    port: port, bindSpec: bindSpec, txtRecord: advertiseTXT)
-                            } catch {
-                                guard isTransientBindError(error) else {
-                                    log("transport: QUIC 监听失败（\(error)）；auto 模式继续只提供 TCP")
-                                    return
-                                }
-                                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                            }
+            // T10：--transport auto = QUIC（已前置就绪）+ TCP 并存。两个监听竞争
+            // 同一个 SessionSlot：同一时刻仍只有一条活动会话（共用一块虚拟显示），
+            // 后到者等当前会话结束。
+            var quicAcceptTask: Task<Void, Never>?
+            if let qHandle = autoQUICHandle {
+                let bindKindName = CLI.bindKindName(listener.bindKind)
+                log("transport: QUIC 已就绪（macOS 26+），auto 模式与 TCP 并存（bind kind \(bindKindName)）；--transport tcp 保持原行为")
+                quicAcceptTask = Task { [ctx, controlServer, authSecret, args, width, height, codec, dump,
+                                         deadline, sessionSlot] in
+                    defer { qHandle.close() }
+                    while !Task.isCancelled {
+                        if let d = deadline, DispatchTime.now().uptimeNanoseconds >= d { break }
+                        let qconn: QUICTransport?
+                        do {
+                            qconn = try await CLI.waitQUICConnectionAsync(qHandle, timeoutSeconds: 1)
+                        } catch {
+                            log("transport: QUIC accept failed (\(error)); continuing on TCP")
+                            break
                         }
-                        let h = handle!
-                        defer { h.close() }
-                        while true {
-                            let qconn: QUICTransport?
-                            do {
-                                qconn = try h.waitConnection(timeoutSeconds: 1)
-                            } catch {
-                                log("transport: QUIC accept failed (\(error)); continuing on TCP")
-                                break
-                            }
-                            if let qconn {
-                                log("client connected (QUIC, auto)")
-                                controlServer?.send(.clientConnected)
-                                _ = await CLI.serveAcceptedSession(
-                                    on: qconn, ctx: ctx, control: controlServer,
-                                    authSecret: authSecret, args: args,
-                                    width: width, height: height, codec: codec,
-                                    dumpPath: dump, deadline: deadline, slot: sessionSlot)
-                            }
+                        if let qconn {
+                            _ = await CLI.serveAcceptedSession(
+                                on: qconn, ctx: ctx, control: controlServer,
+                                authSecret: authSecret, args: args,
+                                width: width, height: height, codec: codec,
+                                dumpPath: dump, deadline: deadline, slot: sessionSlot,
+                                transportLabel: "QUIC, auto")
                         }
                     }
-                } else {
-                    log("transport: QUIC 不可用（需要 macOS 26+）；auto 模式只提供 TCP")
                 }
             }
             while true {
@@ -724,6 +779,8 @@ public enum CLI {
                     dumpPath: dump, deadline: deadline, slot: sessionSlot)
                 if let d = deadline, DispatchTime.now().uptimeNanoseconds >= d { break }
             }
+            quicAcceptTask?.cancel()
+            autoQUICHandle?.close()
             listener.close()
             // T6b: a bounded run removes its socket file; an unexpected exit
             // (SIGTERM, crash) leaves it, and start()'s removeStaleSocket

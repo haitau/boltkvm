@@ -23,8 +23,15 @@ final class ClientSession: @unchecked Sendable {
         }
     }
 
+    enum ActiveTransport: String, Equatable, Sendable {
+        case quic = "QUIC"
+        case tcp = "TCP"
+    }
+
     var onState: ((State) -> Void)?
     var onStats: ((String) -> Void)?
+    /// 实际生效的传输层（建连后回调 QUIC/TCP，断开或重连清为 nil）。
+    var onTransport: ((ActiveTransport?) -> Void)?
     /// Fires after the connection task has fully unwound (success or failure),
     /// so the window can stop its timers and offer 连接 again.
     var onEnd: (() -> Void)?
@@ -34,7 +41,10 @@ final class ClientSession: @unchecked Sendable {
     /// 主线程应用；会话任何形式的结束都还原箭头。ClientController 通过它
     /// 注入指针上下文（画面内 / HUD 命中）。
     let cursorApplier = ClientCursorApplier()
-    private var task: Task<Void, Never>?
+    /// 专用阻塞会话线程（脱离 Swift Concurrency 协作线程池，彻底消除
+    /// `pump.run()` / `DispatchSemaphore.wait` 阻塞协作线程）。
+    private var workerThread: Thread?
+    private let sleepCondition = NSCondition()
     /// T3：内部连接类型从 TCPConnection 换成 SessionTransport。默认仍是
     /// TCP（LegacyTCPTransport 透传，线序零回归）；经环境变量
     /// BOLTKVM_CLIENT_TRANSPORT=auto|quic 显式启用 QUIC/auto（取舍见
@@ -57,6 +67,7 @@ final class ClientSession: @unchecked Sendable {
     private var clipboard: ClipboardSync?
     private var decoder: VideoDecoder?
     private(set) var state: State = .idle
+    private(set) var activeTransport: ActiveTransport?
     /// 会话期间的 activity assertion（与 CLI 渲染端同款）：阻止 App Nap 与
     /// 系统空闲判定，保证远控会话期间进程调度与显示不被降级/终止。
     private var activity: NSObjectProtocol?
@@ -87,7 +98,34 @@ final class ClientSession: @unchecked Sendable {
         AudioOutputMute.restoreStaleState()
     }
 
-    var isActive: Bool { task != nil }
+    var isActive: Bool {
+        lifecycleLock.lock(); defer { lifecycleLock.unlock() }
+        return workerThread != nil
+    }
+
+    private func sleepInterruptible(_ seconds: Double, generation gen: Int) -> Bool {
+        let until = Date().addingTimeInterval(seconds)
+        sleepCondition.lock()
+        defer { sleepCondition.unlock() }
+        while isCurrent(gen) && Date() < until {
+            sleepCondition.wait(until: until)
+        }
+        return isCurrent(gen)
+    }
+
+    private func wakeSleepers() {
+        sleepCondition.lock()
+        sleepCondition.broadcast()
+        sleepCondition.unlock()
+    }
+
+    private func setActiveTransport(_ transport: ActiveTransport?) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.activeTransport = transport
+            self.onTransport?(transport)
+        }
+    }
 
     private func bumpGeneration() -> Int {
         lifecycleLock.lock()
@@ -133,20 +171,20 @@ final class ClientSession: @unchecked Sendable {
             setState(.failed(L.t("client.key.missing")))
             return
         }
-        task = Task.detached(priority: .userInitiated) { [weak self] in
+        let resolvedChoice = Self.transportChoice(explicit: transportChoice)
+        let thread = Thread { [weak self] in
             guard let self, self.isCurrent(gen) else { return }
             var attempt = 0
             // A resolution change restarts the controlled Mac's capture helper,
-            // so the TCP session ends even though this window is still open.
+            // so the session ends even though this window is still open.
             // Without this loop the window kept the last frame forever; retrying
             // turns that into a short "reconnecting" pause.
-            while !Task.isCancelled, self.isCurrent(gen) {
+            while self.isCurrent(gen) {
                 if attempt > 0 {
                     self.setState(.reconnecting(attempt))
                     // 0.5 s, 1 s, 2 s, 4 s, then 5 s between attempts.
                     let delay = min(5.0, 0.5 * Double(1 << min(attempt - 1, 4)))
-                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                    guard !Task.isCancelled, self.isCurrent(gen) else { return }
+                    guard self.sleepInterruptible(delay, generation: gen) else { return }
                 }
                 attempt += 1
                 var audio: AudioPlayer?
@@ -155,29 +193,39 @@ final class ClientSession: @unchecked Sendable {
                 var endedNormally = false
                 do {
                     self.setState(.connecting)
+                    self.setActiveTransport(nil)
                     // The first socket of a freshly launched app can be refused
                     // by the Local Network privacy check ("No route to host")
                     // while the check is still settling; retry briefly instead
                     // of showing an error the user would read as "server down".
+                    // auto 模式下在瞬态窗口内优先多次重试 QUIC（避免首试失败即刻
+                    // 静默回退 TCP），全部失败后再显式记因降级 TCP。
                     var connection: SessionTransport?
+                    let isAuto = resolvedChoice == .auto
                     for connectAttempt in 1...3 {
-                        if Task.isCancelled || !self.isCurrent(gen) { return }
+                        if !self.isCurrent(gen) { return }
                         do {
                             connection = try ClientConnector.dial(
-                                host: host, port: port, choice: Self.transportChoice(explicit: transportChoice))
+                                host: host, port: port, choice: resolvedChoice,
+                                quicRetries: isAuto ? 3 : 1,
+                                quicRetryDelayMs: 600,
+                                quicTimeoutSeconds: isAuto ? 2.5 : 6.0,
+                                shouldContinue: { [weak self] in self?.isCurrent(gen) == true })
                             break
                         } catch {
+                            if !self.isCurrent(gen) { return }
                             if connectAttempt == 3 { throw error }
                             log("connect: attempt \(connectAttempt) failed (\(error.localizedDescription)); retrying")
-                            try? await Task.sleep(nanoseconds: 600_000_000)
+                            guard self.sleepInterruptible(0.6, generation: gen) else { return }
                         }
                     }
                     guard let c = connection else { return }
                     // The user may have closed the window while the handshake was
                     // settling; publishing the connection now would make it outlive
                     // the session that owns it.
-                    guard self.isCurrent(gen), !Task.isCancelled else { c.close(); return }
+                    guard self.isCurrent(gen) else { c.close(); return }
                     self.conn = c
+                    self.setActiveTransport(c.tcpConnection == nil ? .quic : .tcp)
                     defer { c.close() }
                     try c.send(timeSyncRequest())
                     let decoder = VideoDecoder()
@@ -198,7 +246,7 @@ final class ClientSession: @unchecked Sendable {
                         clipboardMaxTransferBytes: Int64(Prefs.clipboardMaxGB) << 30))
                     connector = link
                     link.onHandshakeBegin = { [weak self] in
-                        guard let self, self.isCurrent(gen), !Task.isCancelled else {
+                        guard let self, self.isCurrent(gen) else {
                             throw POSIXError(.ECANCELED)
                         }
                     }
@@ -274,7 +322,7 @@ final class ClientSession: @unchecked Sendable {
                     try pump.run()
                     endedNormally = true
                 } catch {
-                    if !Task.isCancelled && self.isCurrent(gen) {
+                    if self.isCurrent(gen) {
                         // A reset right after we answered the challenge almost
                         // always means the key is wrong: the server closes without
                         // a word and retrying would only repeat the failure.
@@ -289,9 +337,10 @@ final class ClientSession: @unchecked Sendable {
                 // Per-attempt teardown. Keep the window and the renderer alive;
                 // the next attempt reuses them. Only the generation that owns
                 // these fields may clear them: disconnect() can install a new
-                // session before this detached task unwinds.
+                // session before this worker unwinds.
                 if self.isCurrent(gen) {
                     self.conn = nil
+                    self.setActiveTransport(nil)
                     self.decoder?.report()
                     self.decoder = nil
                     self.input?.stop()
@@ -307,11 +356,17 @@ final class ClientSession: @unchecked Sendable {
                     self.cursorApplier.endSession()
                 }
                 if authRejected { break }
-                if Task.isCancelled || !self.isCurrent(gen) { return }
+                if !self.isCurrent(gen) { return }
                 if endedNormally { log("server closed the session; reconnecting") }
             }
             self.finish(gen: gen)
         }
+        thread.name = "boltkvm.client.session"
+        thread.qualityOfService = .userInitiated
+        lifecycleLock.lock()
+        workerThread = thread
+        lifecycleLock.unlock()
+        thread.start()
     }
 
     /// Unwind a connection task: whatever ended it, the session must not stay
@@ -319,8 +374,12 @@ final class ClientSession: @unchecked Sendable {
     private func finish(gen: Int) {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isCurrent(gen) else { return }
-            self.task = nil
+            self.lifecycleLock.lock()
+            self.workerThread = nil
+            self.lifecycleLock.unlock()
             self.conn = nil
+            self.activeTransport = nil
+            self.onTransport?(nil)
             self.input?.stop()
             self.input = nil
             self.windowInput?.stop()
@@ -467,10 +526,16 @@ final class ClientSession: @unchecked Sendable {
         }
         endRouteSystemMute()
         _ = bumpGeneration()
-        task?.cancel()
-        task = nil
+        lifecycleLock.lock()
+        let oldThread = workerThread
+        workerThread = nil
+        lifecycleLock.unlock()
+        oldThread?.cancel()
+        wakeSleepers()
         conn?.close()
         conn = nil
+        activeTransport = nil
+        onTransport?(nil)
         input?.stop()
         input = nil
         windowInput?.stop()

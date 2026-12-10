@@ -49,32 +49,57 @@ final class ClientConnector: @unchecked Sendable {
 
     /// T10 的 --transport 语义：tcp 直走 LegacyTCPTransport（线序与 T10 前
     /// 逐字节一致）；quic 只走 QUICTransport（失败即失败，不回退）；
-    /// auto 先试 QUIC（引擎可用时），对端不是 QUIC / 端口不通 / 非
-    /// macOS 26+ 再回 TCP。回退语义与 CLI.runClient 原实现逐字一致。
-    static func dial(host: String, port: UInt16, choice: ServerTransportChoice) throws -> SessionTransport {
+    /// auto 先试 QUIC（引擎可用时），瞬态窗口内可按 `quicRetries` 优先重试 QUIC，
+    /// 全部失败后写明具体 QUIC 失败原因再降级回 TCP。
+    static func dial(host: String, port: UInt16, choice: ServerTransportChoice,
+                     quicRetries: Int = 1, quicRetryDelayMs: UInt64 = 500,
+                     quicTimeoutSeconds: Double = 6,
+                     shouldContinue: (() -> Bool)? = nil) throws -> SessionTransport {
         switch choice {
         case .tcp:
             let t = LegacyTCPTransport(try tcpConnect(host: host, port: port))
             log("connected to \(host):\(port)")
             return t
         case .quic:
-            let t = try QUICTransport.connect(host: host, port: port)
+            let t = try QUICTransport.connect(host: host, port: port, timeoutSeconds: quicTimeoutSeconds)
             log("connected to \(host):\(port) (QUIC, TLS 1.3)")
             return t
         case .auto:
             if quicTransportAvailable {
-                do {
-                    let t = try QUICTransport.connect(host: host, port: port)
-                    log("connected to \(host):\(port) (QUIC, TLS 1.3)")
-                    return t
-                } catch {
-                    log("transport: QUIC 不可用（\(error.localizedDescription)）；回退 TCP")
+                let attempts = max(1, quicRetries)
+                var lastError: Error?
+                for attempt in 1...attempts {
+                    if let shouldContinue, !shouldContinue() {
+                        throw POSIXError(.ECANCELED)
+                    }
+                    do {
+                        let t = try QUICTransport.connect(host: host, port: port, timeoutSeconds: quicTimeoutSeconds)
+                        log("connected to \(host):\(port) (QUIC, TLS 1.3)")
+                        return t
+                    } catch {
+                        lastError = error
+                        let detail = Self.describeDialError(error)
+                        if attempt < attempts {
+                            log("transport: QUIC 建连尝试 \(attempt)/\(attempts) 失败（\(detail)）；\(quicRetryDelayMs)ms 后重试 QUIC")
+                            Thread.sleep(forTimeInterval: Double(quicRetryDelayMs) / 1000.0)
+                        }
+                    }
                 }
+                let reason = lastError.map(Self.describeDialError) ?? "unknown"
+                log("transport: QUIC 不可用（已尝试 \(attempts) 次，原因：\(reason)）；降级回退 TCP")
+            } else {
+                log("transport: 当前系统不支持 QUIC（需要 macOS 26+）；使用 TCP")
             }
             let t = LegacyTCPTransport(try tcpConnect(host: host, port: port))
             log("connected to \(host):\(port)")
             return t
         }
+    }
+
+    private static func describeDialError(_ error: Error) -> String {
+        if let q = error as? QUICTransportError { return q.description }
+        let ns = error as NSError
+        return "\(ns.domain)#\(ns.code): \(ns.localizedDescription)"
     }
 
     /// GUI 的传输选择：环境变量 `BOLTKVM_CLIENT_TRANSPORT=auto|quic`，默认

@@ -203,4 +203,37 @@ func testAddressPickPrefersBridge() {
                    "198.51.100.7", "占位 0.0.0.0 不参与")
     XCTAssertNil(ServiceAddressResolver.pick([]))
 }
+
+    /// T1：Bonjour 附近主机广播 `quic == true` 时，直连构造的临时 SavedHost 必须
+    /// 默认采用 `.auto`（而非 `nil` 静默落回 TCP）；`quic == false` 保持 nil。
+    func testNearbyHostTransientDefaultsToAutoWhenQuicSupported() {
+        let quicHost = DiscoveredHost(name: "mini-host", host: "192.0.2.20", port: 7474,
+                                      fingerprintPrefix: "A1B2 C3D", link: .thunderboltBridge, quic: true)
+        let transientQuic = HostListModel.transientHost(for: quicHost, pskAccount: "192.0.2.20:7474")
+        XCTAssertEqual(transientQuic.transport, ServerTransportChoice.auto.rawValue,
+                       "Bonjour d.quic == true 必须默认使用 auto 传输")
+
+        let tcpHost = DiscoveredHost(name: "old-mini", host: "192.0.2.21", port: 7474,
+                                     fingerprintPrefix: "A1B2 C3D", link: .thunderboltBridge, quic: false)
+        let transientTCP = HostListModel.transientHost(for: tcpHost, pskAccount: nil)
+        XCTAssertNil(transientTCP.transport, "Bonjour d.quic == false 保持默认 nil")
+    }
+
+    /// T1：客户端状态栏必须显式指示当前实际生效的传输层（QUIC / TCP）。
+    func testClientControllerStatusLineShowsActiveTransport() {
+        let quicLine = ClientController.formatStatusLine(
+            stateText: "已连接", transport: .quic, statsText: "60 fps · 2400 Mbps",
+            isActive: true, scalePercent: 92, streamColor: .wide)
+        XCTAssertEqual(quicLine, "已连接 · QUIC · 60 fps · 2400 Mbps · 92% · P3")
+
+        let tcpLine = ClientController.formatStatusLine(
+            stateText: "已连接", transport: .tcp, statsText: "60 fps · 2400 Mbps",
+            isActive: true, scalePercent: 100, streamColor: .standard)
+        XCTAssertEqual(tcpLine, "已连接 · TCP · 60 fps · 2400 Mbps")
+
+        let idleLine = ClientController.formatStatusLine(
+            stateText: "未连接", transport: .quic, statsText: "",
+            isActive: false, scalePercent: 100, streamColor: .standard)
+        XCTAssertEqual(idleLine, "未连接")
+    }
 }

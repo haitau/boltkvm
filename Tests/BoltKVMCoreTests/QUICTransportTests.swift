@@ -2,6 +2,7 @@ import XCTest
 @testable import BoltKVMCore
 import CryptoKit
 import Darwin
+import Network
 
 /// T10 QUIC 多流传输与本机回环验证。
 ///
@@ -1134,5 +1135,214 @@ final class QUICTransportTests: XCTestCase {
         XCTAssertThrowsError(try QUICEngine.popFrame(&badCarry, readOffset: &badOffset)) { err in
             XCTAssertEqual((err as? POSIXError)?.code, .EBADMSG)
         }
+    }
+
+    // MARK: - T1 可观测性 / connectAsClient 超时与 waiting / mergedQueue 背压
+
+    /// 1. 流错误必须保留原始错误与结构化上下文日志，禁止静默替换成无上下文 ECONNRESET。
+    func testQUICStreamErrorPreservesOriginalErrorAndLogsStructuredContext() throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("QUICEngine requires macOS 26+")
+        }
+        let logLock = NSLock()
+        nonisolated(unsafe) var captured: [String] = []
+        QUICEngine.diagnosticLogObserver = { line in
+            logLock.lock()
+            captured.append(line)
+            logLock.unlock()
+        }
+        defer { QUICEngine.diagnosticLogObserver = nil }
+
+        // 1a. pumpStream 阶段 NWError.tls 必须原样保留并记录 stream/tag/phase/status。
+        let engineA = QUICEngine(isClient: true)
+        engineA.recordStreamError(NWError.tls(-9806), phase: "pumpStream", cls: .video)
+        XCTAssertThrowsError(try engineA.recvFrame()) { err in
+            guard case let NWError.tls(status) = err else {
+                return XCTFail("TLS error must not be swallowed into ECONNRESET, got \(err)")
+            }
+            XCTAssertEqual(status, -9806)
+        }
+
+        // 1b. adopt 阶段 POSIXError(.EPROTO) 必须原样保留并记录 phase=adopt。
+        let engineB = QUICEngine(isClient: false)
+        engineB.recordStreamError(POSIXError(.EPROTO), phase: "adopt", cls: nil)
+        XCTAssertThrowsError(try engineB.recvFrame()) { err in
+            XCTAssertEqual((err as? POSIXError)?.code, .EPROTO,
+                           "adopt EPROTO must not be swallowed into ECONNRESET, got \(err)")
+        }
+
+        let logs = logLock.withLock { captured }
+        XCTAssertTrue(logs.contains { $0.contains("phase=pumpStream") && $0.contains("stream=video") && $0.contains("tag=0x56") && $0.contains("-9806") },
+                      "missing structured pumpStream log, got: \(logs)")
+        XCTAssertTrue(logs.contains { $0.contains("phase=adopt") && $0.contains("code=\(POSIXErrorCode.EPROTO.rawValue)") },
+                      "missing structured adopt log, got: \(logs)")
+
+        // 1c. 真实回环注入带 FLAG_ENCRYPTED 的跨版本非法帧：对端 pumpStream 必须抛 EPROTO 并留日志。
+        let (server, client, handle) = try makeAuthenticatedQUICPair()
+        defer { client.close(); server.close(); handle.close() }
+        try client.send(header: PacketHeader(type: .command, flags: FLAG_ENCRYPTED, ptsMicros: 0, payloadLength: 4),
+                        payload: Data([1, 2, 3, 4]))
+        XCTAssertThrowsError(try server.recvFrame(from: .control)) { err in
+            XCTAssertEqual((err as? POSIXError)?.code, .EPROTO,
+                           "real pumpStream EPROTO must propagate without being masked as ECONNRESET, got \(err)")
+        }
+        logLock.lock()
+        let allLogs = captured
+        logLock.unlock()
+        XCTAssertTrue(allLogs.contains { $0.contains("phase=pumpStream") && $0.contains("stream=control") && $0.contains("tag=0x43") },
+                      "missing real loopback pumpStream structured log, got: \(allLogs)")
+    }
+
+    /// 2. connectAsClient 的 `.waiting(err)` 状态处理与超时清理。
+    func testQUICConnectWaitingStatesAndTimeoutCleanup() async throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("QUICEngine requires macOS 26+")
+        }
+        let logLock = NSLock()
+        nonisolated(unsafe) var captured: [String] = []
+        QUICEngine.diagnosticLogObserver = { line in
+            logLock.lock()
+            captured.append(line)
+            logLock.unlock()
+        }
+        defer { QUICEngine.diagnosticLogObserver = nil }
+
+        // 2a. 不可达端口 (.waiting(.posix(.ECONNREFUSED))) 立刻失败，不再干等超时。
+        let refusedAwaiter = QUICEngine.ConnectAwaiter(endpointLabel: "127.0.0.1:9999")
+        do {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                refusedAwaiter.install(cont)
+                refusedAwaiter.handleState(.waiting(.posix(.ECONNREFUSED)))
+            }
+            XCTFail("ECONNREFUSED waiting state must fail immediately")
+        } catch {
+            XCTAssertEqual((error as? POSIXError)?.code, .ECONNREFUSED)
+        }
+
+        // 2b. 瞬态 waiting (.ENETDOWN) 超时时必须保留 waiting 诊断信息。
+        let transientAwaiter = QUICEngine.ConnectAwaiter(endpointLabel: "192.0.2.20:7474")
+        do {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                transientAwaiter.install(cont)
+                transientAwaiter.handleState(.waiting(.posix(.ENETDOWN)))
+                transientAwaiter.handleTimeout()
+            }
+            XCTFail("timeout after transient waiting must throw")
+        } catch let qErr as QUICTransportError {
+            guard case .handshakeTimeout(let detail) = qErr else {
+                return XCTFail("expected handshakeTimeout, got \(qErr)")
+            }
+            XCTAssertTrue(detail?.contains("NWError.posix(\(POSIXErrorCode.ENETDOWN.rawValue)") == true,
+                          "timeout detail should carry waiting error, got \(String(describing: detail))")
+        }
+
+        // 2c. 瞬态 waiting 后转为 .ready 必须正常成功。
+        let recoverAwaiter = QUICEngine.ConnectAwaiter(endpointLabel: "192.0.2.20:7474")
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            recoverAwaiter.install(cont)
+            recoverAwaiter.handleState(.waiting(.posix(.ENETDOWN)))
+            recoverAwaiter.handleState(.ready)
+        }
+
+        // 2d. 真实 UDP 黑洞端口：connectAsClient 超时后必须在限定时间内返回并记录超时日志。
+        let udpFD = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+        XCTAssertGreaterThanOrEqual(udpFD, 0)
+        defer { Darwin.close(udpFD) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bound = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(udpFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(bound, 0)
+        var outAddr = sockaddr_in()
+        var outLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let gsn = withUnsafeMutablePointer(to: &outAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(udpFD, $0, &outLen)
+            }
+        }
+        XCTAssertEqual(gsn, 0)
+        let blackholePort = UInt16(bigEndian: outAddr.sin_port)
+
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        do {
+            let engine = try await QUICEngine.connectAsClient(host: "127.0.0.1", port: blackholePort, timeoutSeconds: 0.25)
+            engine.close()
+            XCTFail("blackhole UDP port must time out")
+        } catch let qErr as QUICTransportError {
+            guard case .handshakeTimeout = qErr else {
+                return XCTFail("expected handshakeTimeout, got \(qErr)")
+            }
+        }
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e9
+        XCTAssertLessThan(elapsed, 2.0, "connect timeout cleanup must finish promptly, took \(elapsed)s")
+
+        let logs = logLock.withLock { captured }
+        XCTAssertTrue(logs.contains { $0.contains("quic: connect waiting") && $0.contains("NWError.posix(\(POSIXErrorCode.ECONNREFUSED.rawValue)") })
+        XCTAssertTrue(logs.contains { $0.contains("quic: connect timeout") && $0.contains("127.0.0.1:\(blackholePort)") })
+    }
+
+    /// 3. mergedQueue 有界背压：单流满载时挂起对应生产者、绝不跨流阻塞 control、
+    /// 消费者取帧或 close() 后立刻恢复。
+    func testQUICMergedQueueBoundedBackpressureAndLaneIsolation() async throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("QUICEngine requires macOS 26+")
+        }
+        let tiny = QUICEngine.LaneLimits(maxFrames: 2, maxBytes: 4096)
+        let engine = QUICEngine(isClient: true, laneLimits: [
+            .control: tiny, .audio: tiny, .video: tiny, .bulk: tiny,
+        ])
+        defer { engine.close() }
+
+        let hdr1 = PacketHeader(type: .frame, flags: 0, ptsMicros: 1, payloadLength: 64)
+        let hdr2 = PacketHeader(type: .frame, flags: 0, ptsMicros: 2, payloadLength: 64)
+        let hdr3 = PacketHeader(type: .frame, flags: 0, ptsMicros: 3, payloadLength: 64)
+        let body = Data(repeating: 0xAA, count: 64)
+
+        await engine.pushMergedAsync(cls: .video, header: hdr1, payload: body)
+        await engine.pushMergedAsync(cls: .video, header: hdr2, payload: body)
+        XCTAssertEqual(engine.queuedCount(for: .video), 2)
+
+        // 第 3 帧触发 video 流背压挂起。
+        let thirdDone = AtomicFlag()
+        let producer = Task {
+            await engine.pushMergedAsync(cls: .video, header: hdr3, payload: body)
+            thirdDone.set()
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertFalse(thirdDone.isSet, "3rd video frame must suspend while video lane is at capacity")
+        XCTAssertEqual(engine.queuedCount(for: .video), 2, "video queue must stay bounded at maxFrames=2")
+
+        // control 流不受 video 背压影响，立刻入队并可读。
+        let ctrlHdr = PacketHeader(type: .heartbeat, flags: 0, ptsMicros: 99, payloadLength: 4)
+        await engine.pushMergedAsync(cls: .control, header: ctrlHdr, payload: Data([1, 2, 3, 4]))
+        XCTAssertEqual(engine.queuedCount(for: .control), 1)
+        let (gotCtrl, _) = try engine.recvFrame(from: .control)
+        XCTAssertEqual(gotCtrl.ptsMicros, 99)
+
+        // 消费 1 帧 video 后，挂起的第 3 帧生产者立刻恢复入队。
+        let (gotV1, _) = try engine.recvFrame(from: .video)
+        XCTAssertEqual(gotV1.ptsMicros, 1)
+        await producer.value
+        XCTAssertTrue(thirdDone.isSet, "consuming one video frame must wake backpressured producer")
+        let (gotV2, _) = try engine.recvFrame(from: .video)
+        let (gotV3, _) = try engine.recvFrame(from: .video)
+        XCTAssertEqual(gotV2.ptsMicros, 2)
+        XCTAssertEqual(gotV3.ptsMicros, 3)
+
+        // close() 必须唤醒挂起中的生产者不泄漏。
+        await engine.pushMergedAsync(cls: .bulk, header: hdr1, payload: body)
+        await engine.pushMergedAsync(cls: .bulk, header: hdr2, payload: body)
+        let blockedBulk = Task {
+            await engine.pushMergedAsync(cls: .bulk, header: hdr3, payload: body)
+        }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        engine.close()
+        await blockedBulk.value
     }
 }

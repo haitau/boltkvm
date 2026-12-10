@@ -106,15 +106,24 @@ final class HostListModel: ObservableObject {
 
     // MARK: - Actions
 
+    /// 由 Bonjour 附近发现记录构造直连临时 SavedHost：若对端广播支持 QUIC
+    /// （`d.quic == true`），默认采用 `.auto`（优先 QUIC，不可用时显式降级 TCP），
+    /// 不再留 `nil` 静默落回 TCP。
+    static func transientHost(for discovered: DiscoveredHost, pskAccount: String?) -> SavedHost {
+        SavedHost(name: discovered.name, host: discovered.host, port: discovered.port,
+                  pskAccount: pskAccount,
+                  width: nil, height: nil,
+                  transport: discovered.quic ? ServerTransportChoice.auto.rawValue : nil)
+    }
+
     /// 双击/回车连接。附近行双击 = 直连：包成临时 SavedHost 走既有连接流程
     /// （没有存过钥匙的会在认证时被拒，与手动填 IP 一致）。
     func connectSelected() {
         if let d = selectedNearby {
             guard !d.host.isEmpty else { return }
             let account = "\(d.host):\(d.port)"
-            let transient = SavedHost(name: d.name, host: d.host, port: d.port,
-                                      pskAccount: HostSecrets.get(account: account) != nil ? account : nil,
-                                      width: nil, height: nil)
+            let psk = HostSecrets.get(account: account) != nil ? account : nil
+            let transient = Self.transientHost(for: d, pskAccount: psk)
             Prefs.lastSelectedHostID = nil
             onConnect?(transient)
             return
