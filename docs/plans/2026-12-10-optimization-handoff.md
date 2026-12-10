@@ -72,7 +72,7 @@
 
 1. 复验基线：`./scripts/test.sh` 应全绿（`3752de0` 修复后回退路径可用）。【已复验 2026-12-10：license 阻塞已解除，首次全量 XCTest 抓出 T12 用例自身的计数器错位——destination 复写路径复用了已消耗计数器的解密端，另起独立解密端后 335 测试全绿。】
 2. ~~硬伤 5 决策~~【2026-12-10 用户拍板关闭，维持现状】。
-3. 硬伤 1 拆分（外科式，每文件单独提交）。
+3. 硬伤 1 拆分（外科式，每文件单独提交）。【进行中，断点与操作步骤见 [2026-12-10-refactor-session-handoff.md](2026-12-10-refactor-session-handoff.md)：Protocol.swift 已四分完毕，Server.swift 4/5，剩 Server+Session.swift / Clipboard.swift / ClientController.swift / CLI.swift。】
 4. 实验 C 12 轮双端实测（需真人在场，命令在门禁报告 §3）。
 
 ## 7. 环境与工具链备忘
