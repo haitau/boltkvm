@@ -11,16 +11,18 @@ import Foundation
 /// Renting from a bounded pool keeps the same pages warm across frames.
 ///
 /// Safety model: every rental is wrapped in a `Data(bytesNoCopy:)` whose
-/// custom deallocator returns the buffer to the pool. Ownership is therefore
-/// unique per frame — a consumer (VideoToolbox via `FrameBytes`, the tile
-/// renderer, anything else) may hold the Data as long as it likes; the buffer
-/// just comes back late and the pool allocates meanwhile. No consumer audit
-/// is required for correctness, only for pool sizing.
+/// custom deallocator returns the buffer to the pool — or handed back via
+/// `Rental.release()` on error paths where no Data was ever created.
+/// Ownership is therefore unique per frame — a consumer (VideoToolbox via
+/// `FrameBytes`, the tile renderer, anything else) may hold the Data as long
+/// as it likes; the buffer just comes back late and the pool allocates
+/// meanwhile. No consumer audit is required for correctness, only for pool
+/// sizing.
 final class FrameBufferPool: @unchecked Sendable {
     static let shared = FrameBufferPool()
 
-    /// One checked-out buffer. `makeData` transfers ownership exactly once;
-    /// touching the rental afterwards is a programming error.
+    /// One checked-out buffer. `makeData`/`release` transfer ownership
+    /// exactly once; touching the rental afterwards is a programming error.
     struct Rental {
         let pointer: UnsafeMutableRawPointer
         let capacity: Int
@@ -41,6 +43,15 @@ final class FrameBufferPool: @unchecked Sendable {
             return Data(bytesNoCopy: pointer, count: length,
                         deallocator: .custom { ptr, _ in onReturn(ptr, capacity) })
         }
+
+        /// Explicit error-path counterpart of `makeData`: hands the buffer
+        /// straight back without ever wrapping it in a Data, for the case
+        /// where decryption failed before any consumer saw the rental. Like
+        /// `makeData` it consumes the rental exactly once — the caller must
+        /// not touch the Rental (or the pointer) again afterwards.
+        func release() {
+            onReturn(pointer, capacity)
+        }
     }
 
     private let lock = NSLock()
@@ -50,22 +61,44 @@ final class FrameBufferPool: @unchecked Sendable {
     /// allocation — correct, merely not pooled.
     private let maxIdle = 8
 
+    /// Fresh allocations round up to this step so jittering frame sizes
+    /// (5.1 → 5.2 MiB ProRes) land in the same slot instead of missing the
+    /// pool and faulting in a fresh multi-MB allocation. 512 KiB bounds the
+    /// rounding overhead (~10% on a 5 MiB frame) while absorbing encoder
+    /// size wobble.
+    private static let allocationStep = 512 * 1024
+
     /// Hands out a buffer of at least `minimumCapacity` bytes, reusing an
     /// idle one when possible and allocating otherwise.
     func rent(minimumCapacity: Int) -> Rental {
         lock.lock()
-        if let idx = idle.firstIndex(where: { $0.capacity >= minimumCapacity }) {
+        // Best fit: the smallest idle slot that satisfies the request. A
+        // first-fit scan would let small control-plane-sized frames steal
+        // the 5 MiB slots video needs back a moment later.
+        if let idx = idle.indices.filter({ idle[$0].capacity >= minimumCapacity })
+            .min(by: { idle[$0].capacity < idle[$1].capacity }) {
             let buf = idle.remove(at: idx)
             lock.unlock()
-            return Rental(pointer: buf.pointer, capacity: buf.capacity) { [weak self] ptr, cap in
-                self?.deposit(pointer: ptr, capacity: cap)
-            }
+            return rental(buf.pointer, buf.capacity)
         }
         lock.unlock()
-        let ptr = UnsafeMutableRawPointer.allocate(byteCount: minimumCapacity, alignment: 16)
-        return Rental(pointer: ptr, capacity: minimumCapacity) { [weak self] p, cap in
-            self?.deposit(pointer: p, capacity: cap)
+        let stepped = Self.alignedCapacity(minimumCapacity)
+        let ptr = UnsafeMutableRawPointer.allocate(byteCount: stepped, alignment: 16)
+        return rental(ptr, stepped)
+    }
+
+    private func rental(_ pointer: UnsafeMutableRawPointer, _ capacity: Int) -> Rental {
+        Rental(pointer: pointer, capacity: capacity) { [weak self] ptr, cap in
+            // The pool itself may already be gone (instance pools in tests,
+            // a future teardown path) — the raw pointer must never strand.
+            if let self = self { self.deposit(pointer: ptr, capacity: cap) }
+            else { ptr.deallocate() }
         }
+    }
+
+    private static func alignedCapacity(_ minimum: Int) -> Int {
+        let step = allocationStep
+        return ((max(minimum, 1) + step - 1) / step) * step
     }
 
     private func deposit(pointer: UnsafeMutableRawPointer, capacity: Int) {
@@ -73,6 +106,18 @@ final class FrameBufferPool: @unchecked Sendable {
         if idle.count < maxIdle {
             idle.append((pointer, capacity))
             lock.unlock()
+            return
+        }
+        // Pool full: keep the big buffers. A returning 5 MiB video frame is
+        // worth more to the next frame than a stale small slot, so evict the
+        // smallest slot instead of dropping the incoming buffer. (Freeing
+        // outside the lock keeps the critical section tight.)
+        if let smallest = idle.indices.min(by: { idle[$0].capacity < idle[$1].capacity }),
+           capacity > idle[smallest].capacity {
+            let evicted = idle[smallest]
+            idle[smallest] = (pointer, capacity)
+            lock.unlock()
+            evicted.pointer.deallocate()
         } else {
             lock.unlock()
             pointer.deallocate()

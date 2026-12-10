@@ -141,6 +141,11 @@ final class TCPConnection: @unchecked Sendable {
     /// plaintext is returned as a fresh `Data` owned by the caller.
     private var recvCipherBuf = Data()
 
+    /// Receive-side buffer source for pooled chunked video frames. Production
+    /// always uses the shared pool; tests inject an instance to observe
+    /// return-on-error behaviour directly.
+    var bufferPool: FrameBufferPool = .shared
+
     /// Pins up to 16 non-empty `Data` parts simultaneously as `iovec` entries
     /// and invokes `body` while all raw pointers remain valid.
     private func withPinnedIOVecs(_ parts: ArraySlice<Data>, accumulated: inout [iovec],
@@ -298,7 +303,7 @@ final class TCPConnection: @unchecked Sendable {
                 // frame (the 2026-12-10 page-fault storm). Everything else is
                 // low-rate and takes the plain fresh-Data path.
                 if head.type == .frame || head.type == .tileFrame, ptLen >= SessionCipher.aeadChunkSize {
-                    let rental = FrameBufferPool.shared.rent(minimumCapacity: ptLen)
+                    let rental = bufferPool.rent(minimumCapacity: ptLen)
                     let written: Int
                     do {
                         written = try cipher.openChunked(header: hd, body: wire,
@@ -306,9 +311,9 @@ final class TCPConnection: @unchecked Sendable {
                     } catch {
                         // Authentication failed and this throw tears the session
                         // down, but the rented pages must not strand with the
-                        // dropped Rental: wrap them so the deallocator is the
-                        // one route back to the pool (2026-12-10 audit fix).
-                        _ = rental.makeData(length: 0)
+                        // dropped Rental: release hands the buffer straight
+                        // back to the pool (2026-12-10 audit fix).
+                        rental.release()
                         throw error
                     }
                     return (head, rental.makeData(length: written))
