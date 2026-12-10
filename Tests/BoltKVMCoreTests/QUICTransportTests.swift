@@ -1287,6 +1287,70 @@ final class QUICTransportTests: XCTestCase {
         XCTAssertTrue(logs.contains { $0.contains("quic: connect timeout") && $0.contains("127.0.0.1:\(blackholePort)") })
     }
 
+    /// P2 回归（dial 接缝）：auto 模式 QUIC 重试间隔注入可唤醒 sleep 后，注入
+    /// 实现抛 ECANCELED 时 dial 必须立即中止——旧实现硬编码 Thread.sleep，
+    /// GUI 关窗换代后仍要睡满整段才在下一轮 shouldContinue 退出。
+    func testDialQuicRetrySleepIsInterruptible() throws {
+        guard quicTransportAvailable else {
+            throw XCTSkip("QUIC transport needs macOS 26+ (this host reports otherwise)")
+        }
+        let port = try grabFreeTCPPortThenRelease()
+        nonisolated(unsafe) var sleepCalls = 0
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        // quicRetryDelayMs 故意放大到 10s：注入 sleep 抛错后若仍走满延迟，
+        /// 用例必然超时失败——这正是「可中断」要钉住的行为。
+        XCTAssertThrowsError(try ClientConnector.dial(
+            host: "127.0.0.1", port: port, choice: .auto,
+            quicRetries: 3, quicRetryDelayMs: 10_000,
+            quicTimeoutSeconds: 0.1,
+            quicRetrySleep: { _ in
+                sleepCalls += 1
+                throw POSIXError(.ECANCELED)
+            })) { err in
+            XCTAssertEqual((err as? POSIXError)?.code, .ECANCELED,
+                           "注入 sleep 抛错必须原样上抛中止 dial，got \(err)")
+        }
+        XCTAssertEqual(sleepCalls, 1, "首个重试间隔即中止，不得继续重试链")
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e9
+        XCTAssertLessThan(elapsed, 5.0, "dial 必须在首个 QUIC 尝试后立刻返回，实际 \(elapsed)s")
+    }
+
+    /// P2 回归（dial 接缝）：注入的 sleep 不抛错时 auto 语义不变——QUIC 重试
+    /// 完整走完后仍降级 TCP（端口对 TCP 已关闭，落 ECONNREFUSED）。
+    func testDialQuicRetrySleepCountsRetriesThenFallsBackToTCP() throws {
+        guard quicTransportAvailable else {
+            throw XCTSkip("QUIC transport needs macOS 26+ (this host reports otherwise)")
+        }
+        let port = try grabFreeTCPPortThenRelease()
+        nonisolated(unsafe) var sleepCalls = 0
+        XCTAssertThrowsError(try ClientConnector.dial(
+            host: "127.0.0.1", port: port, choice: .auto,
+            quicRetries: 3, quicRetryDelayMs: 1,
+            quicTimeoutSeconds: 0.1,
+            quicRetrySleep: { _ in sleepCalls += 1 })) { err in
+            XCTAssertEqual((err as? POSIXError)?.code, .ECONNREFUSED,
+                           "QUIC 全部失败后必须仍尝试 TCP 回退（关闭端口即 ECONNREFUSED），got \(err)")
+        }
+        XCTAssertEqual(sleepCalls, 2, "3 次尝试之间应恰好 2 段重试间隔")
+    }
+
+    /// 取一个内核分配的空闲 TCP 端口号后立即释放（dial 重试用例：QUIC 探测
+    /// 与 TCP 连接对此端口都只会失败）。
+    private func grabFreeTCPPortThenRelease() throws -> UInt16 {
+        let probe = try TCPListener(port: 0, bind: "127.0.0.1")
+        defer { probe.close() }
+        var sin = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        XCTAssertEqual(withUnsafeMutablePointer(to: &sin) { raw in
+            raw.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(probe.fd, $0, &len)
+            }
+        }, 0)
+        let port = UInt16(bigEndian: sin.sin_port)
+        XCTAssertGreaterThan(port, 0, "listener must report a kernel-assigned port")
+        return port
+    }
+
     /// 3. mergedQueue 有界背压：单流满载时挂起对应生产者、绝不跨流阻塞 control、
     /// 消费者取帧或 close() 后立刻恢复。
     func testQUICMergedQueueBoundedBackpressureAndLaneIsolation() async throws {

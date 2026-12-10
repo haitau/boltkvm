@@ -210,7 +210,14 @@ final class ClientSession: @unchecked Sendable {
                                 quicRetries: isAuto ? 3 : 1,
                                 quicRetryDelayMs: 600,
                                 quicTimeoutSeconds: isAuto ? 2.5 : 6.0,
-                                shouldContinue: { [weak self] in self?.isCurrent(gen) == true })
+                                shouldContinue: { [weak self] in self?.isCurrent(gen) == true },
+                                // P2：重试间隔改走可唤醒 sleep——关窗/换代时
+                                // 立刻以 ECANCELED 中止，不再等满 600ms。
+                                quicRetrySleep: { [weak self] seconds in
+                                    guard let self, self.sleepInterruptible(seconds, generation: gen) else {
+                                        throw POSIXError(.ECANCELED)
+                                    }
+                                })
                             break
                         } catch {
                             if !self.isCurrent(gen) { return }

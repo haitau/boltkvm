@@ -51,10 +51,16 @@ final class ClientConnector: @unchecked Sendable {
     /// 逐字节一致）；quic 只走 QUICTransport（失败即失败，不回退）；
     /// auto 先试 QUIC（引擎可用时），瞬态窗口内可按 `quicRetries` 优先重试 QUIC，
     /// 全部失败后写明具体 QUIC 失败原因再降级回 TCP。
+    ///
+    /// P2：`quicRetrySleep` 是重试间隔的可注入实现——默认 nil 回退
+    /// Thread.sleep（CLI 行为不变）；GUI 注入 ClientSession 的可唤醒
+    /// sleepInterruptible，关窗换代后立即中止 dial 而不是睡满整段才在
+    /// 下一轮 shouldContinue 退出。抛错（如 ECANCELED）会让 dial 立即失败上抛。
     static func dial(host: String, port: UInt16, choice: ServerTransportChoice,
                      quicRetries: Int = 1, quicRetryDelayMs: UInt64 = 500,
                      quicTimeoutSeconds: Double = 6,
-                     shouldContinue: (() -> Bool)? = nil) throws -> SessionTransport {
+                     shouldContinue: (() -> Bool)? = nil,
+                     quicRetrySleep: ((Double) throws -> Void)? = nil) throws -> SessionTransport {
         switch choice {
         case .tcp:
             let t = LegacyTCPTransport(try tcpConnect(host: host, port: port))
@@ -81,7 +87,11 @@ final class ClientConnector: @unchecked Sendable {
                         let detail = Self.describeDialError(error)
                         if attempt < attempts {
                             log("transport: QUIC 建连尝试 \(attempt)/\(attempts) 失败（\(detail)）；\(quicRetryDelayMs)ms 后重试 QUIC")
-                            Thread.sleep(forTimeInterval: Double(quicRetryDelayMs) / 1000.0)
+                            if let quicRetrySleep {
+                                try quicRetrySleep(Double(quicRetryDelayMs) / 1000.0)
+                            } else {
+                                Thread.sleep(forTimeInterval: Double(quicRetryDelayMs) / 1000.0)
+                            }
                         }
                     }
                 }
