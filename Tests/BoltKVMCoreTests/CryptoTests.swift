@@ -294,4 +294,92 @@ final class CryptoTests: XCTestCase {
             XCTAssertEqual(serverConn.inCipher?.algorithm, .chachaPoly)
         }
     }
+
+    // MARK: - T2 openCombined zero-copy decrypt boundaries & buffer reuse
+
+    /// 验证 `SessionCipher.openCombined` 与既有 `seal` 100% 线协议兼容：
+    /// 空明文、1 字节最小帧、过短帧拒绝、篡改密文/tag/header/错序号验签失败，
+    /// 以及 4–6 MiB 大帧与小帧交替复用同一缓冲时不串帧。
+    func testOpenCombinedBoundaryCasesAndLargeFrameBufferReuse() throws {
+        let keys = deriveSessionKeys(psk: psk, nonce: nonce)
+        for algo in [SessionCipher.Algorithm.aesGCM, .chachaPoly] {
+            let sender = SessionCipher(key: keys.s2c, algorithm: algo)
+            let receiver = SessionCipher(key: keys.s2c, algorithm: algo)
+
+            // 共享复用缓冲（模拟 TCPConnection.recvCipherBuf，前置 12 字节 nonce 预留区）
+            var reusableBuf = Data()
+            func placeInReusableBuf(_ wireBody: Data) -> Int {
+                let needed = SessionCipher.nonceSize + wireBody.count
+                if reusableBuf.count < needed { reusableBuf.count = needed }
+                reusableBuf.replaceSubrange(SessionCipher.nonceSize..<needed, with: wireBody)
+                return wireBody.count
+            }
+
+            // 1. 过短帧（<16B）必须抛 EBADMSG 且不得推进 nonce 计数器。
+            for shortLen in [0, 1, 15] {
+                var tinyBuf = Data(count: SessionCipher.nonceSize + shortLen)
+                XCTAssertThrowsError(try receiver.openCombined(
+                    header: Data(repeating: 0, count: HEADER_SIZE),
+                    buffer: &tinyBuf,
+                    payloadLength: shortLen
+                )) { err in
+                    XCTAssertEqual((err as? POSIXError)?.code, .EBADMSG)
+                }
+            }
+
+            // 2. 空明文、1 字节、4 MiB、6 MiB、64 字节（小帧紧跟 6 MiB 大帧检验尾部脏字节不串帧）
+            let sizes = [0, 1, 17, 4 << 20, 6 << 20, 64, 5 << 20]
+            for (idx, size) in sizes.enumerated() {
+                var plain = Data(count: size)
+                plain.withUnsafeMutableBytes { raw in
+                    let seed = UInt8(truncatingIfNeeded: idx &* 37 &+ 11)
+                    for i in stride(from: 0, to: raw.count, by: 4096) {
+                        raw[i] = seed ^ UInt8(truncatingIfNeeded: i >> 12)
+                    }
+                    if raw.count > 0 {
+                        raw[0] = seed
+                        raw[raw.count - 1] = ~seed
+                    }
+                }
+                let sealed = sender.seal(packet(type: .frame, flags: 1, ptsMicros: Int64(idx), payload: plain))
+                let header = Data(sealed.prefix(HEADER_SIZE))
+                let wireBody = sealed.dropFirst(HEADER_SIZE)
+                let payloadLen = placeInReusableBuf(Data(wireBody))
+                let opened = try receiver.openCombined(header: header, buffer: &reusableBuf, payloadLength: payloadLen)
+                XCTAssertEqual(opened, plain, "algo=\(algo) idx=\(idx) size=\(size) mismatch")
+            }
+
+            // 3. 篡改密文 1 bit、篡改 tag 1 bit、篡改 AAD 1 bit、错 nonce 必须全部拒收。
+            let sample = SessionCipher(key: keys.c2s, algorithm: algo)
+                .seal(packet(type: .frame, flags: 0, ptsMicros: 9, payload: Data(repeating: 0x55, count: 1024)))
+            let sampleHeader = Data(sample.prefix(HEADER_SIZE))
+            let sampleBody = Data(sample.dropFirst(HEADER_SIZE))
+
+            // 3a. 篡改密文 1 bit
+            var badCtBuf = Data(count: SessionCipher.nonceSize) + sampleBody
+            badCtBuf[SessionCipher.nonceSize + 10] ^= 0x01
+            XCTAssertThrowsError(try SessionCipher(key: keys.c2s, algorithm: algo)
+                .openCombined(header: sampleHeader, buffer: &badCtBuf, payloadLength: sampleBody.count))
+
+            // 3b. 篡改 tag 1 bit（末字节）
+            var badTagBuf = Data(count: SessionCipher.nonceSize) + sampleBody
+            badTagBuf[badTagBuf.count - 1] ^= 0x80
+            XCTAssertThrowsError(try SessionCipher(key: keys.c2s, algorithm: algo)
+                .openCombined(header: sampleHeader, buffer: &badTagBuf, payloadLength: sampleBody.count))
+
+            // 3c. 篡改 header (AAD)
+            var badHeader = sampleHeader
+            badHeader[5] = PacketType.input.rawValue
+            var goodBufForBadHeader = Data(count: SessionCipher.nonceSize) + sampleBody
+            XCTAssertThrowsError(try SessionCipher(key: keys.c2s, algorithm: algo)
+                .openCombined(header: badHeader, buffer: &goodBufForBadHeader, payloadLength: sampleBody.count))
+
+            // 3d. nonce 错位（先推进 1 帧再解第 0 帧）
+            let desyncReceiver = SessionCipher(key: keys.c2s, algorithm: algo)
+            _ = try? desyncReceiver.open(header: sampleHeader, body: Data(repeating: 0, count: 32))
+            var validBuf = Data(count: SessionCipher.nonceSize) + sampleBody
+            XCTAssertThrowsError(try desyncReceiver
+                .openCombined(header: sampleHeader, buffer: &validBuf, payloadLength: sampleBody.count))
+        }
+    }
 }

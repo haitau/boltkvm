@@ -139,11 +139,15 @@ final class SessionPump {
         var lastLong = last
         while true {
             if let deadline, DispatchTime.now() >= deadline { return }
-            let (header, payload) = try transport.recvFrame()
-            // 计数（packets/lastType/窗口总量）统一在 handleFrame 的锁内做，
-            // TCP 与 QUIC 两条路径口径一致。
-            try handleFrame(header, payload,
-                            window: &winPackets, winFrames: &winFrames, winBytes: &winBytes)
+            // 每帧独立 autoreleasepool：防止长驻收包线程的隐式池滞留
+            // Foundation/CoreMedia/VideoToolbox 临时桥接对象（T2 内存治理）。
+            try autoreleasepool {
+                let (header, payload) = try transport.recvFrame()
+                // 计数（packets/lastType/窗口总量）统一在 handleFrame 的锁内做，
+                // TCP 与 QUIC 两条路径口径一致。
+                try handleFrame(header, payload,
+                                window: &winPackets, winFrames: &winFrames, winBytes: &winBytes)
+            }
             let now = DispatchTime.now().uptimeNanoseconds
             if now - last >= 1_000_000_000 {
                 onWindow?(Window(packets: winPackets, frames: winFrames,
@@ -175,9 +179,11 @@ final class SessionPump {
         if requireAuthenticatedTransport {
             while !isAuthenticated {
                 if let deadline, DispatchTime.now() >= deadline { return }
-                let (header, payload) = try transport.recvFrame()
-                var w = 0; var f = 0; var b = 0
-                try handleFrame(header, payload, window: &w, winFrames: &f, winBytes: &b)
+                try autoreleasepool {
+                    let (header, payload) = try transport.recvFrame()
+                    var w = 0; var f = 0; var b = 0
+                    try handleFrame(header, payload, window: &w, winFrames: &f, winBytes: &b)
+                }
             }
             // allowKeepAlive 在 onAuthOk 回调里被调用；这里再兜底一次，保证
             // 认证完成时间同步 ping 一定放行。
@@ -199,10 +205,15 @@ final class SessionPump {
                 let auxiliary = cls != .control
                 while true {
                     do {
-                        let (header, payload) = try self.transport.recvFrame(from: cls)
-                        var w = 0; var f = 0; var b = 0
-                        try self.handleFrame(header, payload,
-                                             window: &w, winFrames: &f, winBytes: &b)
+                        // 每帧独立 autoreleasepool：GCD 并发队列工作线程在块返回前
+                        // 不会排空线程级池；无此围栏时每帧视频载荷桥接对象永久滞留
+                        // （实测 6K ProRes 60fps 64s 泄漏 18.3 GB）。
+                        try autoreleasepool {
+                            let (header, payload) = try self.transport.recvFrame(from: cls)
+                            var w = 0; var f = 0; var b = 0
+                            try self.handleFrame(header, payload,
+                                                 window: &w, winFrames: &f, winBytes: &b)
+                        }
                     } catch {
                         if auxiliary, Self.isIdleTimeout(error) { continue }
                         // 断线/协议错误：记住第一个错误作为 run() 的抛出值，

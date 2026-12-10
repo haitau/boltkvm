@@ -1,4 +1,6 @@
 import XCTest
+import CryptoKit
+import Darwin
 @testable import BoltKVMCore
 
 /// Wire format: the two machines must agree byte for byte, so these tests pin the
@@ -252,5 +254,80 @@ final class ProtocolTests: XCTestCase {
             let c = SessionConfig(width: w, height: h, quality: 0)
             XCTAssertNil(SessionConfig.decode(c.encode()), "\(w)x\(h) should be refused")
         }
+    }
+
+    // MARK: - T2 TCP recvFrame combined path & FrameBytes autorelease guard
+
+    /// TCPConnection.recvFrame 经 openCombined 解密：覆盖空载荷、1 字节、
+    /// 4 MiB、6 MiB 与紧随其后的小帧，验证与既有 send(header:payload:) 线协议兼容且不串帧。
+    func testTCPRecvFrameCombinedPathWireCompatWithLargeFrames() throws {
+        var fds: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        let sender = TCPConnection(fd: fds[0])
+        let receiver = TCPConnection(fd: fds[1])
+        defer { sender.close(); receiver.close() }
+
+        let key = SymmetricKey(size: .bits256)
+        sender.setSessionCiphers(send: SessionCipher(key: key, algorithm: .aesGCM), recv: nil)
+        receiver.setSessionCiphers(send: nil, recv: SessionCipher(key: key, algorithm: .aesGCM))
+
+        let sizes = [0, 1, 4 << 20, 6 << 20, 32]
+        var expected: [Data] = []
+        for (i, size) in sizes.enumerated() {
+            var d = Data(count: size)
+            if size > 0 {
+                d[0] = UInt8(i &+ 1)
+                d[size - 1] = UInt8(255 - i)
+                if size >= 4096 { d[size / 2] = UInt8(0xA0 ^ i) }
+            }
+            expected.append(d)
+        }
+
+        let sendDone = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var sendErr: Error?
+        DispatchQueue.global().async {
+            do {
+                for (i, payload) in expected.enumerated() {
+                    try sender.send(
+                        header: PacketHeader(type: .frame, flags: 1, ptsMicros: Int64(i),
+                                             payloadLength: UInt32(payload.count)),
+                        payload: payload
+                    )
+                }
+            } catch {
+                sendErr = error
+            }
+            sendDone.signal()
+        }
+
+        for (i, want) in expected.enumerated() {
+            let (hdr, got) = try receiver.recvFrame()
+            XCTAssertEqual(hdr.type, .frame)
+            XCTAssertEqual(hdr.ptsMicros, Int64(i))
+            XCTAssertEqual(got, want, "TCP recvFrame combined path mismatch at frame \(i) (size=\(want.count))")
+        }
+        XCTAssertEqual(sendDone.wait(timeout: .now() + 15), .success)
+        XCTAssertNil(sendErr)
+    }
+
+    /// T2 内存治理护栏：VideoDecoder.FrameBytes.pointer 读取底层字节指针时
+    /// 绝不得触发 NSData.bytes 的 NS_RETURNS_INNER_POINTER autorelease 滞留；
+    /// 即使调用线程不排空外层 autoreleasepool，FrameBytes 释放后底层 __NSSwiftData
+    /// 也必须立刻释放（weak 引用归 nil）。
+    func testFrameBytesPointerDoesNotAutoreleaseRetainBackingData() {
+        weak var weakBacking: AnyObject?
+        do {
+            var payload = Data(count: 1 << 20)
+            payload[0] = 0x5A
+            payload[(1 << 20) - 1] = 0xA5
+            let box = VideoDecoder.FrameBytes(payload)
+            weakBacking = box.bytes as AnyObject
+            XCTAssertNotNil(weakBacking)
+            let ptr = box.pointer
+            XCTAssertNotNil(ptr)
+            XCTAssertEqual(ptr?.load(as: UInt8.self), 0x5A)
+        }
+        XCTAssertNil(weakBacking,
+                     "FrameBytes.pointer must not retain backing __NSSwiftData in an autoreleasepool")
     }
 }

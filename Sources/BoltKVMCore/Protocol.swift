@@ -703,6 +703,8 @@ final class SessionCipher {
         }
     }
 
+    static let nonceSize = 12
+
     func open(header: Data, body: Data) throws -> Data {
         lock.lock()
         defer { lock.unlock() }
@@ -721,6 +723,37 @@ final class SessionCipher {
         case .aesGCM:
             let box = try AES.GCM.SealedBox(nonce: try AES.GCM.Nonce(data: nonceBytes),
                                             ciphertext: ct, tag: tag)
+            return try AES.GCM.open(box, using: key, authenticating: header)
+        }
+    }
+
+    /// Zero-protocol-change combined-buffer decrypt path (T2): `buffer` holds
+    /// `[12B reserved nonce][ciphertext][16B tag]` contiguously (payloadLength =
+    /// ciphertext + 16). Writing the 12-byte counter nonce in place lets CryptoKit
+    /// construct `SealedBox(combined:)` directly without the full-frame
+    /// `Data.append -> memmove` copy that `SealedBox(nonce:ciphertext:tag:)` pays.
+    /// Wire format is byte-identical with v0.18.0–v0.20.0 peers.
+    func openCombined(header: Data, buffer: inout Data, payloadLength: Int) throws -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        guard payloadLength >= 16, buffer.count >= Self.nonceSize + payloadLength else {
+            throw POSIXError(.EBADMSG)
+        }
+        let nonceBytes = nextNonceBytes()
+        buffer.withUnsafeMutableBytes { raw in
+            guard let dst = raw.baseAddress else { return }
+            nonceBytes.withUnsafeBytes { src in
+                guard let srcBase = src.baseAddress else { return }
+                memcpy(dst, srcBase, Self.nonceSize)
+            }
+        }
+        let combined = buffer.prefix(Self.nonceSize + payloadLength)
+        switch algorithm {
+        case .chachaPoly:
+            let box = try ChaChaPoly.SealedBox(combined: combined)
+            return try ChaChaPoly.open(box, using: key, authenticating: header)
+        case .aesGCM:
+            let box = try AES.GCM.SealedBox(combined: combined)
             return try AES.GCM.open(box, using: key, authenticating: header)
         }
     }
@@ -957,15 +990,16 @@ final class TCPConnection: @unchecked Sendable {
         }
     }
 
-    private func recvExactInto(_ out: inout Data, count: Int) throws {
+    private func recvExactInto(_ out: inout Data, offset: Int = 0, count: Int) throws {
         guard beginIO() else { throw POSIXError(.EBADF) }
         defer { endIO() }
-        if out.count < count { out.count = count }
+        let needed = offset + count
+        if out.count < needed { out.count = needed }
         var got = 0
         while got < count {
             let n: Int = out.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> Int in
                 guard let base = raw.baseAddress else { return -1 }
-                return Darwin.recv(fd, base.advanced(by: got), count - got, 0)
+                return Darwin.recv(fd, base.advanced(by: offset + got), count - got, 0)
             }
             if n == 0 { throw POSIXError(.ECONNRESET) }
             if n < 0 {
@@ -998,8 +1032,9 @@ final class TCPConnection: @unchecked Sendable {
         let payloadLen = Int(head.payloadLength)
         if head.flags & FLAG_ENCRYPTED != 0 {
             guard let cipher = inCipher else { throw POSIXError(.EPROTO) }
-            try recvExactInto(&recvCipherBuf, count: payloadLen)
-            return (head, try cipher.open(header: hd, body: recvCipherBuf.prefix(payloadLen)))
+            guard payloadLen >= 16 else { throw POSIXError(.EBADMSG) }
+            try recvExactInto(&recvCipherBuf, offset: SessionCipher.nonceSize, count: payloadLen)
+            return (head, try cipher.openCombined(header: hd, buffer: &recvCipherBuf, payloadLength: payloadLen))
         }
         let body = try recvExact(payloadLen)
         // Once the session ciphers are in place every frame must be sealed: the

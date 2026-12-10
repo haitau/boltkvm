@@ -307,19 +307,34 @@ final class VideoDecoder {
     /// until the frame's output callback has been delivered. The box is
     /// therefore released strictly after the last read — never while VT is
     /// still decoding, which is what makes wrapping the frame in place safe.
-    /// `Data` value semantics keep the wrapped bytes stable: the storage is
-    /// shared with the caller's copy, and any later mutation of either copy
-    /// copies first (COW) instead of writing in place.
-    private final class FrameBytes {
-        let bytes: NSData
-        init(_ data: Data) { bytes = data as NSData }
-        /// Valid for the box's whole lifetime (`NSData.bytes` does not move).
+    ///
+    /// T2 内存治理：`NSData.bytes` 标注了 `NS_RETURNS_INNER_POINTER`，Swift/ObjC
+    /// 互操作每次读取都会执行 `objc_retainAutorelease(bytes)`，在无内层
+    /// `autoreleasepool` 的长循环工作线程里会把每一帧 4–6 MiB `__NSSwiftData`
+    /// 永久滞留至断连（实测 64s 泄漏 18.3 GB）。改用 `CFDataGetBytePtr`
+    /// 直接取只读指针（无 autorelease 语义），同时由 `FrameBytes` 强持有 `CFData`
+    /// 直至 `FreeBlock` 回调释放。
+    internal final class FrameBytes {
+        let bytes: CFData
+        init(_ data: Data) {
+            bytes = (data as NSData) as CFData
+        }
+        /// Valid for the box's whole lifetime (`CFDataGetBytePtr` does not move
+        /// and never autoreleases the backing `__NSSwiftData`).
         var pointer: UnsafeMutableRawPointer? {
-            bytes.length == 0 ? nil : UnsafeMutableRawPointer(mutating: bytes.bytes)
+            let len = CFDataGetLength(bytes)
+            guard len > 0, let ptr = CFDataGetBytePtr(bytes) else { return nil }
+            return UnsafeMutableRawPointer(mutating: ptr)
         }
     }
 
     func decode(_ data: Data, ptsMicros: Int64) {
+        autoreleasepool {
+            decodeInPool(data, ptsMicros: ptsMicros)
+        }
+    }
+
+    private func decodeInPool(_ data: Data, ptsMicros: Int64) {
         guard let session, let format else { return }
         lock.lock()
         let queued = inFlight
