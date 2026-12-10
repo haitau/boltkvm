@@ -14,7 +14,7 @@
 
 ## 下载与安装
 
-最新发布包见 [Releases](https://github.com/haitau/boltkvm/releases)，每次发布附带 `BoltKVM-<版本>.zip` 与同名 `.sha256`。当前最新发布为 **v0.15.0**；**0.19.0** 已完成本地双端部署（10x 升级 T1–T11：传输安全与零拷贝热路径、认证缓存与固定盐默认拒绝、全屏 HUD、门控虚拟屏热切、UDS 控制面、硬件光标同步、脏矩形混合编码 `--codec hybrid`、QUIC 四流与 Bonjour（`--transport quic/auto`，默认仍 TCP）、Promise 懒拉取剪贴板与流式文件），tag 待确认后推送，压测事故与标定记录见 [2026-12-07 Spike 报告](docs/reports/2026-12-07-m3-spikes.md) 与 [热切 panic 报告](docs/reports/2026-12-07-vd-modeswitch-panic.md)。
+最新发布包见 [Releases](https://github.com/haitau/boltkvm/releases)，每次发布附带 `BoltKVM-<版本>.zip` 与同名 `.sha256`。当前最新发布为 **v0.20.0**（2026-12-10）：T1–T3 性能栈（TCP writev 零拷贝热路径、硬件 AES-256-GCM 协商回退 ChaChaPoly、QUIC 单层去重与游标缓冲）、主控端三面板迁 SwiftUI、实机缺陷修复链（切 Space 静默退出、光标卡死、巨型箭头、主机列表单击选中）；双端实测数据与已知项见 [v0.20.0 发布记录](docs/reports/2026-12-10-v0.20.0-release.md) 与 [性能门禁报告](docs/reports/2026-12-08-perf-slimming-gate.md)。此前 0.19.0（10x 升级 T1–T11：传输安全与零拷贝热路径、认证缓存与固定盐默认拒绝、全屏 HUD、门控虚拟屏热切、UDS 控制面、硬件光标同步、脏矩形混合编码 `--codec hybrid`、QUIC 四流与 Bonjour（`--transport quic/auto`，默认仍 TCP）、Promise 懒拉取剪贴板与流式文件）的压测事故与标定记录见 [2026-12-07 Spike 报告](docs/reports/2026-12-07-m3-spikes.md) 与 [热切 panic 报告](docs/reports/2026-12-07-vd-modeswitch-panic.md)。
 
 ```bash
 V=0.15.0
