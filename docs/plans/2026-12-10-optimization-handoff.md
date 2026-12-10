@@ -70,12 +70,12 @@
 
 ## 6. 换环境后的执行清单（按优先级）
 
-1. 复验基线：`./scripts/test.sh` 应全绿（`3752de0` 修复后回退路径可用）。
+1. 复验基线：`./scripts/test.sh` 应全绿（`3752de0` 修复后回退路径可用）。【已复验 2026-12-10：license 阻塞已解除，首次全量 XCTest 抓出 T12 用例自身的计数器错位——destination 复写路径复用了已消耗计数器的解密端，另起独立解密端后 335 测试全绿。】
 2. 硬伤 5 决策（见 §3 选项 A/B/C，先给用户拍板，我的倾向 A=维持现状）。
 3. 硬伤 1 拆分（外科式，每文件单独提交）。
 4. 实验 C 12 轮双端实测（需真人在场，命令在门禁报告 §3）。
 
 ## 7. 环境与工具链备忘
 
-- 本机：CLT + 未授权 Xcode 并存 → `xcrun`/`swift` 走 Xcode 路径会以 69 退出；test.sh 已回退 CLT。XCTest 本体（27 个测试文件，含 T12 新增用例）被 license 阻塞，待用户 `sudo xcodebuild -license` 解锁后全量复跑。
+- 本机：CLT + Xcode 并存；Xcode license 已于 2026-12-10 解除阻塞，test.sh 走 Xcode 工具链全量跑 XCTest（335 测试）。CLT 直连 `swift test` 仍无 XCTest 模块。
 - 回环双端握手验证因单实例锁（在役 GUI 服务端占 7749 前的端口/虚拟屏）未执行；T12 线格式验证全部走 cryptotest 内存往返，未过真实 socket。

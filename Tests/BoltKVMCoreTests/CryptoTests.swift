@@ -417,11 +417,13 @@ final class CryptoTests: XCTestCase {
                 let opened = try dec.openChunked(header: sealed.header, body: wire)
                 XCTAssertEqual(opened, body, "algo=\(algo) size=\(size) roundtrip")
 
-                // destination 复写路径与 fresh-Data 路径结果一致
+                // destination 复写路径与 fresh-Data 路径结果一致（独立计数器
+                // 的新解密端：同一 cipher 的计数器已被上面的往返消耗）
                 let ptLen = try XCTUnwrap(SessionCipher.chunkedPlaintextLength(sealedLength: wire.count))
                 var dst = Data(count: ptLen)
+                let dstDec = SessionCipher(key: keys.s2c, algorithm: algo, chunkedAEAD: true)
                 let written = try dst.withUnsafeMutableBytes { raw in
-                    try dec.openChunked(header: sealed.header, body: wire, destination: raw)
+                    try dstDec.openChunked(header: sealed.header, body: wire, destination: raw)
                 }
                 XCTAssertEqual(written, size, "algo=\(algo) size=\(size) destination length")
                 XCTAssertEqual(dst, body, "algo=\(algo) size=\(size) destination bytes")
