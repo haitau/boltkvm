@@ -6,6 +6,24 @@ import XCTest
 /// 而（附近）那行还写着「地址待解析」，双击连不上。判据两条——host:port
 /// 相等，或握手记下的 PSK 指纹前缀相等（与服务端 Bonjour 广播同源）。
 final class HostListDedupTests: XCTestCase {
+    /// SavedHost 的 transport 字段编码/解码往返（2026-12-10 回归：手写
+    /// encode(to:) 漏掉新字段，用户设置的 QUIC 在下一次 persist 时被静默
+    /// 丢弃——新字段必须同时进 CodingKeys、init(from:) 与 encode(to:)）。
+    func testSavedHostTransportCodableRoundTrip() throws {
+        let quic = SavedHost(name: "mini", host: "10.0.20.2", port: 7474, transport: "quic")
+        let data = try JSONEncoder().encode([quic])
+        let decoded = try JSONDecoder().decode([SavedHost].self, from: data)
+        XCTAssertEqual(decoded.first?.transport, "quic")
+        XCTAssertTrue(String(data: data, encoding: .utf8)!.contains("transport"), "编码结果必须含 transport 键")
+
+        let legacy = SavedHost(name: "old", host: "10.0.20.2", port: 7474)
+        let legacyData = try JSONEncoder().encode([legacy])
+        let legacyDecoded = try JSONDecoder().decode([SavedHost].self, from: legacyData)
+        XCTAssertNil(legacyDecoded.first?.transport, "未设置传输的旧主机保持 nil")
+        let legacyJSON = String(data: legacyData, encoding: .utf8)!
+        XCTAssertFalse(legacyJSON.contains("\"transport\""), "nil transport 不写键，保持旧文件形态")
+    }
+
     private func nearby(_ name: String, host: String, fp: String = "",
                         port: UInt16 = 7474, link: LinkKind = .thunderboltBridge) -> DiscoveredHost {
         DiscoveredHost(name: name, host: host, port: port,

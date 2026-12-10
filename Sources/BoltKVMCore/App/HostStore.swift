@@ -93,6 +93,7 @@ struct SavedHost: Codable, Identifiable, Equatable {
         try c.encodeIfPresent(lastConnected, forKey: .lastConnected)
         try c.encodeIfPresent(pskAccount, forKey: .pskAccount)
         try c.encodeIfPresent(lastSeenFingerprint, forKey: .lastSeenFingerprint)
+        try c.encodeIfPresent(transport, forKey: .transport)
     }
 }
 
