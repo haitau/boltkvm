@@ -1136,6 +1136,85 @@ public enum CLI {
             if wrongKey != nil { print("FAIL[\(label)]: wrong key accepted"); failures += 1 }
         }
 
+        // T12 chunked AEAD: roundtrip across a non-chunk-aligned multi-MB body,
+        // counter interop with unchunked frames on the same cipher, and the
+        // failure modes chunked framing must reject (tampered chunk, swapped
+        // chunks, truncated payload, geometry lies).
+        for (label, algo) in [("chacha20-poly1305", SessionCipher.Algorithm.chachaPoly),
+                              ("aes-gcm", SessionCipher.Algorithm.aesGCM)] {
+            // ~5.3 MB, deliberately not a multiple of the chunk size so the
+            // short-tail chunk path is exercised.
+            let bigSize = (5 << 20) + 12345
+            var bigBytes = [UInt8](repeating: 0, count: bigSize)
+            for i in bigBytes.indices { bigBytes[i] = UInt8((i / 7) & 0xFF) }
+            let bigBody = Data(bigBytes)
+            let plainHead = PacketHeader(type: .frame, flags: 1, ptsMicros: 7,
+                                         payloadLength: UInt32(bigBody.count)).encode()
+
+            let enc = SessionCipher(key: keys.c2s, algorithm: algo, chunkedAEAD: true)
+            let dec = SessionCipher(key: keys.c2s, algorithm: algo, chunkedAEAD: true)
+            let sealed = enc.sealChunked(header: plainHead, body: bigBody)
+            var wire = Data()
+            for p in sealed.parts { wire.append(p) }
+            guard let sealedHead = PacketHeader.decode(sealed.header),
+                  sealedHead.flags & FLAG_CHUNKED != 0,
+                  Int(sealedHead.payloadLength) == wire.count else {
+                print("FAIL[\(label)]: chunked header flags/length"); failures += 1; continue
+            }
+            if (try? dec.openChunked(header: sealed.header, body: wire)) != bigBody {
+                print("FAIL[\(label)]: chunked roundtrip mismatch"); failures += 1
+            }
+
+            // An unchunked frame sealed right after must still open: the
+            // chunked frame consumed exactly chunkCount nonces on both ends.
+            let small = Data((0..<999).map { UInt8($0 & 0xFF) })
+            let smallSealed = enc.seal(header: plainHead, body: small)
+            var smallWire = Data(capacity: smallSealed.ciphertext.count + 16)
+            smallWire.append(smallSealed.ciphertext)
+            smallWire.append(smallSealed.tag)
+            if (try? dec.open(header: smallSealed.header, body: smallWire)) != small {
+                print("FAIL[\(label)]: counter desync after chunked frame"); failures += 1
+            }
+
+            // Fresh decoders for every tamper case (counter state is per-cipher).
+            let chunkLen = SessionCipher.aeadChunkSize + 16
+            // 1. Flip a byte inside the second chunk's ciphertext.
+            var tampered = wire
+            tampered[tampered.index(tampered.startIndex, offsetBy: chunkLen + 7)] ^= 0xFF
+            if (try? SessionCipher(key: keys.c2s, algorithm: algo, chunkedAEAD: true)
+                .openChunked(header: sealed.header, body: tampered)) != nil {
+                print("FAIL[\(label)]: tampered chunk accepted"); failures += 1
+            }
+            // 2. Swap the first two chunks wholesale: position is committed by
+            //    both nonce order and the AAD index, so this must fail.
+            let c1 = wire.index(wire.startIndex, offsetBy: chunkLen)
+            let c2 = wire.index(wire.startIndex, offsetBy: 2 * chunkLen)
+            var swapped = Data()
+            swapped.append(wire[c1..<c2])
+            swapped.append(wire[wire.startIndex..<c1])
+            swapped.append(wire[c2...])
+            if (try? SessionCipher(key: keys.c2s, algorithm: algo, chunkedAEAD: true)
+                .openChunked(header: sealed.header, body: swapped)) != nil {
+                print("FAIL[\(label)]: swapped chunks accepted"); failures += 1
+            }
+            // 3. Truncation breaks the geometry the header commits to.
+            let truncated = wire.dropLast(1)
+            if (try? SessionCipher(key: keys.c2s, algorithm: algo, chunkedAEAD: true)
+                .openChunked(header: sealed.header, body: Data(truncated))) != nil {
+                print("FAIL[\(label)]: truncated payload accepted"); failures += 1
+            }
+            // 4. A monolithic-sealed body passed off as chunked must not open:
+            //    its tag was computed without the chunk-position AAD.
+            let mono = SessionCipher(key: keys.c2s, algorithm: algo).seal(header: plainHead, body: small)
+            var monoWire = Data(capacity: mono.ciphertext.count + 16)
+            monoWire.append(mono.ciphertext)
+            monoWire.append(mono.tag)
+            if (try? SessionCipher(key: keys.c2s, algorithm: algo, chunkedAEAD: true)
+                .openChunked(header: sealed.header, body: monoWire)) != nil {
+                print("FAIL[\(label)]: monolithic frame opened as chunked"); failures += 1
+            }
+        }
+
         // T2 benchmark: compare 4 MB frame seal + open latency for ChaChaPoly vs AES-GCM.
         let frameSize = 4 << 20
         let sampleBody = Data((0..<frameSize).map { UInt8($0 & 0xFF) })
@@ -1178,7 +1257,42 @@ public enum CLI {
                          label, sealMs, sealGBs, openMs, openGBs))
         }
 
-        print(failures == 0 ? "cryptotest PASS (2000 frames, 6 tamper cases, 4MB bench)" : "cryptotest FAILED (\(failures))")
+        // T12: same 4 MB frame through the chunked path — the format every
+        // large video frame uses once both ends negotiate it.
+        for (label, algo) in [("chacha20-poly1305", SessionCipher.Algorithm.chachaPoly),
+                              ("aes-gcm", SessionCipher.Algorithm.aesGCM)] {
+            let enc = SessionCipher(key: keys.c2s, algorithm: algo, chunkedAEAD: true)
+            let dec = SessionCipher(key: keys.c2s, algorithm: algo, chunkedAEAD: true)
+            let warm = enc.sealChunked(header: plainHeader, body: sampleBody)
+            var warmWire = Data()
+            for p in warm.parts { warmWire.append(p) }
+            _ = try? dec.openChunked(header: warm.header, body: warmWire)
+
+            var sealNs: UInt64 = 0
+            var openNs: UInt64 = 0
+            for _ in 0..<rounds {
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                let s = enc.sealChunked(header: plainHeader, body: sampleBody)
+                let t1 = DispatchTime.now().uptimeNanoseconds
+                sealNs += (t1 - t0)
+                var wireBuf = Data()
+                wireBuf.reserveCapacity(frameSize + 1024)
+                for p in s.parts { wireBuf.append(p) }
+                let t2 = DispatchTime.now().uptimeNanoseconds
+                let pt = try? dec.openChunked(header: s.header, body: wireBuf)
+                let t3 = DispatchTime.now().uptimeNanoseconds
+                openNs += (t3 - t2)
+                if pt?.count != frameSize { failures += 1 }
+            }
+            let sealMs = Double(sealNs) / Double(rounds) / 1e6
+            let openMs = Double(openNs) / Double(rounds) / 1e6
+            let sealGBs = (Double(frameSize) / 1e9) / (sealMs / 1e3)
+            let openGBs = (Double(frameSize) / 1e9) / (openMs / 1e3)
+            print(String(format: "bench 4MB chunked [%@]: seal=%.3fms (%.2f GB/s) open=%.3fms (%.2f GB/s)",
+                         label, sealMs, sealGBs, openMs, openGBs))
+        }
+
+        print(failures == 0 ? "cryptotest PASS (2000 frames, 6 tamper cases, chunked roundtrip + 8 chunked tamper cases, 4MB bench)" : "cryptotest FAILED (\(failures))")
         exit(failures == 0 ? 0 : 1)
     }
 

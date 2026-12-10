@@ -193,7 +193,8 @@ final class ClientConnector: @unchecked Sendable {
         try enableClientEncryption(
             conn: transport, nonce: challengeNonce, key: challengeKey,
             forwardSecrecy: flags & FLAG_SUPPORTS_KEY_EXCHANGE != 0,
-            preferAESGCM: flags & FLAG_SUPPORTS_AES_GCM != 0)
+            preferAESGCM: flags & FLAG_SUPPORTS_AES_GCM != 0,
+            preferChunkedAEAD: flags & FLAG_SUPPORTS_CHUNKED_AEAD != 0)
         guard transport.hasSessionCipher else { throw POSIXError(.EPROTO) }
         log("auth ok")
         // 认证通过 = 本端派生密钥与被控端同一把：它的指纹前缀与被控端

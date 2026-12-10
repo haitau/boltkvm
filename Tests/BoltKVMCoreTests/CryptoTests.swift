@@ -382,4 +382,91 @@ final class CryptoTests: XCTestCase {
                 .openCombined(header: sampleHeader, buffer: &validBuf, payloadLength: sampleBody.count))
         }
     }
+
+    /// T12 分片 AEAD：跨块边界与非对齐尾块往返、计数器与整帧交错不串、
+    /// 篡改/换块/截断/几何伪装的拒收、以及 destination 复写路径等价。
+    /// WHY：视频大帧的解密分配从「每帧一个多 MB Data」改为「每块 256 KiB
+    /// + 池化复写」，任何一块的 nonce/AAD 错位都会让页错误风暴换来的内存
+    /// 收益变成认证漏洞，所以位置绑定必须钉死。
+    func testChunkedAEADRoundTripAndTamperRejection() throws {
+        let keys = deriveSessionKeys(psk: psk, nonce: nonce)
+        for algo in [SessionCipher.Algorithm.aesGCM, .chachaPoly] {
+            let plainHead = PacketHeader(type: .frame, flags: 1, ptsMicros: 7,
+                                         payloadLength: 0).encode()
+
+            // 1. 往返：精确多块、单块 + 1 字节尾、单块减 1（块边界几何）
+            for size in [3 * SessionCipher.aeadChunkSize,
+                         SessionCipher.aeadChunkSize + 1,
+                         SessionCipher.aeadChunkSize - 1] {
+                let enc = SessionCipher(key: keys.s2c, algorithm: algo, chunkedAEAD: true)
+                let dec = SessionCipher(key: keys.s2c, algorithm: algo, chunkedAEAD: true)
+                var body = Data(count: size)
+                body.withUnsafeMutableBytes { raw in
+                    for i in stride(from: 0, to: raw.count, by: 4096) {
+                        raw[i] = UInt8(truncatingIfNeeded: i >> 12) ^ 0xA5
+                    }
+                    raw[0] = 0x5A
+                    raw[raw.count - 1] = 0xC3
+                }
+                let sealed = enc.sealChunked(header: plainHead, body: body)
+                var wire = Data()
+                for p in sealed.parts { wire.append(p) }
+                let head = try XCTUnwrap(PacketHeader.decode(sealed.header))
+                XCTAssertTrue(head.flags & FLAG_CHUNKED != 0, "algo=\(algo) size=\(size)")
+                XCTAssertEqual(Int(head.payloadLength), wire.count, "algo=\(algo) size=\(size)")
+                let opened = try dec.openChunked(header: sealed.header, body: wire)
+                XCTAssertEqual(opened, body, "algo=\(algo) size=\(size) roundtrip")
+
+                // destination 复写路径与 fresh-Data 路径结果一致
+                let ptLen = try XCTUnwrap(SessionCipher.chunkedPlaintextLength(sealedLength: wire.count))
+                var dst = Data(count: ptLen)
+                let written = try dst.withUnsafeMutableBytes { raw in
+                    try dec.openChunked(header: sealed.header, body: wire, destination: raw)
+                }
+                XCTAssertEqual(written, size, "algo=\(algo) size=\(size) destination length")
+                XCTAssertEqual(dst, body, "algo=\(algo) size=\(size) destination bytes")
+
+                // 2. 整帧 seal 紧跟其后：分片帧必须恰好消耗 chunkCount 个计数器
+                let small = Data(repeating: 0x77, count: 513)
+                let smallSealed = enc.seal(header: plainHead, body: small)
+                var smallWire = smallSealed.ciphertext
+                smallWire.append(smallSealed.tag)
+                XCTAssertEqual(try dec.open(header: smallSealed.header, body: smallWire), small,
+                               "algo=\(algo) size=\(size) counter desync after chunked frame")
+
+                // 3. 篡改与伪装全部拒收（每个用例独立计数器的新解密端）
+                let chunkLen = SessionCipher.aeadChunkSize + 16
+                func freshDec() -> SessionCipher { SessionCipher(key: keys.s2c, algorithm: algo, chunkedAEAD: true) }
+                // 3a. 第二块密文翻转 1 bit
+                if wire.count > chunkLen + 16 {
+                    var bad = wire
+                    bad[bad.index(bad.startIndex, offsetBy: chunkLen + 3)] ^= 0x02
+                    XCTAssertThrowsError(try freshDec().openChunked(header: sealed.header, body: bad),
+                                         "algo=\(algo) size=\(size) tampered chunk accepted")
+                }
+                // 3b. 前两块整体互换：位置由 nonce 顺序与 AAD 索引双重钉死
+                if wire.count >= 2 * chunkLen {
+                    let c1 = wire.index(wire.startIndex, offsetBy: chunkLen)
+                    let c2 = wire.index(wire.startIndex, offsetBy: 2 * chunkLen)
+                    var swapped = Data()
+                    swapped.append(wire[c1..<c2])
+                    swapped.append(wire[wire.startIndex..<c1])
+                    swapped.append(wire[c2...])
+                    XCTAssertThrowsError(try freshDec().openChunked(header: sealed.header, body: swapped),
+                                         "algo=\(algo) size=\(size) swapped chunks accepted")
+                }
+                // 3c. 截断破坏头部承诺的几何
+                XCTAssertThrowsError(try freshDec().openChunked(header: sealed.header,
+                                                                body: Data(wire.dropLast(1))),
+                                     "algo=\(algo) size=\(size) truncated payload accepted")
+            }
+
+            // 4. 几何函数自身：非分片长度（0、16、17 - 16*n 不一致）拒绝
+            XCTAssertNil(SessionCipher.chunkedPlaintextLength(sealedLength: 0))
+            XCTAssertNil(SessionCipher.chunkedPlaintextLength(sealedLength: 16))
+            XCTAssertEqual(SessionCipher.chunkedPlaintextLength(
+                sealedLength: 3 * SessionCipher.aeadChunkSize + 3 * 16),
+                           3 * SessionCipher.aeadChunkSize)
+        }
+    }
 }

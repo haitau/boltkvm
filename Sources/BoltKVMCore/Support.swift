@@ -238,7 +238,7 @@ func authenticateServer(conn: SessionTransport, secret: String,
             // and ignore the trailing flag byte, so the layout stays compatible.
             var ok = Data([1])
             ok.appendInt64BE(Int64(Date().timeIntervalSince1970 * 1_000_000))
-            ok.append(FLAG_SUPPORTS_KEY_EXCHANGE | FLAG_SUPPORTS_AUDIO_24 | FLAG_SUPPORTS_AES_GCM)
+            ok.append(FLAG_SUPPORTS_KEY_EXCHANGE | FLAG_SUPPORTS_AUDIO_24 | FLAG_SUPPORTS_AES_GCM | FLAG_SUPPORTS_CHUNKED_AEAD)
             try conn.send(packet(type: .authOk, ptsMicros: 0, payload: ok))
             // Auth ok is the last plaintext packet: everything after it is sealed.
             let keys = deriveSessionKeys(psk: accepted.key, nonce: accepted.transportSalt)
@@ -271,12 +271,17 @@ private func awaitClientUpgrade(conn: SessionTransport, key: Data, nonce: Data) 
     if head.type == .authExchange, body.count == 32 || body.count == 33 {
         // The exchange consumed the first frame; the size request (if any)
         // is the next one. A 33-byte payload carries trailing capability flags
-        // (currently FLAG_SUPPORTS_AES_GCM) from a T2+ client.
+        // (FLAG_SUPPORTS_AES_GCM from a T2+ client, FLAG_SUPPORTS_CHUNKED_AEAD
+        // from a T12+ client); the server answers with the intersection it
+        // enabled, the same pattern AES-GCM already used.
         let peerPublic = Data(body.prefix(32))
-        let useAESGCM = body.count == 33 && (body[body.startIndex + 32] & FLAG_SUPPORTS_AES_GCM != 0)
+        let clientCaps: UInt8 = body.count == 33 ? body[body.startIndex + 32] : 0
+        let useAESGCM = clientCaps & FLAG_SUPPORTS_AES_GCM != 0
+        let useChunked = clientCaps & FLAG_SUPPORTS_CHUNKED_AEAD != 0
         guard try finishKeyExchange(conn: conn, key: key, nonce: nonce,
                                     peerPublic: peerPublic,
-                                    algorithm: useAESGCM ? .aesGCM : .chachaPoly) else {
+                                    algorithm: useAESGCM ? .aesGCM : .chachaPoly,
+                                    chunkedAEAD: useChunked) else {
             return nil
         }
         return try conn.nextConfig()
@@ -301,30 +306,35 @@ private extension SessionTransport {
 /// the shared secret (and AES-GCM when both ends confirmed support).
 private func finishKeyExchange(conn: SessionTransport, key: Data, nonce: Data,
                                peerPublic: Data,
-                               algorithm: SessionCipher.Algorithm = .chachaPoly) throws -> Bool {
+                               algorithm: SessionCipher.Algorithm = .chachaPoly,
+                               chunkedAEAD: Bool = false) throws -> Bool {
     let pair = Curve25519.KeyAgreement.PrivateKey()
     let peer = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerPublic)
     let shared = try pair.sharedSecretFromKeyAgreement(with: peer)
     var reply = Data(pair.publicKey.rawRepresentation)
-    if algorithm == .aesGCM {
-        reply.append(FLAG_SUPPORTS_AES_GCM)
-    }
+    // The negotiated mask answers the client's capability byte bit for bit;
+    // a client that sent one understands a trailing byte in either shape.
+    var negotiated: UInt8 = 0
+    if algorithm == .aesGCM { negotiated |= FLAG_SUPPORTS_AES_GCM }
+    if chunkedAEAD { negotiated |= FLAG_SUPPORTS_CHUNKED_AEAD }
+    if negotiated != 0 { reply.append(negotiated) }
     try conn.send(packet(type: .authExchange, ptsMicros: 0, payload: reply))
     installSessionKeys(conn: conn, psk: key, nonce: nonce,
                        extra: shared.withUnsafeBytes { Data($0) },
-                       client: false, algorithm: algorithm)
-    log("auth: forward secrecy on (X25519, cipher=\(algorithm == .aesGCM ? "aes-gcm" : "chacha20-poly1305"))")
+                       client: false, algorithm: algorithm, chunkedAEAD: chunkedAEAD)
+    log("auth: forward secrecy on (X25519, cipher=\(algorithm == .aesGCM ? "aes-gcm" : "chacha20-poly1305")\(chunkedAEAD ? ", chunked-aead" : ""))")
     return true
 }
 
 private func installSessionKeys(conn: SessionTransport, psk: Data, nonce: Data, extra: Data,
-                                client: Bool, algorithm: SessionCipher.Algorithm = .chachaPoly) {
+                                client: Bool, algorithm: SessionCipher.Algorithm = .chachaPoly,
+                                chunkedAEAD: Bool = false) {
     let keys = deriveSessionKeys(psk: psk, nonce: nonce, extra: extra)
     // Both roles install at the same protocol point, but each direction has its
     // own key: the client sends with c2s and reads with s2c, the server the other
     // way round. Swapping them makes the first re-keyed packet fail to decrypt.
-    conn.setSessionCiphers(send: SessionCipher(key: client ? keys.c2s : keys.s2c, algorithm: algorithm),
-                           recv: SessionCipher(key: client ? keys.s2c : keys.c2s, algorithm: algorithm))
+    conn.setSessionCiphers(send: SessionCipher(key: client ? keys.c2s : keys.s2c, algorithm: algorithm, chunkedAEAD: chunkedAEAD),
+                           recv: SessionCipher(key: client ? keys.s2c : keys.c2s, algorithm: algorithm, chunkedAEAD: chunkedAEAD))
 }
 
 /// Installs the session ciphers once the server confirms auth. Both sides set
@@ -332,7 +342,8 @@ private func installSessionKeys(conn: SessionTransport, psk: Data, nonce: Data, 
 /// aligned in each direction. `nonce` is the same transport salt the MAC used.
 func enableClientEncryption(conn: SessionTransport, nonce: Data, key: Data,
                             forwardSecrecy: Bool = false,
-                            preferAESGCM: Bool = false) throws {
+                            preferAESGCM: Bool = false,
+                            preferChunkedAEAD: Bool = false) throws {
     let keys = deriveSessionKeys(psk: key, nonce: nonce)
     conn.setSessionCiphers(send: SessionCipher(key: keys.c2s),
                            recv: SessionCipher(key: keys.s2c))
@@ -340,9 +351,12 @@ func enableClientEncryption(conn: SessionTransport, nonce: Data, key: Data,
 
     let pair = Curve25519.KeyAgreement.PrivateKey()
     var exchangePayload = Data(pair.publicKey.rawRepresentation)
-    if preferAESGCM {
-        exchangePayload.append(FLAG_SUPPORTS_AES_GCM)
-    }
+    // Offer every capability the server advertised in authOk; it answers
+    // with the negotiated mask in the same trailing-byte position.
+    var offered: UInt8 = 0
+    if preferAESGCM { offered |= FLAG_SUPPORTS_AES_GCM }
+    if preferChunkedAEAD { offered |= FLAG_SUPPORTS_CHUNKED_AEAD }
+    if offered != 0 { exchangePayload.append(offered) }
     try conn.send(packet(type: .authExchange, ptsMicros: 0, payload: exchangePayload))
     conn.setRecvTimeout(2)
     // After the handshake the client expects a heartbeat every second and pings
@@ -356,12 +370,14 @@ func enableClientEncryption(conn: SessionTransport, nonce: Data, key: Data,
     }
     let peer = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: body.prefix(32))
     let shared = try pair.sharedSecretFromKeyAgreement(with: peer)
-    let serverConfirmedAESGCM = body.count == 33 && (body[body.startIndex + 32] & FLAG_SUPPORTS_AES_GCM != 0)
-    let algorithm: SessionCipher.Algorithm = (preferAESGCM && serverConfirmedAESGCM) ? .aesGCM : .chachaPoly
+    let serverCaps: UInt8 = body.count == 33 ? body[body.startIndex + 32] : 0
+    let algorithm: SessionCipher.Algorithm =
+        (preferAESGCM && serverCaps & FLAG_SUPPORTS_AES_GCM != 0) ? .aesGCM : .chachaPoly
+    let chunked = preferChunkedAEAD && serverCaps & FLAG_SUPPORTS_CHUNKED_AEAD != 0
     installSessionKeys(conn: conn, psk: key, nonce: nonce,
                        extra: shared.withUnsafeBytes { Data($0) },
-                       client: true, algorithm: algorithm)
-    log("auth: forward secrecy on (X25519, cipher=\(algorithm == .aesGCM ? "aes-gcm" : "chacha20-poly1305"))")
+                       client: true, algorithm: algorithm, chunkedAEAD: chunked)
+    log("auth: forward secrecy on (X25519, cipher=\(algorithm == .aesGCM ? "aes-gcm" : "chacha20-poly1305")\(chunked ? ", chunked-aead" : ""))")
 }
 
 /// Client side of the handshake: parse the challenge (nonce plus an optional

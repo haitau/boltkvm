@@ -29,6 +29,15 @@ let FLAG_SUPPORTS_AUDIO_24: UInt8 = 2
 /// negotiated during the X25519 `authExchange` upgrade. Older peers ignore this
 /// bit and stay on ChaCha20-Poly1305.
 let FLAG_SUPPORTS_AES_GCM: UInt8 = 4
+/// 8 = the peer supports chunked AEAD framing for large frames (T12): each
+/// frame whose plaintext reaches 256 KiB is sealed/opened as independent
+/// 256 KiB chunks (per-chunk counter nonce and tag, header+position as AAD),
+/// bounding every CryptoKit allocation to one chunk so a 6K ProRes frame
+/// never forces a single multi-MB output buffer (the page-fault storm behind
+/// the 2026-12-10 "sent freeze" stall). Negotiated through the same
+/// `authExchange` capability byte as FLAG_SUPPORTS_AES_GCM; either side
+/// missing the bit keeps the monolithic seal format.
+let FLAG_SUPPORTS_CHUNKED_AEAD: UInt8 = 8
 
 enum PacketType: UInt8 {
     /// Not a real type: `decode` maps anything it does not know here so a newer
@@ -577,8 +586,15 @@ func secureRandomNonce(_ count: Int = 32) throws -> Data {
 
 // MARK: - TCP
 
-/// Set in PacketHeader.flags when the payload is ChaCha20-Poly1305 sealed.
+/// Set in PacketHeader.flags when the payload is AEAD-sealed.
 let FLAG_ENCRYPTED: UInt8 = 0x2
+/// Set in PacketHeader.flags (with FLAG_ENCRYPTED) when the payload is
+/// chunked-AEAD (T12): `[ciphertext][tag]` pairs, one per ≤256 KiB plaintext
+/// slice — see `SessionCipher.sealChunked`. Only ever produced after both
+/// ends negotiated FLAG_SUPPORTS_CHUNKED_AEAD; a peer that did not negotiate
+/// it never emits this bit, and a receiver that did not must reject the frame
+/// (it cannot derive the per-chunk counter layout).
+let FLAG_CHUNKED: UInt8 = 0x4
 
 /// Session keys derived from the same PSK the HMAC handshake used, salted with
 /// the server's challenge nonce — no extra round trip, and a fresh key per
@@ -608,17 +624,23 @@ final class SessionCipher {
     }
 
     let algorithm: Algorithm
+    /// Negotiated via FLAG_SUPPORTS_CHUNKED_AEAD (T12): this cipher may seal
+    /// large frames with `sealChunked` and must accept FLAG_CHUNKED frames on
+    /// open. Off by default so pre-T12 call sites and QUIC per-stream
+    /// sub-ciphers keep the monolithic format byte for byte.
+    let chunkedAEAD: Bool
     private let key: SymmetricKey
     private var counter: UInt64 = 0
-    /// The counter must advance exactly once per sealed frame and in the same
-    /// order the bytes hit the wire; two senders on one connection would
-    /// otherwise reuse a nonce (fatal for AEAD) or hand the peer counters in
-    /// the wrong order.
+    /// The counter must advance exactly once per sealed frame (and per chunk,
+    /// in wire order, for chunked frames) and in the same order the bytes hit
+    /// the wire; two senders on one connection would otherwise reuse a nonce
+    /// (fatal for AEAD) or hand the peer counters in the wrong order.
     private let lock = NSLock()
 
-    init(key: SymmetricKey, algorithm: Algorithm = .chachaPoly) {
+    init(key: SymmetricKey, algorithm: Algorithm = .chachaPoly, chunkedAEAD: Bool = false) {
         self.key = key
         self.algorithm = algorithm
+        self.chunkedAEAD = chunkedAEAD
     }
 
     private func nextNonceBytes() -> Data {
@@ -704,6 +726,159 @@ final class SessionCipher {
     }
 
     static let nonceSize = 12
+
+    // MARK: Chunked AEAD (T12)
+
+    /// Plaintext slice size for chunked sealing. 256 KiB bounds every
+    /// CryptoKit input/output allocation to a size the allocator recycles
+    /// cheaply, so 60 fps of multi-MB video frames no longer fault in a fresh
+    /// multi-MB buffer per frame on either end.
+    static let aeadChunkSize = 262_144
+
+    static func chunkCount(plaintextLength: Int) -> Int {
+        max(1, (plaintextLength + aeadChunkSize - 1) / aeadChunkSize)
+    }
+
+    /// Inverse of the chunked wire layout: a chunked payload of
+    /// `sealedLength` bytes holds n = ceil(pt / chunkSize) chunks and
+    /// `sealedLength - 16*n` plaintext bytes. The equation has at most one
+    /// solution (16 ≪ chunkSize), so both ends derive identical chunk
+    /// boundaries from `payloadLength` alone — no per-chunk length prefixes
+    /// on the wire. Returns nil when no consistent layout exists.
+    static func chunkedPlaintextLength(sealedLength: Int) -> Int? {
+        guard sealedLength > 16 else { return nil }
+        let n = max(1, (sealedLength + aeadChunkSize + 15) / (aeadChunkSize + 16))
+        let pt = sealedLength - 16 * n
+        guard pt > 0, (pt + aeadChunkSize - 1) / aeadChunkSize == n else { return nil }
+        return pt
+    }
+
+    /// Per-chunk AAD: the frame header (which already commits to the total
+    /// sealed length and the FLAG_CHUNKED bit) plus the chunk's position. A
+    /// chunk replayed at a different index, in a different frame, or in a
+    /// truncated stream therefore fails authentication.
+    private static func chunkAAD(header: Data, index: Int, count: Int) -> Data {
+        var aad = header
+        var idx = UInt32(index).bigEndian
+        var cnt = UInt32(count).bigEndian
+        withUnsafeBytes(of: &idx) { aad.append(contentsOf: $0) }
+        withUnsafeBytes(of: &cnt) { aad.append(contentsOf: $0) }
+        return aad
+    }
+
+    /// Chunked counterpart of `seal(header:body:)` (T12). Seals `body` in
+    /// `aeadChunkSize` slices — one counter nonce and one 16-byte tag per
+    /// slice — and returns the rewritten header plus the flat
+    /// `[ct₀, tag₀, ct₁, tag₁, …]` part list for scatter-gather writes. The
+    /// nonce counter advances once per chunk in wire order, exactly the order
+    /// `openChunked` re-derives it. Callers hold `TCPConnection.sendLock`
+    /// across this call and the write, as with `seal(header:body:)`.
+    func sealChunked(header plainHeader: Data, body: Data) -> (header: Data, parts: [Data]) {
+        lock.lock()
+        defer { lock.unlock() }
+        var hdr = plainHeader
+        hdr[6] |= FLAG_ENCRYPTED | FLAG_CHUNKED
+        let count = Self.chunkCount(plaintextLength: body.count)
+        let sealedLength = UInt32(body.count + 16 * count)
+        hdr.replaceSubrange(8..<12, with: withUnsafeBytes(of: sealedLength.bigEndian) { Data($0) })
+        var parts: [Data] = []
+        parts.reserveCapacity(count * 2)
+        for i in 0..<count {
+            let aad = Self.chunkAAD(header: hdr, index: i, count: count)
+            let slice = body.dropFirst(i * Self.aeadChunkSize).prefix(Self.aeadChunkSize)
+            let nonceBytes = nextNonceBytes()
+            switch algorithm {
+            case .chachaPoly:
+                let sealed = try! ChaChaPoly.seal(slice, using: key,
+                                                  nonce: try! ChaChaPoly.Nonce(data: nonceBytes),
+                                                  authenticating: aad)
+                parts.append(sealed.ciphertext)
+                parts.append(sealed.tag)
+            case .aesGCM:
+                let sealed = try! AES.GCM.seal(slice, using: key,
+                                               nonce: try! AES.GCM.Nonce(data: nonceBytes),
+                                               authenticating: aad)
+                parts.append(sealed.ciphertext)
+                parts.append(sealed.tag)
+            }
+        }
+        return (hdr, parts)
+    }
+
+    /// Opens a FLAG_CHUNKED payload produced by `sealChunked`, returning the
+    /// plaintext as a fresh Data. Geometry is verified against the sealed
+    /// length before any chunk is touched; every chunk then authenticates
+    /// under the nonce and AAD its wire position implies, so reordering,
+    /// truncation and splicing all fail before the corresponding plaintext
+    /// byte is produced.
+    func openChunked(header: Data, body: Data) throws -> Data {
+        guard let ptLen = Self.chunkedPlaintextLength(sealedLength: body.count) else {
+            throw POSIXError(.EBADMSG)
+        }
+        var out = Data(count: ptLen)
+        lock.lock()
+        defer { lock.unlock() }
+        try out.withUnsafeMutableBytes { dst in
+            try openChunkedLocked(header: header, body: body, destination: dst)
+        }
+        return out
+    }
+
+    /// Pool variant of `openChunked`: plaintext lands in caller-owned storage
+    /// (at least `chunkedPlaintextLength(sealedLength: body.count)` bytes)
+    /// instead of a fresh Data, and the plaintext length is returned. Used by
+    /// the video receive path, whose frames are large, arrive at 60 Hz, and
+    /// benefit from buffer reuse across frames.
+    func openChunked(header: Data, body: Data,
+                     destination: UnsafeMutableRawBufferPointer) throws -> Int {
+        guard let ptLen = Self.chunkedPlaintextLength(sealedLength: body.count) else {
+            throw POSIXError(.EBADMSG)
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        try openChunkedLocked(header: header, body: body, destination: destination)
+        return ptLen
+    }
+
+    /// Shared chunk walk for both chunked opens. The nonce counter advances
+    /// once per chunk attempted — including a chunk whose tag then fails, at
+    /// which point the session is torn down anyway, matching how `open`
+    /// consumes a nonce before its authentication can fail.
+    private func openChunkedLocked(header: Data, body: Data,
+                                   destination: UnsafeMutableRawBufferPointer) throws {
+        guard let ptLen = Self.chunkedPlaintextLength(sealedLength: body.count),
+              destination.count >= ptLen, let dstBase = destination.baseAddress else {
+            throw POSIXError(.EBADMSG)
+        }
+        let count = Self.chunkCount(plaintextLength: ptLen)
+        var srcOffset = body.startIndex
+        var dstOffset = 0
+        for i in 0..<count {
+            let ctLen = min(Self.aeadChunkSize, ptLen - dstOffset)
+            let ct = body[srcOffset..<(srcOffset + ctLen)]
+            let tag = body[(srcOffset + ctLen)..<(srcOffset + ctLen + 16)]
+            let aad = Self.chunkAAD(header: header, index: i, count: count)
+            let nonceBytes = nextNonceBytes()
+            let plain: Data
+            switch algorithm {
+            case .chachaPoly:
+                let box = try ChaChaPoly.SealedBox(nonce: try ChaChaPoly.Nonce(data: nonceBytes),
+                                                   ciphertext: ct, tag: tag)
+                plain = try ChaChaPoly.open(box, using: key, authenticating: aad)
+            case .aesGCM:
+                let box = try AES.GCM.SealedBox(nonce: try AES.GCM.Nonce(data: nonceBytes),
+                                                ciphertext: ct, tag: tag)
+                plain = try AES.GCM.open(box, using: key, authenticating: aad)
+            }
+            plain.withUnsafeBytes { src in
+                if let srcBase = src.baseAddress, src.count > 0 {
+                    memcpy(dstBase.advanced(by: dstOffset), srcBase, src.count)
+                }
+            }
+            srcOffset += ctLen + 16
+            dstOffset += ctLen
+        }
+    }
 
     func open(header: Data, body: Data) throws -> Data {
         lock.lock()
@@ -885,8 +1060,19 @@ final class TCPConnection: @unchecked Sendable {
                                 payloadLength: UInt32(payload.count))
         let headData = head.encode()
         if let cipher = outCipher {
-            let sealed = cipher.seal(header: headData, body: payload)
-            try sendParts([sealed.header, sealed.ciphertext, sealed.tag])
+            // T12: large frames go out as independently sealed 256 KiB chunks
+            // (negotiated via FLAG_SUPPORTS_CHUNKED_AEAD), bounding every
+            // CryptoKit output allocation on this end as well. Smaller frames
+            // keep the monolithic T4 fast path — the chunk count is derived
+            // from the sealed length on the far end, so no other framing
+            // changes.
+            if cipher.chunkedAEAD, payload.count >= SessionCipher.aeadChunkSize {
+                let sealed = cipher.sealChunked(header: headData, body: payload)
+                try sendParts([sealed.header] + sealed.parts)
+            } else {
+                let sealed = cipher.seal(header: headData, body: payload)
+                try sendParts([sealed.header, sealed.ciphertext, sealed.tag])
+            }
         } else {
             try sendParts([headData, payload])
         }
@@ -1033,6 +1219,34 @@ final class TCPConnection: @unchecked Sendable {
         if head.flags & FLAG_ENCRYPTED != 0 {
             guard let cipher = inCipher else { throw POSIXError(.EPROTO) }
             guard payloadLen >= 16 else { throw POSIXError(.EBADMSG) }
+            if head.flags & FLAG_CHUNKED != 0 {
+                // T12: FLAG_CHUNKED is only ever sent after both ends
+                // negotiated FLAG_SUPPORTS_CHUNKED_AEAD. One arriving anyway
+                // means a confused or hostile peer guessing at the per-chunk
+                // counter layout — fail the session.
+                guard cipher.chunkedAEAD else { throw POSIXError(.EBADMSG) }
+                guard let ptLen = SessionCipher.chunkedPlaintextLength(sealedLength: payloadLen) else {
+                    throw POSIXError(.EBADMSG)
+                }
+                // Chunks carry their nonces in the counter (like the
+                // monolithic path), so the ciphertext goes to the reusable
+                // buffer at offset 0 — no in-place nonce reservation needed.
+                try recvExactInto(&recvCipherBuf, offset: 0, count: payloadLen)
+                let wire = recvCipherBuf.prefix(payloadLen)
+                // Video-sized frames decrypt into a pooled buffer whose Data
+                // returns itself to the pool on release: steady-state 6K
+                // traffic then touches the same warm pages frame after frame
+                // instead of faulting in a fresh multi-MB allocation per
+                // frame (the 2026-12-10 page-fault storm). Everything else is
+                // low-rate and takes the plain fresh-Data path.
+                if head.type == .frame || head.type == .tileFrame, ptLen >= SessionCipher.aeadChunkSize {
+                    let rental = FrameBufferPool.shared.rent(minimumCapacity: ptLen)
+                    let written = try cipher.openChunked(header: hd, body: wire,
+                                                         destination: rental.writable)
+                    return (head, rental.makeData(length: written))
+                }
+                return (head, try cipher.openChunked(header: hd, body: wire))
+            }
             try recvExactInto(&recvCipherBuf, offset: SessionCipher.nonceSize, count: payloadLen)
             return (head, try cipher.openCombined(header: hd, buffer: &recvCipherBuf, payloadLength: payloadLen))
         }

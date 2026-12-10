@@ -54,4 +54,6 @@
 | 2026-12-07 | [vd-modeswitch-panic](2026-12-07-vd-modeswitch-panic.md) | T5 虚拟屏模式切换压测事故：WindowServer wedge ×2 → 内核 panic | 压测式原生热切在 27.2.1 判 NO-GO（18:38–18:39 WindowServer watchdog spin ×2，18:40 panic 整机重启）；T5 设计改向：销毁重建为默认路径，热切 API 保留但 `BOLTKVM_VD_HOT_SWITCH=1` 才可达；单次热切安全性与会话内 reconfigureCapture 均未验证，人工复验流程见报告 |
 | 2026-12-08 | [perf-slimming-gate](2026-12-08-perf-slimming-gate.md) | T4 性能门禁：实验 A 本机基准 + 实验 B 双端实测 + T5/T6 执行记录 | T1–T3 本机 4MiB 帧加解密 8.66×；实验 B：干净稳态两栈一致，1GbE 真饱和控制面 P95 QUIC 11.7ms vs TCP 46.2ms；T5/T6 部署后修复链（TAL 退出、光标卡死、巨型箭头、列表单击选中）与已知开放项 |
 | 2026-12-10 | [v0.20.0-release](2026-12-10-v0.20.0-release.md) | v0.20.0 发布记录 | T1–T3 性能栈 + T5/T6 + 实机缺陷修复链；双端部署；已知开放项：卡顿（sent 冻结）根因未定、实验 C 移交用户、T6 行数门禁缺口 |
+<<<<<<< HEAD
 | 2026-12-10 | [v0.20.1-release](2026-12-10-v0.20.1-release.md) | v0.20.1 发布记录（卡顿修复版） | 根因修复：物理内存 15.9 GB → 410.9 MB、活堆降 685×；QUIC 会话产品化（每主机传输选择）；建连超时覆盖四流建流 + dial 重试可中断（评审 P2）；已知开放项：runner 回环 QUIC 抖动、长跑窗口 |
+| 2026-12-10 | [chunked-aead](2026-12-10-chunked-aead.md) | 分片 AEAD（T12）：消除解密整帧分配的页错误风暴 | 大帧 256 KiB 分片密封 + 主控端池化接收缓冲；协商位缺席即旧线格式逐字节不变；cryptotest/XCTest 共 12 个拒绝用例全过；双端实跑与新旧混连未验证 |
