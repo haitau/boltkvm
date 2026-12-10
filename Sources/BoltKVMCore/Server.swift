@@ -128,9 +128,9 @@ final class Server: NSObject, SCStreamOutput {
     /// Owned by the capture queue's tile path; the Lossless Refine encodes on
     /// its own queue and must not race this scratch, so it carries a second
     /// instance (`refineEncoder`).
-    private let dirtyEncoder = DirtyRectEncoder()
+    let dirtyEncoder = DirtyRectEncoder()
     /// Scratch for the refine path (refine timer queue only).
-    private let refineEncoder = DirtyRectEncoder()
+    let refineEncoder = DirtyRectEncoder()
     /// Counters for the tile path; `bytes`/`sent` deliberately include tile
     /// traffic so the mbps figure stays honest, tiles get their own lines.
     var tilesSent = 0
@@ -139,16 +139,16 @@ final class Server: NSObject, SCStreamOutput {
     /// Latest captured frame, retained so the Lossless Refine can re-read its
     /// pixels ~200 ms later (capture delivers nothing while the picture is
     /// static). Hybrid sessions pin exactly one extra buffer of SCK's pool.
-    private var lastPixelBuffer: CVPixelBuffer?
+    var lastPixelBuffer: CVPixelBuffer?
     /// Increments per captured frame; the refine send re-checks it so a frame
     /// that landed while the refine was being encoded cannot be regressed by
     /// older tile bytes going out after it.
-    private var frameGeneration: UInt64 = 0
+    var frameGeneration: UInt64 = 0
     /// True while a Lossless Refine is being encoded/sent; capture frames
     /// cancel it (stale content must never follow fresh content).
-    private var refineInFlight = false
-    private var refineTimer: DispatchSourceTimer?
-    private var refineTimerQueue: DispatchQueue?
+    var refineInFlight = false
+    var refineTimer: DispatchSourceTimer?
+    var refineTimerQueue: DispatchQueue?
 
     /// A single tileFrame payload must fit the wire cap; the Lossless Refine
     /// chunker keeps payloads below this (TCPConnection.maxPayload is 16 MB).
@@ -499,121 +499,6 @@ final class Server: NSObject, SCStreamOutput {
         // Refine (200 ms quiet after lossy output) needs its own clock.
         if codec == .hybrid444 {
             startRefineTimer()
-        }
-    }
-
-    // MARK: T9 hybrid frame path
-
-    /// 50 ms tick: send a full-frame Lossless Refine once the picture has
-    /// been quiet long enough after lossy (HEVC) output. Encoding runs off
-    /// the capture queue; the send re-checks the frame generation so a frame
-    /// that arrived meanwhile cannot be regressed by stale tile bytes.
-    private func startRefineTimer() {
-        let q = DispatchQueue(label: "boltkvm.refine", qos: .utility)
-        refineTimerQueue = q
-        let t = DispatchSource.makeTimerSource(queue: q)
-        t.schedule(deadline: .now() + 0.2, repeating: 0.05)
-        t.setEventHandler { [weak self] in
-            guard let self else { return }
-            self.pumpLosslessRefine()
-        }
-        t.resume()
-        refineTimer = t
-    }
-
-    private func pumpLosslessRefine() {
-        guard !isDisconnected else { return }
-        let now = DispatchTime.now().uptimeNanoseconds
-        lock.lock()
-        guard !closed,
-              !refineInFlight,
-              DirtyRectPathGuard.tileEmissionAllowed(negotiatedCodec: codec),
-              dirtyState.refineDue(nowNanos: now),
-              let pb = lastPixelBuffer else {
-            lock.unlock()
-            return
-        }
-        refineInFlight = true
-        let generation = frameGeneration
-        lock.unlock()
-
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            guard let self else { return }
-            // Full-frame refresh, split into bands: bounded scratch memory and
-            // chunked payloads (one rect is never split across payloads).
-            let bands = DirtyRectMerger.fullFrameBands(width: self.captureWidth, height: self.captureHeight)
-            let payloads = self.refineEncoder.encode(pixelBuffer: pb, rects: bands,
-                                                     mergeRects: false,
-                                                     maxChunkBytes: Self.maxTileChunkBytes)
-            var chunks: [(payload: Data, bytes: Int)] = []
-            if let payloads, !payloads.isEmpty {
-                for p in payloads where p.count <= Self.maxTileChunkBytes + TileFrameLayout.rectCountBytes {
-                    chunks.append((p, p.count))
-                }
-            }
-            self.lock.lock()
-            // A capture frame since the decision means fresher content is on
-            // its way; sending the older pixels now would visibly regress it.
-            let stale = self.frameGeneration != generation
-            if stale || chunks.isEmpty || self.closed {
-                self.refineInFlight = false
-                self.lock.unlock()
-                if chunks.isEmpty && !stale {
-                    self.lock.lock(); self.tilesDropped += 1; self.lock.unlock()
-                    log("refine: encode failed; retrying on the next quiet tick")
-                }
-                return
-            }
-            self.lock.unlock()
-            self.sendTileChunks(chunks, ptsMicros: Int64(Date().timeIntervalSince1970 * 1_000_000))
-            self.lock.lock()
-            self.refineInFlight = false
-            self.dirtyState.noteRefineSent()
-            self.lock.unlock()
-            log("refine: full-frame lossless refresh sent (\(chunks.count) tile packets)")
-        }
-    }
-
-    /// Sends pre-encoded tileFrame payloads through the shared send queue with
-    /// the same closed/queue-byte guards the frame path uses. Callers must
-    /// NOT hold `lock` (the queue admission below takes it).
-    private func sendTileChunks(_ chunks: [(payload: Data, bytes: Int)], ptsMicros: Int64) {
-        for chunk in chunks {
-            let length = chunk.payload.count
-            lock.lock()
-            if closed {
-                tilesDropped += 1
-                lock.unlock()
-                return
-            }
-            if queuedBytes + length > sendByteCap {
-                tilesDropped += 1
-                lock.unlock()
-                continue
-            }
-            queuedBytes += length
-            lock.unlock()
-            let header = PacketHeader(type: .tileFrame, flags: 0, ptsMicros: ptsMicros,
-                                      payloadLength: UInt32(length))
-            sendQueue.async { [weak self] in
-                guard let self else { return }
-                do {
-                    try self.connection.send(header: header, payload: chunk.payload)
-                    self.lock.lock()
-                    self.sent += 1
-                    self.tilesSent += 1
-                    self.tilesBytes += length
-                    self.bytes += length
-                    self.queuedBytes -= length
-                    self.lock.unlock()
-                } catch {
-                    self.lock.lock()
-                    self.queuedBytes -= length
-                    self.closed = true
-                    self.lock.unlock()
-                    self.signalDisconnect()
-                }
-            }
         }
     }
 
@@ -997,23 +882,6 @@ final class Server: NSObject, SCStreamOutput {
         }
     }
 
-    /// T9: hybrid teardown state (refine timer + retained frame), taken out
-    /// synchronously for the same reason as takeClientAudioState. The caller
-    /// releases the returned buffer outside every lock — an in-flight refine
-    /// encode holds its own strong reference, so the buffer outlives it.
-    private func takeHybridTeardownState() -> (timer: DispatchSourceTimer?, buffer: CVPixelBuffer?) {
-        lock.lock()
-        defer { lock.unlock() }
-        let t = refineTimer
-        refineTimer = nil
-        refineTimerQueue = nil
-        let pb = lastPixelBuffer
-        lastPixelBuffer = nil
-        dirtyState = DirtyAreaModeStateMachine()
-        refineInFlight = false
-        return (t, pb)
-    }
-
     func stop() async {
         let audioState = takeClientAudioState()
         if audioState.active {
@@ -1104,7 +972,7 @@ final class Server: NSObject, SCStreamOutput {
     /// when one is pending — client IDR requests and congestion recovery).
     /// Extracted verbatim from the pre-T9 callback so both the hevc/prores
     /// path and the hybrid video sub-mode share exactly the same semantics.
-    private func encodeWithVideoToolbox(pb: CVPixelBuffer, pts: CMTime) {
+    func encodeWithVideoToolbox(pb: CVPixelBuffer, pts: CMTime) {
         if inFlight.wait(timeout: .now()) == .timedOut {
             lock.lock(); dropped += 1; feedTimes.removeValue(forKey: Int64(pts.value)); lock.unlock()
             return
@@ -1135,100 +1003,4 @@ final class Server: NSObject, SCStreamOutput {
     }
 
     /// T9 hybrid per-frame dispatch: read the dirty rects (macOS 27 sample
-    /// attachments — T8 measured the SCStreamUpdateFrame* keys and that the
-    /// coordinates are already capture-buffer pixels), run the adaptive
-    /// state machine, then either send lossless tiles or hand the frame to
-    /// HEVC Low-Latency.
-    private func handleHybridFrame(_ sbuf: CMSampleBuffer, pb: CVPixelBuffer, pts: CMTime) {
-        let now = DispatchTime.now().uptimeNanoseconds
-        // Keep the latest frame alive for the Lossless Refine (capture goes
-        // quiet when the picture is static; the refine re-reads these pixels
-        // later). Swift's CF bridging retains `pb` on assignment and releases
-        // the previous buffer, which may drop the pool's last reference — that
-        // runs outside the critical section by construction (plain assignment).
-        let previous = lastPixelBuffer
-        lock.lock()
-        lastPixelBuffer = pb
-        frameGeneration += 1
-        lock.unlock()
-        _ = previous  // released here, outside the lock
-
-        let rawRects = DirtyRectsAttachment.rects(
-            fromSampleAttachments: CMSampleBufferGetSampleAttachmentsArray(sbuf, createIfNecessary: false) as? [[CFString: Any]])
-
-        lock.lock()
-        let bounds = DirtyRect(x: 0, y: 0, width: captureWidth, height: captureHeight)
-        lock.unlock()
-        let merged = DirtyRectMerger.merge(rawRects, bounds: bounds)
-        lock.lock()
-        let transition = dirtyState.observe(
-            dirtyFraction: DirtyRectMerger.dirtyFraction(merged, bounds: bounds), nowNanos: now)
-        let mode = dirtyState.mode
-        lock.unlock()
-        switch transition {
-        case .enterTiles:
-            log("hybrid: dirty area below threshold sustained \(dirtyState.params.enterHoldNanos / 1_000_000)ms; switching to lossless tiles")
-        case .exitToVideo:
-            log("hybrid: dirty area above exit threshold; back to HEVC low-latency (keyframe forced)")
-            // The client's HEVC reference chain must re-anchor after a tile
-            // stretch: the very first video-mode frame is an IDR.
-            lock.lock(); forceKeyframe = true; lock.unlock()
-        case .none:
-            break
-        }
-
-        if mode == .tiles {
-            sendDirtyRectTiles(rawRects: rawRects, merged: merged, pb: pb, pts: pts)
-        } else {
-            encodeWithVideoToolbox(pb: pb, pts: pts)
-            // HEVC output is lossy; when the picture quiets down the refine
-            // timer owes the client a lossless refresh.
-            lock.lock()
-            dirtyState.noteEncodedVideoFrame(nowNanos: DispatchTime.now().uptimeNanoseconds)
-            lock.unlock()
-        }
-    }
-
-    /// The tile sub-path of a hybrid session. Encodes the frame's merged
-    /// dirty rects losslessly and ships them as tileFrame packets; a frame
-    /// with no dirty rects sends nothing. Falls back to HEVC if the buffer is
-    /// not BGRA8 (can only happen outside the pinned pipeline).
-    private func sendDirtyRectTiles(rawRects: [DirtyRect], merged: [DirtyRect],
-                                    pb: CVPixelBuffer, pts: CMTime) {
-        // Wire-order guard: an HEVC frame encoded just before the state
-        // machine settled on tiles may still be inside VideoToolbox. Drain it
-        // so lossy pixels encoded BEFORE this tile frame cannot land on the
-        // wire AFTER it (stale lossy content over fresh lossless content).
-        // Capped at one low-latency encode; if it never surfaces, the next
-        // exit keyframe/refine repairs.
-        _ = inFlight.wait(timeout: .now() + 0.05)
-        inFlight.signal()
-        // Same latency bookkeeping as the frame path (feedTimes stamped at
-        // capture; the entry is ours to consume — no VT output will look it
-        // up). The capture wall stamp becomes the packet's ptsMicros so the
-        // client's recv-latency metrics work for tiles too.
-        var micros = Int64(Date().timeIntervalSince1970 * 1_000_000)
-        lock.lock()
-        if let feed = feedTimes.removeValue(forKey: Int64(pts.value)) {
-            latencySum += Double(DispatchTime.now().uptimeNanoseconds - feed.host) / 1e6
-            latencyCount += 1
-            micros = feed.wall
-        }
-        // Belt-and-braces: a session that is not hybrid444 must never emit
-        // type 17, no matter what call path reaches here.
-        let drainOK = DirtyRectPathGuard.tileEmissionAllowed(negotiatedCodec: codec)
-        lock.unlock()
-        guard drainOK, !merged.isEmpty else { return }
-
-        guard let payloads = dirtyEncoder.encode(pixelBuffer: pb, rects: rawRects) else {
-            lock.lock(); tilesDropped += 1; lock.unlock()
-            encodeWithVideoToolbox(pb: pb, pts: pts)
-            lock.lock()
-            dirtyState.noteEncodedVideoFrame(nowNanos: DispatchTime.now().uptimeNanoseconds)
-            lock.unlock()
-            return
-        }
-        sendTileChunks(payloads.map { ($0, $0.count) }, ptsMicros: micros)
-    }
-
 }
