@@ -1059,13 +1059,31 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
             }
         }
 
+        /// P2：超时覆盖到哪个阶段。.ready 前 = connect；.ready 后的四流建流
+        /// 阶段 = streams（超时兜底延伸后需要区分诊断口径）。
+        private var phase = "connect"   // guarded by lock
+
+        func enterStreamsPhase() {
+            lock.lock()
+            phase = "streams"
+            lock.unlock()
+        }
+
         func handleTimeout() {
             lock.lock()
             let waitErr = lastWaitingError
+            let phase = self.phase
             lock.unlock()
             let detail = waitErr.map { "waiting: \(QUICEngine.describeError($0))" }
-            QUICEngine.logDiagnostic("quic: connect timeout [phase=connect endpoint=\(endpointLabel)] \(detail ?? "no response")")
+            QUICEngine.logDiagnostic("quic: connect timeout [phase=\(phase) endpoint=\(endpointLabel)] \(detail ?? "no response")")
             resolve(.failure(QUICTransportError.handshakeTimeout(detail: detail)))
+        }
+
+        /// 超时收场的错误详情：建流阶段超时时挂起的 openStream 以拆连接错误
+        /// 返回，catch 侧统一按 handshakeTimeout(detail) 上抛。
+        func timeoutDetail() -> String? {
+            lock.lock(); defer { lock.unlock() }
+            return lastWaitingError.map { "waiting: \(QUICEngine.describeError($0))" }
         }
 
         func handleCancelled() {
@@ -1086,6 +1104,55 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
         }
     }
 
+    /// connectAsClient 的收口盒：建流工作协程、超时任务与调用方取消三方
+    /// 竞速，结果严格只取第一个。迟到的成功必须自行 close 引擎（调用方已
+    /// 按超时/取消收场，不能把迟到的会话泄漏给任何人）。
+    final class ConnectFinishBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Result<QUICEngine, Error>, Never>?
+        private var pending: Result<QUICEngine, Error>?
+        private var resolved = false
+
+        /// 等待结果（先 install 后产出，与先产出后 install 两种时序都正确）。
+        func awaitResult(_ cont: CheckedContinuation<Result<QUICEngine, Error>, Never>) {
+            lock.lock()
+            if let p = pending {
+                pending = nil
+                lock.unlock()
+                cont.resume(returning: p)
+                return
+            }
+            continuation = cont
+            lock.unlock()
+        }
+
+        /// 成功收口；false = 已有结果先行，本次引擎由调用方就地关闭。
+        @discardableResult
+        func succeed(_ engine: QUICEngine) -> Bool {
+            guard resolve(.success(engine)) else { return false }
+            return true
+        }
+
+        /// 失败收口；false = 已有结果先行（丢弃即可）。
+        @discardableResult
+        func fail(_ error: Error) -> Bool {
+            resolve(.failure(error))
+        }
+
+        private func resolve(_ result: Result<QUICEngine, Error>) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            guard !resolved else { return false }
+            resolved = true
+            if let cont = continuation {
+                continuation = nil
+                cont.resume(returning: result)
+            } else {
+                pending = result
+            }
+            return true
+        }
+    }
+
     static func connectAsClient(host: String, port: UInt16, timeoutSeconds: Double) async throws -> QUICEngine {
         let engine = QUICEngine(isClient: true)
         guard let quicPort = NWEndpoint.Port(rawValue: port) else {
@@ -1101,46 +1168,82 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
             awaiter.handleState(state)
         }
         let timeoutNs = UInt64(max(0.05, timeoutSeconds) * 1_000_000_000)
+        // P2：超时此前只覆盖到连接 .ready——timeoutTask 在 .ready 即被取消，
+        // 四条流的 openStream/首字节发送没有兜底，对端 .ready 后不接受流
+        // （或保持连接却永不授予流额度）时建连协程连同同步包装层的信号量
+        // 一起无限悬挂。现在整个「.ready → TLS 1.3 校验 → 四流建流」作为
+        // 工作协程与超时竞速：超时先行则调用方立即收到 handshakeTimeout。
+        //
+        // 新 NetworkConnection API 没有公开的 cancel——挂起中的 openStream
+        // 调用帧持有连接引用，无法外部拆除。残留的挂起协程不阻塞调用方，
+        // 随连接 idleTimeout（makeOptions 的 30s 兜底）自然消亡；迟到的成
+        // 功由收口盒就地 close 引擎，不向调用方泄漏半死会话。
+        let finish = ConnectFinishBox()
+        let work = Task.detached(priority: .userInitiated) {
+            do {
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                        awaiter.install(cont)
+                        _ = conn.start()
+                        // 避免 start() 同步推进状态与 install 之间的竞态。
+                        let current = conn.state
+                        if current != .setup && current != .preparing {
+                            awaiter.handleState(current)
+                        }
+                    }
+                } onCancel: {
+                    awaiter.handleCancelled()
+                }
+                conn.onStateUpdate { _, _ in }
+                awaiter.enterStreamsPhase()
+
+                engine.setConnection(conn)
+                engine.negotiatedTLSVersion =
+                    sec_protocol_metadata_get_negotiated_tls_protocol_version(conn.securityProtocolMetadata).rawValue
+                guard engine.negotiatedTLSVersion == 0x0304 else {
+                    throw QUICTransportError.streamSetupFailed("TLS 1.3 required, got 0x\(String(engine.negotiatedTLSVersion, radix: 16))")
+                }
+                // 四条流：control → audio → video → bulk，各带 1 字节等级标签。
+                for cls in StreamClass.allCases {
+                    let stream = try await conn.openStream()
+                    try await stream.send(Data([cls.tag]))
+                    _ = engine.registerStream(stream, for: cls)
+                    engine.pumpStream(stream, cls: cls)
+                }
+                if !finish.succeed(engine) {
+                    // 超时/取消已先行收场：迟到的引擎就地关闭，不泄漏。
+                    engine.close()
+                }
+            } catch {
+                conn.onStateUpdate { _, _ in }
+                engine.close()
+                finish.fail(error)
+            }
+        }
         let timeoutTask = Task.detached(priority: .userInitiated) {
             try? await Task.sleep(nanoseconds: timeoutNs)
             guard !Task.isCancelled else { return }
+            // 先记日志并解除 .ready 前挂起的内层续体（其收口错误同为
+            // handshakeTimeout），再收口外层——保证调用方返回前诊断日志
+            // 已经落盘；输掉竞速时 resolve 是 no-op，仅多一条日志可读性
+            // 代价，由 finish.fail 的返回值吸收。
             awaiter.handleTimeout()
+            _ = finish.fail(QUICTransportError.handshakeTimeout(detail: awaiter.timeoutDetail()))
         }
-        do {
-            try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                    awaiter.install(cont)
-                    _ = conn.start()
-                    // 避免 start() 同步推进状态与 install 之间的竞态。
-                    let current = conn.state
-                    if current != .setup && current != .preparing {
-                        awaiter.handleState(current)
-                    }
-                }
-            } onCancel: {
-                awaiter.handleCancelled()
+        // 三方竞速的外层等待：建流完成 / 超时 / 调用方取消，先到先得。
+        let result = await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Result<QUICEngine, Error>, Never>) in
+                finish.awaitResult(cont)
             }
-            timeoutTask.cancel()
-            conn.onStateUpdate { _, _ in }
-
-            engine.setConnection(conn)
-            engine.negotiatedTLSVersion =
-                sec_protocol_metadata_get_negotiated_tls_protocol_version(conn.securityProtocolMetadata).rawValue
-            guard engine.negotiatedTLSVersion == 0x0304 else {
-                throw QUICTransportError.streamSetupFailed("TLS 1.3 required, got 0x\(String(engine.negotiatedTLSVersion, radix: 16))")
-            }
-            // 四条流：control → audio → video → bulk，各带 1 字节等级标签。
-            for cls in StreamClass.allCases {
-                let stream = try await conn.openStream()
-                try await stream.send(Data([cls.tag]))
-                _ = engine.registerStream(stream, for: cls)
-                engine.pumpStream(stream, cls: cls)
-            }
-            return engine
-        } catch {
-            timeoutTask.cancel()
-            conn.onStateUpdate { _, _ in }
-            engine.close()
+        } onCancel: {
+            finish.fail(CancellationError())
+        }
+        timeoutTask.cancel()
+        work.cancel()
+        switch result {
+        case .success(let made):
+            return made
+        case .failure(let error):
             throw error
         }
     }

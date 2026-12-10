@@ -1287,6 +1287,118 @@ final class QUICTransportTests: XCTestCase {
         XCTAssertTrue(logs.contains { $0.contains("quic: connect timeout") && $0.contains("127.0.0.1:\(blackholePort)") })
     }
 
+    /// 4. P2 回归：ConnectFinishBox 收口盒的严格一次裁决——先成功则迟到的
+    /// 失败被丢弃；先失败则迟到的成功被丢弃且返回 false（调用方据此就地
+    /// close 迟到的引擎，不向已收场的调用方泄漏半死会话）。
+    func testQUICConnectFinishBoxResolvesExactlyOnce() async throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("QUICEngine requires macOS 26+")
+        }
+        // 成功先行：迟到的失败/再成功都不得改写结果。
+        let successFirst = QUICEngine.ConnectFinishBox()
+        let engineA = QUICEngine(isClient: true)
+        XCTAssertTrue(successFirst.succeed(engineA))
+        XCTAssertFalse(successFirst.fail(POSIXError(.ECANCELED)), "late failure must be dropped")
+        let resultA = await withCheckedContinuation { (cont: CheckedContinuation<Result<QUICEngine, Error>, Never>) in
+            successFirst.awaitResult(cont)
+        }
+        guard case .success(let delivered) = resultA, delivered === engineA else {
+            return XCTFail("first success must win, got \(resultA)")
+        }
+        engineA.close()
+
+        // 失败先行：迟到的成功返回 false，由调用方负责关闭引擎。
+        let failureFirst = QUICEngine.ConnectFinishBox()
+        XCTAssertTrue(failureFirst.fail(POSIXError(.ECANCELED)))
+        let engineB = QUICEngine(isClient: true)
+        XCTAssertFalse(failureFirst.succeed(engineB), "late success must report lost race")
+        engineB.close()
+        let resultB = await withCheckedContinuation { (cont: CheckedContinuation<Result<QUICEngine, Error>, Never>) in
+            failureFirst.awaitResult(cont)
+        }
+        guard case .failure(let err) = resultB, (err as? POSIXError)?.code == .ECANCELED else {
+            return XCTFail("first failure must win, got \(resultB)")
+        }
+    }
+
+    /// 5. P2 回归：对端完成 QUIC 握手（客户端 .ready）但从不授予流额度——
+    /// 旧代码在 .ready 即取消超时任务，openStream 永久挂起（同步包装层连同
+    /// 信号量一起挂死）。现在超时覆盖到四流建流完成：超时触发时强制拆连接，
+    /// 建连协程以 handshakeTimeout 返回。
+    func testQUICConnectTimesOutWhenServerNeverGrantsStreams() async throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("QUICEngine requires macOS 26+")
+        }
+        let logLock = NSLock()
+        nonisolated(unsafe) var captured: [String] = []
+        QUICEngine.diagnosticLogObserver = { line in
+            logLock.lock()
+            captured.append(line)
+            logLock.unlock()
+        }
+        defer { QUICEngine.diagnosticLogObserver = nil }
+
+        // 服务端：常规自签身份的 QUIC 监听，但传输参数把双向流额度压到 0——
+        // 客户端 TLS 1.3 照常完成（.ready），openStream 却等不到 MAX_STREAMS。
+        let identity = try XCTUnwrap(makeQUICIdentity(), "QUIC self-signed identity unavailable")
+        let params = NWParameters()
+        params.requiredLocalEndpoint = try QUICEngine.endpoint(for: try resolveBindAddress("127.0.0.1"), port: 0)
+        var starved = QUIC(alpn: ["boltkvm-quic"])
+            .idleTimeout(30_000)
+            .initialMaxData(1 << 30)
+            .initialMaxStreamDataBidirectionalLocal(16 << 20)
+            .initialMaxStreamDataBidirectionalRemote(16 << 20)
+            .initialMaxBidirectionalStreams(0)
+            .initialMaxUnidirectionalStreams(0)
+        // 与生产 makeOptions 相同的分步赋值：一行链式 .tls.*.tls.* 会覆盖
+        // 掉 TLS 子配置，服务端装不上身份，握手直接失败。
+        starved = starved.tls.peerAuthentication(.none)
+        starved = starved.tls.localIdentity(identity)
+        let listener = try NetworkListener<QUIC>(
+            for: nil,
+            using: .parameters(initialParameters: params) { starved })
+        let listenerReady = DispatchSemaphore(value: 0)
+        listener.onStateUpdate { _, state in
+            if case .ready = state { listenerReady.signal() }
+        }
+        // 连接处理器贴近生产 adopt 的形状：挂 inboundStreams 消费者保活
+        // 连接（QUICListener 的先例：处理器提前返回会被框架拆连接），但
+        // 额度 0 + 收到流也不读标签，客户端 openStream 永远等不到授权。
+        nonisolated(unsafe) var listenerTask: Task<Void, Never>?
+        listenerTask = Task { try? await listener.run { conn in
+            try await conn.inboundStreams { _ in }
+        } }
+        defer { listenerTask?.cancel() }
+        XCTAssertEqual(listenerReady.wait(timeout: .now() + 5), .success,
+                       "starved listener must become ready on loopback")
+        let port = try XCTUnwrap(listener.port?.rawValue, "listener must report its bound port")
+
+        // 挂起护栏：信号量限时等待。若超时兜底退化为只在 .ready 前生效（回归），
+        // connectAsClient 会永久悬挂，护栏超时即测试失败，不拖死整个测试进程。
+        nonisolated(unsafe) var connectError: Error?
+        let done = DispatchSemaphore(value: 0)
+        Task.detached(priority: .userInitiated) {
+            do {
+                let engine = try await QUICEngine.connectAsClient(host: "127.0.0.1", port: port, timeoutSeconds: 3.0)
+                engine.close()
+            } catch {
+                connectError = error
+            }
+            done.signal()
+        }
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        XCTAssertEqual(done.wait(timeout: .now() + 8), .success,
+                       "connectAsClient 必须限时返回（建流阶段永久挂起即回归）")
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e9
+        XCTAssertLessThan(elapsed, 6.0, "超时返回必须及时，实际 \(elapsed)s")
+        guard let thrown = connectError, case QUICTransportError.handshakeTimeout = thrown else {
+            return XCTFail("stream-starved server must surface handshakeTimeout, got \(String(describing: connectError))")
+        }
+        let logs = logLock.withLock { captured }
+        XCTAssertTrue(logs.contains { $0.contains("quic: connect timeout") && $0.contains("127.0.0.1:\(port)") },
+                      "timeout must be logged with endpoint, got: \(logs)")
+    }
+
     /// P2 回归（dial 接缝）：auto 模式 QUIC 重试间隔注入可唤醒 sleep 后，注入
     /// 实现抛 ECANCELED 时 dial 必须立即中止——旧实现硬编码 Thread.sleep，
     /// GUI 关窗换代后仍要睡满整段才在下一轮 shouldContinue 退出。
