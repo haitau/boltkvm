@@ -145,4 +145,9 @@ dd if=/dev/zero bs=1m count=48000 | ssh <对端该链路地址> 'cat > /dev/null
 - **卡顿根因定位与修复受阻**（2026-12-10，探测器现场采样）：
   - 【事实】停摆瞬间对主控端 `sample` 3s：泵线程 **98.7% 时间在 `SessionCipher.open`（CryptoKit AES-GCM）内部的 `Data.append → memmove` 搬运，真解密（corecrypto）仅 0.1%**；冻结瞬间客户端 RSS 2.4–3.8GB，系统 swap 14GB。大帧（5.7MB）× 内存压力 → 页错误风暴 → 客户端收水速率跌至 ~0.3fps → 服务端 sent 冻结 → 8MB 发送帽整帧丢弃 → 卡顿；客户端 10s 读超时 → 自动重连（恢复）。
   - 【事实】修复尝试受阻于工具链：CommonCrypto/corecrypto 一次性 GCM 直写复用缓冲的路线无法编译运行——CLT SDK 不随附 `CommonCryptorGCM.h` 与 corecrypto 头文件；oneshot 符号运行期恒返 `kCCDecodeError`（连加密也一样）；通用 `CCCryptorCreateWithMode` 对 GCM 返回 `kCCUnimplemented`。相关未验证改动已回滚，恢复 0.20.0 绿树。
+- **缓解落地：每主机传输选择——QUIC 会话产品化**（提交 `89a2e27`，双端 370）：
+  - 【事实】QUIC 会话的视频帧不经 SessionCipher（T3 单层加密，由 Network.framework 解密），卡顿病理不适用；实验 B 实测其控制面隔离优 3.7×。T3 当时留口「压测通过后落设置面板」——实验 B 数据即为该压测，本次落地。
+  - SavedHost 增加可选 `transport` 字段（"tcp"/"quic"/"auto"，nil = 旧行为零迁移）；主机编辑器加传输 Picker；连接链路优先级：每主机设置 > env > tcp。本地化中英补齐。
+- **QUIC 设置静默丢失修复**（提交 `da01068`，双端 371）：用户实测编辑器选 QUIC 保存后重开仍为 TCP——`SavedHost` 手写 `encode(to:)` 漏掉新字段（init(from:) 与 CodingKeys 都更新了，唯独编码器没跟上），persist 时静默丢弃，`hosts.json` 实查无 transport 键证实。补编码器 + 往返测试钉住。教训入库：Codable 新字段必须同时过 CodingKeys、init(from:)、encode(to:) 三处。
+- 缓解选项登记修正：方案 c（装 Xcode 解锁 C 级 GCM）经核实**不可行**——Xcode 已在 /Applications（test.sh 的 XCTest 即来自它），但其 SDK 与 CLT 同样不随附 GCM 头文件，oneshot 运行期恒返 kCCDecodeError，corecrypto 符号不经过任何 tbd 导出（无法链接）。剩余路径：QUIC（已落地）与 HEVC/降规格（编码侧）。
   - 缓解选项：(a) 被控端改 `--codec hevc` 或降分辨率/标准色（帧缩小 30×，不触发病理，立即缓解）；(b) 会话走 QUIC（T3 后视频帧不经会话密码，且实验 B 显示其控制面隔离更优；主控端设 `BOLTKVM_CLIENT_TRANSPORT=quic`）；(c) 安装完整 Xcode（SDK 带头文件后落地零拷贝路径）。(a)/(b) 无需改码；选定后执行。
