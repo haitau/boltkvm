@@ -142,3 +142,7 @@ dd if=/dev/zero bs=1m count=48000 | ssh <对端该链路地址> 'cat > /dev/null
   - **光标卡死 → 363 已修**（提交 `dc901c4`）：光标包与 5.7MB 视频大帧共享 TCP，视频背压时光标小包 SO_SNDTIMEO 误伤超时，旧逻辑一次失败即永久停摆跟踪器（被控端日志多次 `cursor: send failed; tracker stopped`；`showsCursor=false` 下光标全靠 T7 通道）。修复：丢包零语义损失，限频 500ms 重发当前形态。
   - **巨型箭头 → 364 已修**（提交 `8d6bd6f`）：被控端探针实测光标位图与 image.size 比例达 **10:1**（28×40pt 箭头返回 280×400px），两端旧 scale 上限 4 把 ratio 钳成 4 → 客户端按 70×100pt 渲染。修复：scale 由位图自身 px/pt 比例自描述、上限只防 UInt8 溢出（255）。12-08 的 1...4 钳制（displayScale 替代方案）被 ratio=10 证伪。
   - 【事实】用户 2026-12-09 19:17 确认：364 上日常使用未再复现上述问题。此前观察到的 sent 冻结卡顿在本次验证窗口未复现（是否覆盖高负载工况未定，停摆探测器继续在岗，根因待实机数据）。
+- **卡顿根因定位与修复受阻**（2026-12-10，探测器现场采样）：
+  - 【事实】停摆瞬间对主控端 `sample` 3s：泵线程 **98.7% 时间在 `SessionCipher.open`（CryptoKit AES-GCM）内部的 `Data.append → memmove` 搬运，真解密（corecrypto）仅 0.1%**；冻结瞬间客户端 RSS 2.4–3.8GB，系统 swap 14GB。大帧（5.7MB）× 内存压力 → 页错误风暴 → 客户端收水速率跌至 ~0.3fps → 服务端 sent 冻结 → 8MB 发送帽整帧丢弃 → 卡顿；客户端 10s 读超时 → 自动重连（恢复）。
+  - 【事实】修复尝试受阻于工具链：CommonCrypto/corecrypto 一次性 GCM 直写复用缓冲的路线无法编译运行——CLT SDK 不随附 `CommonCryptorGCM.h` 与 corecrypto 头文件；oneshot 符号运行期恒返 `kCCDecodeError`（连加密也一样）；通用 `CCCryptorCreateWithMode` 对 GCM 返回 `kCCUnimplemented`。相关未验证改动已回滚，恢复 0.20.0 绿树。
+  - 缓解选项：(a) 被控端改 `--codec hevc` 或降分辨率/标准色（帧缩小 30×，不触发病理，立即缓解）；(b) 会话走 QUIC（T3 后视频帧不经会话密码，且实验 B 显示其控制面隔离更优；主控端设 `BOLTKVM_CLIENT_TRANSPORT=quic`）；(c) 安装完整 Xcode（SDK 带头文件后落地零拷贝路径）。(a)/(b) 无需改码；选定后执行。
