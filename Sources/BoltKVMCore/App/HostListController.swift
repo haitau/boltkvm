@@ -217,6 +217,7 @@ final class HostListModel: ObservableObject {
             existing.pskAccount = keyAccount
             existing.forwardInput = draft.forwardInput
             existing.audio = draft.audio
+            existing.transport = draft.transport
             existing.color = color
             store.update(existing)
             Prefs.lastSelectedHostID = existing.id.uuidString
@@ -225,7 +226,7 @@ final class HostListModel: ObservableObject {
                                             pskAccount: keyAccount,
                                             width: size.0, height: size.1,
                                             forwardInput: draft.forwardInput, audio: draft.audio,
-                                            color: color))
+                                            color: color, transport: draft.transport))
             Prefs.lastSelectedHostID = added.id.uuidString
         }
         editor = nil
@@ -267,6 +268,9 @@ final class HostEditorDraft: ObservableObject, Identifiable {
     @Published var audio: Bool
     @Published var clipboard: Bool
     @Published var lock: Bool
+    /// 每主机传输："tcp"（默认）/ "quic"（严格）/ "auto"（QUIC 优先回退）。
+    /// QUIC 会话不经 SessionCipher（T3 单层加密），大帧解密页错误病理不适用。
+    @Published var transport: String
 
     init(host: SavedHost?) {
         original = host
@@ -286,6 +290,7 @@ final class HostEditorDraft: ObservableObject, Identifiable {
         audio = host?.audio ?? Prefs.audio
         clipboard = Prefs.clipboard
         lock = Prefs.lockOnDisconnect
+        transport = host?.transport ?? "tcp"
     }
 }
 
@@ -445,6 +450,18 @@ struct HostEditorView: View {
                 Toggle(L.t("client.check.audio"), isOn: $draft.audio)
                 Toggle(L.t("client.check.clipboard"), isOn: $draft.clipboard)
                 Toggle(L.t("client.check.lockScreen"), isOn: $draft.lock)
+                LabeledRow(label: L.t("client.hosts.transport")) {
+                    // QUIC（严格）：会话不经 SessionCipher（T3 单层加密），
+                    // 大帧解密页错误病理（2026-12-10 卡顿根因）不适用；失败
+                    // 不回退 TCP（明确性优先）。auto：QUIC 优先回退 TCP。
+                    Picker("", selection: $draft.transport) {
+                        Text("TCP").tag("tcp")
+                        Text("QUIC").tag("quic")
+                        Text(L.t("client.transport.auto")).tag("auto")
+                    }
+                    .labelsHidden()
+                    .frame(width: 240)
+                }
             }
             Text(L.t("client.hosts.keyHint"))
                 .font(.system(size: 11)).foregroundStyle(.secondary)

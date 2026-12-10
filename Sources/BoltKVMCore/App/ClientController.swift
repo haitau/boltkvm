@@ -639,7 +639,8 @@ final class ClientController: NSWindowController, NSWindowDelegate {
         }
         session.connect(host: host.host, port: host.port, secret: explicitSecret,
                         forwardInput: forwardInput, playAudio: playAudio,
-                        shareClipboard: Prefs.clipboard)
+                        shareClipboard: Prefs.clipboard,
+                        transportChoice: host.transport.map { CLI.parseTransportChoice($0) })
     }
 
     /// Match the window to the remote picture, at 1:1 when that fits.

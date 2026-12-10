@@ -35,6 +35,8 @@
 "client.check.clipboard" = "Clipboard (text/images/files)";
 "client.check.lockScreen" = "Lock the controlled Mac on disconnect";
 "client.hosts.color" = "Colour";
+"client.hosts.transport" = "Transport";
+"client.transport.auto" = "QUIC preferred (TCP fallback)";
 "client.color.standard" = "Standard (8-bit)";
 "client.color.wide" = "Wide gamut (10-bit P3)";
 "client.button.connect" = "Connect";

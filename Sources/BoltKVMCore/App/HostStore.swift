@@ -25,12 +25,17 @@ struct SavedHost: Codable, Identifiable, Equatable {
     /// mDNS 解析出的接口 IP 与保存的 IP 不一致时，指纹仍能并成一行。nil =
     /// 还没成功连过（旧列表升级后也是 nil）。
     var lastSeenFingerprint: String?
+    /// 每主机传输选择："tcp"（默认）/ "quic"（严格，失败不回退）/" auto"
+    /// （QUIC 优先回退 TCP）。nil = 旧行为（env 覆盖 → tcp）。QUIC 会话的
+    /// 视频帧不经 SessionCipher（T3 单层加密），2026-12-10 定位的卡顿病理
+    /// （大帧解密页错误风暴）不适用；实验 B 实测其控制面隔离优 3.7×。
+    var transport: String?
 
     init(id: UUID = UUID(), name: String, host: String, port: UInt16 = 7474,
          pskAccount: String? = nil, width: Int? = nil, height: Int? = nil,
          forwardInput: Bool? = nil, audio: Bool? = nil,
          color: UInt8? = nil, lastConnected: Date? = nil,
-         lastSeenFingerprint: String? = nil) {
+         lastSeenFingerprint: String? = nil, transport: String? = nil) {
         self.id = id
         self.name = name
         self.host = host
@@ -43,12 +48,14 @@ struct SavedHost: Codable, Identifiable, Equatable {
         self.color = color
         self.lastConnected = lastConnected
         self.lastSeenFingerprint = lastSeenFingerprint
+        self.transport = transport
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, host, port, width, height, forwardInput, audio, color, lastConnected
         case pskAccount
         case lastSeenFingerprint
+        case transport
         /// Written by the earlier Keychain-backed build; read once, then re-encoded
         /// under the new name.
         case legacyPSK = "pskKeychainAccount"
@@ -69,6 +76,7 @@ struct SavedHost: Codable, Identifiable, Equatable {
         pskAccount = try c.decodeIfPresent(String.self, forKey: .pskAccount)
             ?? c.decodeIfPresent(String.self, forKey: .legacyPSK)
         lastSeenFingerprint = try c.decodeIfPresent(String.self, forKey: .lastSeenFingerprint)
+        transport = try c.decodeIfPresent(String.self, forKey: .transport)
     }
 
     func encode(to encoder: Encoder) throws {

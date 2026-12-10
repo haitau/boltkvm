@@ -113,15 +113,15 @@ final class ClientSession: @unchecked Sendable {
     /// Delivered on the main thread.
     var onNotice: ((String) -> Void)?
 
-    /// T3：GUI 会话的传输选择。默认 tcp（现网零回归）；环境变量
-    /// BOLTKVM_CLIENT_TRANSPORT=auto|quic 显式启用 auto/quic。放环境变量
-    /// 而不是主机设置项的取舍见 ClientConnector.choice(fromEnvironment:)。
-    private static var transportChoice: ServerTransportChoice {
-        ClientConnector.choice(fromEnvironment: ProcessInfo.processInfo.environment["BOLTKVM_CLIENT_TRANSPORT"])
+    /// T3：GUI 会话的传输选择。优先级：每主机设置（SavedHost.transport，T6b
+    /// 产品化）> 环境变量 BOLTKVM_CLIENT_TRANSPORT（T3 兼容）> tcp。
+    private static func transportChoice(explicit: ServerTransportChoice?) -> ServerTransportChoice {
+        explicit ?? ClientConnector.choice(fromEnvironment:
+            ProcessInfo.processInfo.environment["BOLTKVM_CLIENT_TRANSPORT"])
     }
 
     func connect(host: String, port: UInt16, secret: String?, forwardInput: Bool, playAudio: Bool,
-                 shareClipboard: Bool = true) {
+                 shareClipboard: Bool = true, transportChoice: ServerTransportChoice? = nil) {
         disconnect()
         beginSessionActivity()
         let gen = bumpGeneration()
@@ -164,7 +164,7 @@ final class ClientSession: @unchecked Sendable {
                         if Task.isCancelled || !self.isCurrent(gen) { return }
                         do {
                             connection = try ClientConnector.dial(
-                                host: host, port: port, choice: Self.transportChoice)
+                                host: host, port: port, choice: Self.transportChoice(explicit: transportChoice))
                             break
                         } catch {
                             if connectAttempt == 3 { throw error }
