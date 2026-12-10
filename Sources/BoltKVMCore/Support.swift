@@ -457,3 +457,25 @@ func acceptAsync(_ listener: TCPListener, timeoutSeconds: Double) async throws -
         }
     }
 }
+
+func log(_ s: String) {
+    // Plain write(2), not FileHandle: Foundation raises an Objective-C exception
+    // (and the process aborts, leaving a "quit unexpectedly" crash report) when
+    // the descriptor is closed. The helper logs one line exactly when its parent
+    // dies and stderr may already be a broken pipe.
+    let bytes = Array((s + "\n").utf8)
+    bytes.withUnsafeBufferPointer { buf in
+        guard let base = buf.baseAddress else { return }
+        var offset = 0
+        while offset < buf.count {
+            let n = write(STDERR_FILENO, base.advanced(by: offset), buf.count - offset)
+            if n > 0 {
+                offset += n
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else {
+                return
+            }
+        }
+    }
+}
