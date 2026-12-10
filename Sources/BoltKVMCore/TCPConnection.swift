@@ -299,8 +299,18 @@ final class TCPConnection: @unchecked Sendable {
                 // low-rate and takes the plain fresh-Data path.
                 if head.type == .frame || head.type == .tileFrame, ptLen >= SessionCipher.aeadChunkSize {
                     let rental = FrameBufferPool.shared.rent(minimumCapacity: ptLen)
-                    let written = try cipher.openChunked(header: hd, body: wire,
+                    let written: Int
+                    do {
+                        written = try cipher.openChunked(header: hd, body: wire,
                                                          destination: rental.writable)
+                    } catch {
+                        // Authentication failed and this throw tears the session
+                        // down, but the rented pages must not strand with the
+                        // dropped Rental: wrap them so the deallocator is the
+                        // one route back to the pool (2026-12-10 audit fix).
+                        _ = rental.makeData(length: 0)
+                        throw error
+                    }
                     return (head, rental.makeData(length: written))
                 }
                 return (head, try cipher.openChunked(header: hd, body: wire))
