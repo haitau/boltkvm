@@ -49,18 +49,18 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
 
     static func isFromUniversalClipboard(_ types: [String]) -> Bool { types.contains(remoteType) }
 
-    private let conn: SessionTransport
+    let conn: SessionTransport
     private let enabled: Bool
     private let maxItemBytes: Int
-    private let maxTransferBytes: Int64   // 0 = 只受磁盘余量约束
-    private let queue = DispatchQueue(label: "boltkvm.clipboard", qos: .utility)
+    let maxTransferBytes: Int64   // 0 = 只受磁盘余量约束
+    let queue = DispatchQueue(label: "boltkvm.clipboard", qos: .utility)
     private var timer: DispatchSourceTimer?
-    private var lastChangeCount = -1
-    private var lastSentHash = ""
-    private var lastAppliedHash = ""
+    var lastChangeCount = -1
+    var lastSentHash = ""
+    var lastAppliedHash = ""
     private var nextTransferID: UInt32 = 1
-    private var sending = false
-    private var stopped = false
+    var sending = false
+    var stopped = false
     /// 队列私有：对端宣告了 promise 能力（收到 Offer 亦证明）。false 时不发内存条目。
     private var peerPromiseCapable = false
     /// 对端 promise 能力标志的队列内快照：写只发生在剪贴板队列，测试经此读取，
@@ -69,10 +69,10 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
         queue.sync { peerPromiseCapable }
     }
     private var activeSendID: UInt32?
-    private var pendingDataPromises: [UInt32: IncomingPromise] = [:]
-    private var incomingStreams: [UInt32: IncomingStreamTransfer] = [:]
+    var pendingDataPromises: [UInt32: IncomingPromise] = [:]
+    var incomingStreams: [UInt32: IncomingStreamTransfer] = [:]
     /// 对端可能仍来拉取的条目；新复制取代全部旧承诺（粘贴板项已被替换）。
-    private var promisedItems: [UInt32: PromisedItem] = [:]
+    var promisedItems: [UInt32: PromisedItem] = [:]
     var onSent: ((String) -> Void)?
 
     init(transport: SessionTransport, enabled: Bool, maxItemBytes: Int = ClipboardSync.defaultMaxItemBytes,
@@ -191,7 +191,7 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
 
     // MARK: - 分片泵（promise data 帧与文件直传共用）
 
-    private func sendFileAbort(_ id: UInt32) {
+    func sendFileAbort(_ id: UInt32) {
         var abort = Data([FilePhase.abort.rawValue]); abort.appendUInt32BE(id)
         try? conn.send(packet(type: .fileTransfer, payload: abort))
     }
@@ -201,7 +201,7 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
     }
 
     /// begin 帧：phase + transferID + JSON 长度前缀 + manifest JSON。
-    private func sendBegin(_ id: UInt32, json: Data) throws {
+    func sendBegin(_ id: UInt32, json: Data) throws {
         var begin = Data(capacity: 9 + json.count)
         begin.append(FilePhase.begin.rawValue); begin.appendUInt32BE(id); begin.appendUInt32BE(UInt32(json.count))
         begin.append(json)
@@ -231,7 +231,7 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
 
     /// 文件字节泵：逐文件 1 MiB 分片（chunk + UInt16 条目号），每 64 MiB 一行进度；收尾发
     /// end；错误发 abort。promise 流式激活（fulfilStreamPromise）专用。
-    private func pumpFileChunks(_ id: UInt32, _ slots: [(index: Int, url: URL)], _ total: Int64,
+    func pumpFileChunks(_ id: UInt32, _ slots: [(index: Int, url: URL)], _ total: Int64,
                                 _ doneLog: String, _ doneSent: String?) {
         var slotIndex = 0
         var handle: FileHandle?
@@ -280,7 +280,7 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
 
     // MARK: - 内存条目 Offer（小载荷内联，大载荷 promise）
 
-    private struct PromisedItem {
+    struct PromisedItem {
         enum Source {
             case bundleData(Data)                                    // 重组成的表示集合
             case stream(manifest: StreamManifest, manifestData: Data, roots: [URL])
@@ -318,7 +318,7 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
         onSent?(label)
     }
 
-    private func allocTransferID() -> UInt32 { let id = nextTransferID; nextTransferID &+= 1; return id }
+    func allocTransferID() -> UInt32 { let id = nextTransferID; nextTransferID &+= 1; return id }
 
     /// 对端来拉 promised 条目：整包字节按 promise data 帧走 bulk 车道（请求本身在
     /// `.clipboardRequest` control 车道，永不排在传输后面）。P1：transferID 不存在或 kind
@@ -410,7 +410,7 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
 
     /// 粘贴板 provider 的阻塞等待体。resolve 立即唤醒；无进度 deadline 到期返回 nil，
     /// renew 在收到进度块时顺延（文件拉取有进度就继续等）。
-    private final class Waiter<T>: @unchecked Sendable {
+    final class Waiter<T>: @unchecked Sendable {
         private let lock = NSLock()
         private var value: T?
         private var resolved = false
@@ -440,17 +440,17 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
         }
     }
 
-    private var dataWaiters: [UInt32: [Waiter<Data>]] = [:]
-    private var streamWaiters: [UInt32: [Waiter<[URL]>]] = [:]
+    var dataWaiters: [UInt32: [Waiter<Data>]] = [:]
+    var streamWaiters: [UInt32: [Waiter<[URL]>]] = [:]
     /// 每传输只发一次 request（判重与发送都在剪贴板队列，免锁）。
-    private var requestedPromises = Set<UInt32>()
+    var requestedPromises = Set<UInt32>()
 
-    private func deliver<T>(id: UInt32, _ table: inout [UInt32: [Waiter<T>]], _ value: T?) {
+    func deliver<T>(id: UInt32, _ table: inout [UInt32: [Waiter<T>]], _ value: T?) {
         for waiter in table.removeValue(forKey: id) ?? [] { waiter.resolve(value) }
     }
 
     /// 流传输的终态：把 URL（或失败）交给所有 waiter。
-    private func completeStream(id: UInt32, urls: [URL]?) {
+    func completeStream(id: UInt32, urls: [URL]?) {
         incomingStreams[id] = nil
         deliver(id: id, &streamWaiters, urls)
     }
@@ -503,9 +503,9 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
     // MARK: - 粘贴板写入口（provider 回调 + 应用）
 
     /// 主线程回调要把 NSPasteboardItem 映射回传输号：队列写、主线程读。
-    private let providerLock = NSLock()
-    private var dataProviderItems: [ObjectIdentifier: UInt32] = [:]
-    private var fileProviderItems: [ObjectIdentifier: (transferID: UInt32, rootIndex: Int)] = [:]
+    let providerLock = NSLock()
+    var dataProviderItems: [ObjectIdentifier: UInt32] = [:]
+    var fileProviderItems: [ObjectIdentifier: (transferID: UInt32, rootIndex: Int)] = [:]
 
     private func noteItems<T>(_ table: inout [ObjectIdentifier: T], _ pairs: [(ObjectIdentifier, T)]) {
         providerLock.lock()
@@ -561,7 +561,7 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
     }
 
     /// 接收完成的文件直接写文件 URL（内容完整性已在传输层校验）+ 防回环标记。
-    private func applyFileURLs(_ urls: [URL]) {
+    func applyFileURLs(_ urls: [URL]) {
         let pb = NSPasteboard.general
         pb.prepareForNewContents(with: .currentHostOnly)
         _ = pb.writeObjects(urls as [NSURL])
@@ -569,7 +569,7 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
         lastChangeCount = pb.changeCount
     }
 
-    private func applyOffer(_ offer: PromiseFrame.Offer) {
+    func applyOffer(_ offer: PromiseFrame.Offer) {
         guard let (pb, hash) = preparePeerWrite(offer.contentFingerprint()) else { return }
         let item = NSPasteboardItem()
         for entry in offer.inline { item.setData(entry.data, forType: NSPasteboard.PasteboardType(entry.uti)) }
@@ -593,7 +593,7 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
     }
 
     /// 懒文件/目录传输的占位粘贴板：文件 URL 项，字节尚不存在，粘贴时由 provider 物化。
-    private func applyStreamPlaceholder(_ transfer: IncomingStreamTransfer) {
+    func applyStreamPlaceholder(_ transfer: IncomingStreamTransfer) {
         guard let (pb, hash) = preparePeerWrite(transfer.manifestData) else { return }
         var items: [NSPasteboardItem] = []
         for _ in transfer.manifest.rootNames {
@@ -606,395 +606,5 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
         noteItems(&fileProviderItems, items.enumerated().map { (ObjectIdentifier($1), (transfer.id, $0)) })
         finishPeerWrite(pb, hash: hash)
         log("clipboard: file promise \(transfer.id) registered (\(transfer.manifest.rootNames.count) root(s), \(transfer.manifest.totalBytes) B)")
-    }
-
-    // MARK: - 目录树 promise（发送侧）
-
-    /// 元数据 Offer：begin 帧携带相对路径清单（路径 + 大小 + SHA-256）与根名，零字节载荷；
-    /// 对端粘贴后重发同一 begin（激活）并流式直传。
-    func sendStreamOffer(_ urls: [URL]) {
-        guard let built = Self.buildStreamManifest(urls: urls) else { return }
-        guard StreamManifest.isSafe(built.manifest, maxTransferBytes: maxTransferBytes) else {
-            log("clipboard: refused folder copy; manifest rejected by safety checks")
-            return
-        }
-        let json: Data
-        do { json = try JSONEncoder().encode(built.manifest) } catch { return }
-        let id = allocTransferID()
-        do { try sendBegin(id, json: json) }
-        catch { log("clipboard: file offer failed: \(error)"); return }
-        promisedItems.removeAll()
-        promisedItems[id] = PromisedItem(source: .stream(manifest: built.manifest,
-                                                         manifestData: json, roots: built.roots))
-        let summary = "\(built.manifest.rootNames.count) item(s), \(built.manifest.totalBytes) B"
-        log("clipboard: offered \(built.manifest.entries.count) entr(y/ies), \(summary) — bytes on paste")
-        onSent?(summary)
-    }
-
-    /// 对端粘贴：先验证每个源文件此刻仍可读（不可读立即 abort 唤醒对端 Waiter），再发激活
-    /// begin 并流式逐文件直传。
-    private func fulfilStreamPromise(_ id: UInt32) {
-        guard let item = promisedItems[id] else {
-            log("clipboard: stream request for unknown transfer \(id); aborting")
-            sendFileAbort(id); return
-        }
-        guard case .stream(let manifest, let manifestData, let roots) = item.source else {
-            log("clipboard: stream request kind mismatch for transfer \(id)")
-            sendFileAbort(id); return
-        }
-        guard !item.fulfilled else { return }
-        promisedItems[id]?.fulfilled = true
-        var slots: [(index: Int, url: URL)] = []
-        for (index, entry) in manifest.entries.enumerated() where !entry.isDirectory {
-            guard let url = Self.localURL(for: entry.path, roots: roots),
-                  let handle = try? FileHandle(forReadingFrom: url) else {
-                log("clipboard: source unreadable for \(entry.path); aborting transfer \(id)")
-                sendFileAbort(id); return
-            }
-            try? handle.close()
-            slots.append((index, url))
-        }
-        sending = true
-        do { try sendBegin(id, json: manifestData) }
-        catch {
-            sending = false
-            log("clipboard: stream activation failed: \(error)")
-            sendFileAbort(id)
-            return
-        }
-        pumpFileChunks(id, slots, manifest.totalBytes,
-                       "stream transfer complete, \(manifest.entries.count) entr(y/ies), \(manifest.totalBytes) B", nil)
-    }
-
-    // MARK: - 接收文件
-
-    func handleFile(_ payload: Data) { queue.async { [weak self] in self?.receiveFile(payload) } }
-
-    private func receiveFile(_ payload: Data) {
-        guard !stopped, payload.count >= 5 else { return }
-        let phase = payload[payload.startIndex], id = payload.readUInt32BE(payload.startIndex + 1)
-        switch phase {
-        case FilePhase.begin.rawValue:
-            guard payload.count >= 9 else { return }
-            let length = Int(payload.readUInt32BE(payload.startIndex + 5))
-            guard length > 0, payload.count >= 9 + length else { return }
-            let json = payload.subdata(in: (payload.startIndex + 9)..<(payload.startIndex + 9 + length))
-            let stream = StreamManifest.decode(json)
-            guard let stream, StreamManifest.isSafe(stream, maxTransferBytes: maxTransferBytes) else {
-                log("clipboard: rejected unsafe or unsupported file manifest")
-                sendFileAbort(id); return
-            }
-            if let existing = incomingStreams[id] { existing.activate(); return }  // 激活，幂等
-            while incomingStreams.count >= 8 {   // 约束从未激活的懒清单数量，防恶意对端堆积
-                let oldest = incomingStreams.keys.sorted().first!
-                incomingStreams[oldest]?.abort(); incomingStreams[oldest] = nil
-                deliver(id: oldest, &streamWaiters, nil as [URL]?)
-            }
-            let transfer = IncomingStreamTransfer(id: id, manifest: stream, manifestData: json)
-            incomingStreams[id] = transfer
-            applyStreamPlaceholder(transfer)
-            log("clipboard: file promise received, \(stream.entries.count) entr(y/ies), \(stream.totalBytes) B — bytes on paste")
-        case FilePhase.chunk.rawValue:
-            guard payload.count >= 7, let stream = incomingStreams[id] else { return }
-            stream.append(index: Int(payload.readUInt16BE(payload.startIndex + 5)),
-                          data: payload.subdata(in: (payload.startIndex + 7)..<payload.endIndex))
-            // P1：每个到达的字节块都是进度，续期粘贴等待的无进度 deadline。
-            for waiter in streamWaiters[id] ?? [] { waiter.renew(seconds: Self.fileFetchStallSeconds) }
-            if stream.didFail {
-                log("clipboard: stream transfer \(id) failed; aborting")
-                sendFileAbort(id); completeStream(id: id, urls: nil)
-            }
-        case FilePhase.end.rawValue:
-            guard let stream = incomingStreams[id] else { return }
-            if let urls = stream.finish() {
-                applyFileURLs(urls)
-                log("clipboard: stream transfer applied, \(urls.count) item(s) in \(stream.destination.path)")
-                completeStream(id: id, urls: urls)
-            } else {
-                log("clipboard: stream transfer failed verification; nothing pasted")
-                stream.abort(); completeStream(id: id, urls: nil)
-            }
-        case FilePhase.request.rawValue:
-            fulfilStreamPromise(id)   // 发送侧：对端用户粘贴了
-        case FilePhase.abort.rawValue:
-            incomingStreams[id]?.abort()
-            completeStream(id: id, urls: nil)   // P1：无论流是否已注册，秒级唤醒粘贴 Waiter
-            log("clipboard: peer aborted the file transfer")
-        default:
-            log("clipboard: unknown file phase \(phase)")
-        }
-    }
-
-    // MARK: - 助手
-
-    static func hash(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    }
-
-    static func fileHash(_ url: URL) -> String? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while let chunk = try? handle.read(upToCount: 1 << 20), !chunk.isEmpty { hasher.update(data: chunk) }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
-    }
-
-    static func fileSize(_ url: URL) -> Int64? {
-        (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
-    }
-
-    /// 接收目录。测试用 `BOLTKVM_CLIPBOARD_DIR` 覆盖，不碰真实下载文件夹。
-    static func inboxURL() -> URL {
-        if let path = ProcessInfo.processInfo.environment["BOLTKVM_CLIPBOARD_DIR"], !path.isEmpty {
-            return URL(fileURLWithPath: path, isDirectory: true)
-        }
-        let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser
-        return downloads.appendingPathComponent("BoltKVM Clipboard", isDirectory: true)
-    }
-
-    static func freeDiskBytes() -> Int64 {
-        (try? URL(fileURLWithPath: NSHomeDirectory())
-            .resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
-            .volumeAvailableCapacityForImportantUsage ?? 0
-    }
-
-    /// symlink 任何层级出现即拒绝：接收端无法安全表示指向接收目录外的链接。
-    static func containsSymlink(_ url: URL) -> Bool {
-        let keys: [URLResourceKey] = [.isSymbolicLinkKey]
-        if (try? url.resourceValues(forKeys: Set(keys)))?.isSymbolicLink == true { return true }
-        guard let e = FileManager.default.enumerator(at: url, includingPropertiesForKeys: keys) else { return false }
-        for case let child as URL in e {
-            if (try? child.resourceValues(forKeys: Set(keys)).isSymbolicLink) == true { return true }
-        }
-        return false
-    }
-
-    /// 把复制的 URL 走成相对路径清单；树内任何 symlink 拒绝整棵树。
-    static func buildStreamManifest(urls: [URL]) -> (manifest: StreamManifest, roots: [URL])? {
-        var entries: [StreamManifest.Entry] = []
-        var rootNames: [String] = []
-        var roots: [URL] = []
-        let fm = FileManager.default
-        let zeroHash = String(repeating: "0", count: 64)
-        func leaf(_ url: URL, _ rel: String) -> StreamManifest.Entry? {
-            guard let size = fileSize(url), let hash = fileHash(url) else { return nil }
-            return .init(path: rel, isDirectory: false, size: size, sha256: hash)
-        }
-        for url in urls {
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
-            if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
-                log("clipboard: skipped symlink \(url.lastPathComponent)"); continue
-            }
-            let root = url.lastPathComponent
-            guard StreamManifest.isValidComponent(root) else {
-                log("clipboard: skipped \(root); name is not a safe path component"); continue
-            }
-            if isDir.boolValue {
-                guard !containsSymlink(url) else {
-                    log("clipboard: skipped folder \(url.lastPathComponent); symlinks are not supported")
-                    continue
-                }
-                entries.append(.init(path: root, isDirectory: true, size: 0, sha256: zeroHash))
-                var subtree: [StreamManifest.Entry] = []
-                for (child, rel, isChildDir) in walkDirectoryTree(url) {
-                    if isChildDir { subtree.append(.init(path: rel, isDirectory: true, size: 0, sha256: zeroHash)) }
-                    else if let file = leaf(child, rel) { subtree.append(file) }
-                }
-                entries.append(contentsOf: subtree.sorted { $0.path < $1.path })
-            } else if let file = leaf(url, root) { entries.append(file) }
-            rootNames.append(root)
-            roots.append(url)
-        }
-        guard !rootNames.isEmpty else { return nil }
-        return (StreamManifest(version: StreamManifest.currentVersion, rootNames: rootNames, entries: entries,
-                               totalBytes: entries.reduce(Int64(0)) { $0 + $1.size }), roots)
-    }
-
-    /// 磁盘枚举可能给出 symlink 解析后的前缀（/private/var/…），调用方 URL 是未解析形式
-    /// （/var/…），Foundation 无法可靠互转（2026-12-07 实测）。因此只枚举名字、用我们自己
-    /// 的根 URL 拼子路径，前缀结构一致；rel = 相对根名的清单路径。
-    private static func walkDirectoryTree(_ root: URL) -> [(url: URL, rel: String, isDirectory: Bool)] {
-        let fm = FileManager.default
-        var result: [(url: URL, rel: String, isDirectory: Bool)] = []
-        var pending: [(url: URL, rel: String)] = [(root, root.lastPathComponent)]
-        while let dir = pending.popLast() {
-            for name in ((try? fm.contentsOfDirectory(atPath: dir.url.path)) ?? []).sorted() {
-                let child = dir.url.appendingPathComponent(name)
-                let rel = dir.rel + "/" + name
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: child.path, isDirectory: &isDir) else { continue }
-                result.append((child, rel, isDir.boolValue))
-                if isDir.boolValue { pending.append((child, rel)) }
-            }
-        }
-        return result
-    }
-
-    /// 清单条目路径 → 发送侧捕获的根 URL 下的绝对路径。
-    static func localURL(for path: String, roots: [URL]) -> URL? {
-        let components = path.split(separator: "/", omittingEmptySubsequences: false)
-        guard let first = components.first, !components.isEmpty,
-              let root = roots.first(where: { $0.lastPathComponent == String(first) }) else { return nil }
-        var url = root
-        for component in components.dropFirst() { url.appendPathComponent(String(component)) }
-        return url
-    }
-}
-
-// MARK: - 流式树接收器
-
-/// 一次在途懒树传输：manifest begin 时注册（磁盘尚无字节），发送端字节到来时激活。文件直
-/// 接写进 staging 树，逐条目流式 SHA-256——校验随字节到达进行而非事后。peer abort、校验
-/// 失败、会话 teardown（stop）都删除 staging：半棵树绝不活过会话。
-final class IncomingStreamTransfer {
-    let id: UInt32
-    let manifest: StreamManifest
-    let manifestData: Data
-    let destination: URL
-    private let staging: URL
-    private var handles: [FileHandle?]
-    private var written: [Int64]
-    private var hashers: [SHA256?]
-    private var activated = false
-    private var closed = false
-    private(set) var failed = false
-    /// 调用方决定是否 abort 时的可读名称。
-    var didFail: Bool { failed }
-
-    init(id: UInt32, manifest: StreamManifest, manifestData: Data = Data()) {
-        self.id = id
-        self.manifest = manifest
-        self.manifestData = manifestData
-        self.destination = ClipboardSync.inboxURL()
-        self.staging = destination.appendingPathComponent(".incoming-\(UUID().uuidString)", isDirectory: true)
-        self.handles = Array(repeating: nil, count: manifest.entries.count)
-        self.written = Array(repeating: 0, count: manifest.entries.count)
-        self.hashers = Array(repeating: nil, count: manifest.entries.count)
-    }
-
-    /// 创建 staging 树并打开每个文件条目的写句柄。
-    func activate() {
-        guard !activated, !failed else { return }
-        activated = true
-        let fm = FileManager.default
-        try? fm.createDirectory(at: destination, withIntermediateDirectories: true)
-        try? fm.createDirectory(at: staging, withIntermediateDirectories: true)
-        log("clipboard: staging \(staging.path) entries=\(manifest.entries.count)")
-        // 目录条目先建树：空目录没有文件条目替它顺带建父目录——纯空文件夹会死在
-        // finish() 的 missing root（整批失败），非空树内的嵌套空目录此前静默丢失。
-        for entry in manifest.entries where entry.isDirectory {
-            do {
-                try fm.createDirectory(at: staging.appendingPathComponent(entry.path),
-                                       withIntermediateDirectories: true)
-            } catch {
-                log("clipboard: cannot stage directory \(entry.path): \(error)")
-                failed = true; abort(); return
-            }
-        }
-        for (index, entry) in manifest.entries.enumerated() where !entry.isDirectory {
-            let url = staging.appendingPathComponent(entry.path)
-            guard (try? fm.createDirectory(at: url.deletingLastPathComponent(),
-                                           withIntermediateDirectories: true)) != nil,
-                  fm.createFile(atPath: url.path, contents: nil),
-                  let handle = try? FileHandle(forWritingTo: url) else {
-                log("clipboard: cannot stage \(entry.path)")
-                failed = true; abort(); return
-            }
-            handles[index] = handle
-            hashers[index] = SHA256()
-        }
-    }
-
-    func append(index: Int, data: Data) {
-        guard !failed, index >= 0, index < handles.count else {
-            log("clipboard: stream chunk for out-of-range entry \(index)")
-            failed = true; abort(); return
-        }
-        if !activated { activate() }
-        guard !failed, let handle = handles[index], var hasher = hashers[index] else {
-            log("clipboard: no staging handle for entry \(index) (failed=\(failed))")
-            failed = true; abort(); return
-        }
-        // 声明大小逐块强制，而非只在 finish 比对：对端声明 1 字节条目却流出 GB 字节，必须
-        // 在这里就挡住（磁盘配额）。
-        let incoming = written[index] + Int64(data.count)
-        guard incoming <= manifest.entries[index].size else {
-            log("clipboard: entry \(index) exceeds declared size (\(incoming) > \(manifest.entries[index].size) B); aborting transfer")
-            failed = true; abort(); return
-        }
-        do {
-            try handle.write(contentsOf: data)
-            hasher.update(data: data)
-            hashers[index] = hasher
-            written[index] += Int64(data.count)
-        } catch {
-            log("clipboard: write failed for entry \(index): \(error)")
-            failed = true
-        }
-    }
-
-    /// 校验全部条目（size + 流式哈希），把根移入收件箱并返回 URL。nil = 校验失败；两种结
-    /// 果 staging 都销毁。
-    func finish() -> [URL]? {
-        guard !failed else { return nil }
-        closeHandles()
-        let fm = FileManager.default
-        for (index, entry) in manifest.entries.enumerated() where !entry.isDirectory {
-            guard written[index] == entry.size else {
-                log("clipboard: size mismatch for \(entry.path) (\(written[index]) vs \(entry.size))")
-                return nil
-            }
-            let digest = hashers[index].map { hasher -> String in
-                hasher.finalize().map { String(format: "%02x", $0) }.joined()
-            } ?? ""
-            guard digest == entry.sha256 else {
-                log("clipboard: checksum mismatch for \(entry.path)")
-                return nil
-            }
-        }
-        var result: [URL] = []
-        for root in manifest.rootNames {
-            let source = staging.appendingPathComponent(root)
-            guard fm.fileExists(atPath: source.path) else {
-                log("clipboard: missing root \(root) in staged transfer")
-                return nil
-            }
-            let target = Self.unique(root, in: destination)
-            guard (try? fm.moveItem(at: source, to: target)) != nil else {
-                log("clipboard: could not place \(root)")
-                return nil
-            }
-            result.append(target)
-        }
-        try? fm.removeItem(at: staging)
-        return result
-    }
-
-    func abort() {
-        closeHandles()
-        try? FileManager.default.removeItem(at: staging)
-    }
-
-    private func closeHandles() {
-        guard !closed else { return }
-        closed = true
-        for handle in handles { try? handle?.close() }
-        handles = Array(repeating: nil, count: handles.count)
-    }
-
-    private static func unique(_ name: String, in directory: URL) -> URL {
-        let fm = FileManager.default
-        let base = (name as NSString).deletingPathExtension
-        let ext = (name as NSString).pathExtension
-        var candidate = directory.appendingPathComponent(name)
-        var n = 2
-        while fm.fileExists(atPath: candidate.path) {
-            let next = ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)"
-            candidate = directory.appendingPathComponent(next)
-            n += 1
-        }
-        return candidate
     }
 }
