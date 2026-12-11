@@ -301,9 +301,16 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
         guard contentHash != lastSentHash, contentHash != lastAppliedHash else { return }
         let promisedEntries = entries.filter { $0.data.count > Self.promiseInlineBytes }
         let id = allocTransferID()
+        // 懒拉取实际传送的是 promised 条目的 ClipboardBundle 编码（fulfilDataPromise
+        // 的 data 帧 total 与它严格一致），Offer 的 totalBytes 必须声明同一个字节数：
+        // 接收端 IncomingPromise 以声明值为重组上限，声明裸数据之和会少算包头
+        // （每条目 2+UTI+4 字节再加 2 字节 bundle 头），粘贴时必然"overflowed its
+        // declared size"取消——v0.20.x 实测 ~1 MB 图片恒 +18 字节失败。
+        let promisedBundle = promisedEntries.isEmpty ? nil
+            : ClipboardBundle(entries: promisedEntries).encode()
         let offer = PromiseFrame.Offer(
             transferID: id, name: entries[0].uti,
-            totalBytes: promisedEntries.reduce(Int64(0)) { $0 + Int64($1.data.count) },
+            totalBytes: Int64(promisedBundle?.count ?? 0),
             utis: entries.map { .init(uti: $0.uti, promised: $0.data.count > Self.promiseInlineBytes) },
             inline: entries.filter { $0.data.count <= Self.promiseInlineBytes })
         do { try conn.send(packet(type: .clipboard, payload: offer.encode())) }
@@ -311,8 +318,8 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
         lastSentHash = contentHash
         // 这次复制取代更早的承诺：对端粘贴板刚被替换，旧的永不会被请求。
         promisedItems.removeAll()
-        if !promisedEntries.isEmpty {
-            promisedItems[id] = PromisedItem(source: .bundleData(ClipboardBundle(entries: promisedEntries).encode()))
+        if let promisedBundle {
+            promisedItems[id] = PromisedItem(source: .bundleData(promisedBundle))
         }
         log("clipboard: offered \(label), \(promisedEntries.count) representation(s) on demand, \(offer.inline.count) inline")
         onSent?(label)

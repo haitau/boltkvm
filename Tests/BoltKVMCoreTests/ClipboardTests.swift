@@ -663,7 +663,13 @@ final class ClipboardTests: XCTestCase {
         XCTAssertLessThan(offerFrame.1.count, 512,
                           "offer must carry metadata only, not the \(payload.count) B payload")
         let offer = try XCTUnwrap(PromiseFrame.Offer.decode(offerFrame.1))
-        XCTAssertEqual(offer.totalBytes, Int64(payload.count))
+        // P0 回归（v0.20.x 实测线上 bug）：声明大小必须是懒拉取真正传送的
+        // bundle 编码字节数。接收端 IncomingPromise 以 offer.totalBytes 为重组
+        // 上限（applyOffer），声明裸数据之和会少算 bundle 包头（单 PNG 条目
+        // 恰差 18 字节），粘贴时必然 "overflowed its declared size" 取消。
+        XCTAssertEqual(offer.totalBytes, Int64(promisedBundleBytes.count),
+                       "declared size must match the bundle bytes the sender will stream")
+        XCTAssertGreaterThan(offer.totalBytes, Int64(payload.count))
         XCTAssertEqual(offer.utis.first?.promised, true)
         XCTAssertTrue(offer.inline.isEmpty)
 
@@ -673,6 +679,9 @@ final class ClipboardTests: XCTestCase {
         // Paste: the receiver asks; the sender streams the promised bundle.
         sender.handleClipboard(PromiseFrame.encodeRequest(id: offer.transferID))
 
+        // 按真实接收路径重组：applyOffer 用 offer.totalBytes 建 IncomingPromise，
+        // 任何一片溢出即整单取消。修复前这里必然在最后一片溢出。
+        let incoming = IncomingPromise(id: offer.transferID, totalBytes: offer.totalBytes)
         var assembled = Data()
         var total: Int64 = -1
         var dataFrames = 0
@@ -682,12 +691,15 @@ final class ClipboardTests: XCTestCase {
             let decoded = try XCTUnwrap(PromiseFrame.decodeData(frame.1))
             total = decoded.total
             XCTAssertEqual(decoded.offset, Int64(assembled.count), "data chunks must arrive in order")
+            XCTAssertTrue(incoming.append(decoded.chunk),
+                          "every chunk must fit the declared size (receiver would cancel)")
             assembled.append(decoded.chunk)
             dataFrames += 1
-            if Int64(assembled.count) >= total { break }
+            if incoming.isComplete { break }
         }
         XCTAssertEqual(total, Int64(promisedBundleBytes.count))
         XCTAssertEqual(assembled, promisedBundleBytes)
+        XCTAssertEqual(incoming.buffer, promisedBundleBytes)
         XCTAssertGreaterThan(dataFrames, 1, "payload must be chunked")
         let bundle = try XCTUnwrap(ClipboardBundle.decode(assembled))
         XCTAssertEqual(bundle.entries.first?.data, payload, "fetched bytes must match the promised item")
