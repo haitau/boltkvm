@@ -3,7 +3,7 @@
   <h1>BoltKVM</h1>
   <p><strong>两台 macOS 之间的超低延迟、像素等价直连 KVM 工具</strong></p>
   <p>
-    <a href="https://github.com/haitau/boltkvm/releases"><strong>v0.20.2</strong></a> ·
+    <a href="https://github.com/haitau/boltkvm/releases"><strong>v0.20.3</strong></a> ·
     macOS 15+ (Apple Silicon) ·
     Swift 6 ·
     <a href="LICENSE">MIT License</a>
@@ -54,7 +54,7 @@
 
 ### 方式一：下载预编译版本
 
-从 [Releases](https://github.com/haitau/boltkvm/releases) 下载 `BoltKVM-<版本>.zip` 与 `.sha256`（当前最新 **v0.20.2**），解压校验后直接打开 `BoltKVM.app`。
+从 [Releases](https://github.com/haitau/boltkvm/releases) 下载 `BoltKVM-<版本>.zip` 与 `.sha256`（当前最新 **v0.20.3**），解压校验后直接打开 `BoltKVM.app`。
 
 > 预编译包为 ad-hoc 签名，首次打开需在「系统设置 → 隐私与安全性」放行。长期使用建议按[使用指南](docs/user-guide.md)生成本地证书 `BoltKVM Local` 后从源码构建，以跨版本保留 TCC 权限。
 
