@@ -350,6 +350,47 @@ final class QUICTransport: SessionTransport, @unchecked Sendable {
 /// 后进共享归并队列。sendCiphers/recvCiphers/registeredLanes/connection 随
 /// 实例天然会话私有，跨会话污染从结构上消失。wire 帧形状与 TCP 逐字节一致
 /// （20 字节头 + seal(body) + tag），认证握手原样跑在 control 流上。
+/// 一次性收口 gate：macOS 26 `NetworkListener.run` 把底层连接的生命周期绑
+/// 在连接处理器上（处理器返回即拆连接，T8 探针），而 `NetworkConnection`
+/// 没有公开的 cancel/close API（WebSocket 专属 close 除外），析构拆除又
+/// 依赖引用清零——`inboundStreams` 桥接对 Swift 任务取消的响应在部分系统
+/// 上滞后数秒。adopt 处理器因此不直接 `await` 桥接任务，而是等本 gate：
+/// 「引擎 close()」或「桥接任务自行结束」先到先触发，处理器随即返回、
+/// 框架立即拆连接并连带终结桥接任务。
+private final class AdoptGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func fire() {
+        lock.lock()
+        let resume = waiters
+        waiters = []
+        fired = true
+        lock.unlock()
+        for cont in resume { cont.resume() }
+    }
+
+    func wait() async {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                lock.lock()
+                if fired {
+                    lock.unlock()
+                    cont.resume()
+                } else {
+                    waiters.append(cont)
+                    lock.unlock()
+                }
+            }
+        } onCancel: {
+            // 仅当竞速已由另一方胜出时本 handler 才会被取消——fire 对已
+            // 触发的 gate 是幂等 no-op，不会误伤其他等待者。
+            self.fire()
+        }
+    }
+}
+
 @available(macOS 26.0, *)
 final class QUICEngine: SessionTransport, @unchecked Sendable {
     /// 单次 stream.send 分片上限：T8 实测 ≥1 MiB 偶发 ETIMEDOUT，256 KiB 全程
@@ -476,6 +517,9 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
     private var recvTimeout: Int = TCPConnection.sessionRecvTimeout
     private nonisolated(unsafe) var connection: NetworkConnection<QUIC>?
     private var closedFlag = false
+    /// adopt 处理器的收口 gate（见 adopt）：close() 与 adopt 任务自身结束
+    /// 先到者唤醒处理器，使其返回以触发框架拆除连接。
+    private var adoptGate: AdoptGate?
     private let readerLock = NSLock()
     private var readerTasks: [Task<Void, Never>] = []
     private(set) var negotiatedTLSVersion: UInt16 = 0
@@ -796,9 +840,12 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
         stateLock.lock()
         let first = !closedFlag
         closedFlag = true
+        let gate = adoptGate
+        adoptGate = nil
         let activeConn = connection
         connection = nil
         stateLock.unlock()
+        gate?.fire()
         guard first else { return }
         streamLock.lock()
         let conts = Array(sendContinuations.values)
@@ -952,7 +999,17 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
                onComplete: @escaping @Sendable (QUICEngine) -> Void,
                onAbandoned: @escaping @Sendable (QUICEngine) -> Void) async {
         setConnection(conn)
+        let gate = AdoptGate()
+        stateLock.lock()
+        if closedFlag {
+            // 引擎已关闭还来连接（竞态尾巴）：处理器直接返回，框架拆连接。
+            stateLock.unlock()
+            return
+        }
+        adoptGate = gate
+        stateLock.unlock()
         let task = Task { [weak self] in
+            defer { gate.fire() }
             do {
                 try await conn.inboundStreams { [weak self] stream in
                     guard let self else { return }
@@ -975,7 +1032,10 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
             }
         }
         track(task)
-        await task.value
+        // 处理器等 gate 而非桥接任务：close() 先到则处理器立即返回、框架
+        // 随即拆连接（桥接任务被取消后随连接终结释放）；桥接自行结束
+        // （对端断开/坏标签）则 defer 触发同一 gate。
+        await gate.wait()
     }
 
     // MARK: shared QUIC options（T8 探针口径）
@@ -1251,6 +1311,13 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
         case .success(let made):
             return made
         case .failure(let error):
+            // 内部超时竞速会把超时误报成裸 CancellationError（timeout 先
+            // fail handshakeTimeout、work.cancel 又让取消路径 fail
+            // CancellationError，谁先抢到锁谁赢）——外层任务并未被取消时
+            // 它必是内部产物，翻译回可诊断的 handshakeTimeout。
+            if error is CancellationError, !Task.isCancelled {
+                throw QUICTransportError.handshakeTimeout(detail: awaiter.timeoutDetail())
+            }
             throw error
         }
     }
