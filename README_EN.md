@@ -25,23 +25,27 @@ open BoltKVM-$V/BoltKVM.app
 
 Release builds are ad-hoc signed: allow the app in **System Settings → Privacy & Security** on first launch. For stable TCC grants, create and trust a local certificate as described under **Required Permissions**, or build from source.
 
-## Measured Performance (2026-10-23)
+## Measured Performance
 
-> Evidence boundary: three runs in a single 45–60 s window on a low-motion
-> desktop; raw logs were not archived. Directionally trustworthy, but not a
-> reproducible SLO proof — the B5 report says the same about itself.
+> Evidence boundary: each row cites its **latest** measurement window (dated
+> inline); raw data and conditions live in the linked reports. 2026-10-23 is
+> the v0.13-era baseline (three 45–60 s runs, low-motion desktop); the
+> 0.19/v0.20 performance work is measured in the December reports.
 
-| Metric | Target | Measured | Status |
+| Metric | Target | Measured | Window |
 |---|---|---|---|
-| Visual fidelity | SSIM > 0.98 | SSIM **0.984** | Pass |
-| Decode throughput | 60 fps | **54.1–58.0 fps** (three runs) | **Not fully met** (90–97% of target); either revise the target to ≥54 fps or keep optimizing the decode path |
-| Capture-to-decode latency | P95 < 33 ms | P95 **25.4–27.0 ms** | Pass (all three decode runs stayed under 33 ms) |
-| GUI capture-to-present latency | P95 < 50 ms | P50 **31.0 ms**, P95 **33.2 ms**, 60.0 fps | Pass ([B5 Latency Report](docs/reports/2026-10-23-b5-latency.md)) |
-| Stability | 8-hour soak | 8h00m01s: 0 disconnects, 0 decode errors, 0 watchdog rebuilds | Pass |
-| Audio | 0 bytes by default | No capture or transmission unless the controller explicitly selects audio. When enabled: 48 kHz stereo, 16-bit at 1.54 Mbps (measured: −34 dBFS, RSS 134→135 MB over 12 min) or 24-bit at 2.30 Mbps (0.13, format verified end to end) | Pass (16-bit measured; 24-bit transport and close/route behavior measured and user-retested on 0.13 (245); dedicated 24-bit listening not separately recorded) |
-| Input continuity | 8 hours without dropped events | 466 forwarded batches over 8h, 0 tap failures (CLI client; the probe delivered 458 events, so the 8-event difference is unverified; GUI client 8-hour run confirmed by the user on 2026-10-28) | Pass |
+| Visual fidelity | SSIM > 0.98 | SSIM **0.984** (text region 0.990) | 2026-10-23 ([B5 report](docs/reports/2026-10-23-b5-latency.md)) |
+| Decode throughput / frame rate | 60 fps | **59.4 fps** (render.win, TCP) on a real 6K ProRes session; GUI frame-pumped rendering at 60.0 fps | 2026-12-10 ([v0.20.1 notes](docs/reports/2026-12-10-v0.20.1-release.md)) / 2026-10-23 |
+| Capture-to-decode latency | P95 < 33 ms | P95 **25.4–27.0 ms** | 2026-10-23 ([B5 report](docs/reports/2026-10-23-b5-latency.md); no dedicated re-run since) |
+| GUI capture-to-present latency | P95 < 50 ms | P50 **31.0 ms**, P95 **33.2 ms** | 2026-10-23 ([B5 report](docs/reports/2026-10-23-b5-latency.md); no dedicated re-run since) |
+| Memory footprint | Bounded, no pathology | Client physical memory **410.9 MB, 0 swap** over a 65 s 6K ProRes session (15.9 GB before the fix), live heap 24.8 MB | 2026-12-10 ([v0.20.1 notes](docs/reports/2026-12-10-v0.20.1-release.md)) |
+| Crypto throughput | — | 4 MiB frame, hardware AES-256-GCM whole-frame: seal **0.53 ms** / open 0.58 ms (chunked 0.59 / 0.68); 8.66× vs the ChachaPoly baseline | 2026-12-10 ([T12 report](docs/reports/2026-12-10-chunked-aead.md)) / 2026-12-08 ([perf gate](docs/reports/2026-12-08-perf-slimming-gate.md)) |
+| Transport (control plane under saturated 1GbE) | — | P95 **QUIC 11.7 ms** vs TCP 46.2 ms (clean steady state: both stacks equal) | 2026-12-08 ([perf gate](docs/reports/2026-12-08-perf-slimming-gate.md), experiment B) |
+| Stability | 8-hour soak | 8h00m01s: 0 disconnects, 0 decode errors, 0 watchdog rebuilds | 2026-10-23 (0.20.x night soak pending, see [open items](docs/plans/open-items.md)) |
+| Audio | 0 bytes by default | No capture unless the controller selects audio; when enabled 48 kHz stereo, 16-bit 1.54 Mbps or 24-bit 2.30 Mbps (route-change and close-pause fixes landed in 0.14+) | verified since 2026-10-23 ([audio route report](docs/reports/2026-10-26-audio-route-and-fullscreen-chrome.md)) |
+| Input continuity | 8 hours without dropped events | 466 forwarded batches over 8h, 0 tap failures (CLI); GUI 8-hour run user-confirmed 2026-10-28 | 2026-10-23/28 |
 
-Decode latency and GUI presentation latency are tracked separately: capture-to-decode P95 stays under 27 ms, while the GUI renderer triggers `MTKView.draw()` immediately upon frame arrival rather than waiting for the next display vsync tick, keeping capture-to-present P95 at 33.2 ms. See the [B5 Latency Report](docs/reports/2026-10-23-b5-latency.md) and [Audio & GUI Stability Report](docs/reports/2026-10-23-audio-and-gui-stability.md) for raw logs.
+Decode latency and GUI presentation latency are tracked separately: capture-to-decode P95 stays under 27 ms, while the GUI renderer triggers `MTKView.draw()` immediately upon frame arrival rather than waiting for the next vsync tick. The 0.19–0.20.2 performance work (writev zero-copy, hardware AES-GCM, memory-pathology fix, chunked AEAD) is measured in the [perf gate report](docs/reports/2026-12-08-perf-slimming-gate.md) and the release notes.
 
 ## Architecture
 
