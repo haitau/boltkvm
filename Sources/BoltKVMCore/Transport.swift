@@ -1372,6 +1372,13 @@ final class QUICListener: QUICListenerHandle, @unchecked Sendable {
                 for: nil,
                 using: .parameters(initialParameters: params) { QUICEngine.makeOptions(identity: identity, trustPeer: false) })
         }
+        // NetworkListener 默认 newConnectionLimit=1（承袭 NWListener 语义）：
+        // 一条连接在途——包括拆除尚未完成——时，后续连接只完成传输握手、
+        // 不派发连接处理器。上一会话拆除偏慢的系统（macos-26 runner 的
+        // 回环重连用例）上表现为：重连握手成功但应用层 authChallenge 永远
+        // 不来，客户端 recv 等满超时。放宽到 16 以匹配会话排队/重连风暴
+        // 模型（引擎侧 readyQueue 本就有界）。
+        made.newConnectionLimit(16)
         listener = made
         made.onStateUpdate { [weak self] _, state in
             switch state {
