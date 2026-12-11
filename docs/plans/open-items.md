@@ -1,6 +1,6 @@
 # 未完成事项与已知问题
 
-> 更新日期：2026-12-02（追加 A-7「⌃⌥←/→ 切换被控端虚拟桌面」，当夜随 v0.15.0 完成；2026-11-14 第 4 节追加 A-6，2026-11-15 完成；2026-10-28 追加 A-5 权限入口与 TCC 重授权修复；A-1/A-2 已用 0.13 (237) 实机复核；245 修复转换器回归后用户复测无异常，v0.13 已发布；A-3/A-4 保持用户已验收）。本清单记录工程待办与需人工物理介入的测试项。需要人工在物理机器前操作（如合盖休眠、拔插线缆）或依赖外部硬件（如高速相机）的条目单列管理，不阻塞日常交付。
+> 更新日期：2026-12-10（追加第 7 节：v0.19.0–v0.20.2 演进汇总、CI QUIC 回环根因修复与当前开放项；历史沿革保留于第 1–6 节）。本清单记录工程待办与需人工物理介入的测试项。需要人工在物理机器前操作（如合盖休眠、拔插线缆）或依赖外部硬件（如高速相机）的条目单列管理，不阻塞日常交付。
 
 ## 1. 核心工程事项（均已完成）
 
@@ -13,8 +13,8 @@
 | P1-应用化 | 单应用双角色 + 内建虚拟显示 | **已完成**：阶段 1–9 全部落地，实测 GUI 12 分钟稳定运行与音频转发 | [应用化方案](2026-10-22-app-and-vdscreen-integration.md)、[音频与 GUI 稳定性报告](../reports/2026-10-23-audio-and-gui-stability.md) |
 | P1-连接管理 | 被控端列表（R1）与按主机配置分辨率（R2） | **已完成**：启动展示主机列表，连接时通过 `config` 包动态调整服务端虚拟屏尺寸 | [连接管理设计](2026-10-22-connection-manager-design.md) |
 | P1-密码 | 8 位连接密码、256 位静态密钥与前向保密 | **已完成**：首次启动自动生成 8 位口令（PBKDF2 拉伸），支持切换 64 个十六进制字符（256 位）的静态密钥，每会话 X25519 密钥交换 | [ADR-0004](../adr/0004-psk-over-pairing-code.md) |
-| P1-发布 | GitHub Actions 自动构建与发布 | **已就绪**：`ci.yml`（构建 + 全部 XCTest 单元测试（当前 105 项，1 项跳过；无音频输出设备的 runner 会跳过音频回归）+ selftest + cryptotest + 打包）与 `release.yml`（推送 `v*` 标签自动发布） | [发布流程](../releasing.md) |
-| 版本号 | 本地与发布构建版本盖章 | **已完成**：`build-app.sh` 默认读取 `Packaging/Info.plist` 的 `CFBundleShortVersionString`（当前 0.13），`CFBundleVersion` 用 `git rev-list --count HEAD`；CI 用 `BOLTKVM_VERSION`/`BOLTKVM_BUILD` 覆盖；不再使用 `git describe` | [发布流程](../releasing.md) |
+| P1-发布 | GitHub Actions 自动构建与发布 | **已就绪**：`ci.yml`（`macos-26` runner，构建 + 全部 XCTest 单元测试（v0.20.2 基线 344 项，1 项跳过；无音频输出设备的 runner 会跳过音频回归）+ selftest + cryptotest + 打包）与 `release.yml`（推送 `v*` 标签自动发布） | [发布流程](../releasing.md) |
+| 版本号 | 本地与发布构建版本盖章 | **已完成**：`build-app.sh` 默认读取 `Packaging/Info.plist` 的 `CFBundleShortVersionString`（当前 `0.20.2`），`CFBundleVersion` 用 `git rev-list --count HEAD`；CI 用 `BOLTKVM_VERSION`/`BOLTKVM_BUILD` 覆盖；不再使用 `git describe` | [发布流程](../releasing.md) |
 | B5 | 解码与 GUI 呈现延迟 SLO 核定 | **已完成**：解码链路 P95 25.4–27.0 ms（< 33 ms）；GUI 采集→上屏 P95 33.2 ms（< 50 ms） | [B5 延迟报告](../reports/2026-10-23-b5-latency.md) |
 | B6 | 服务端慢客户端防堆积与超时保护 | **已完成**：发送队列限制 4 帧 / 8 MB 上限并配合 `SO_SNDTIMEO` 2 秒超时，防止慢客户端拖垮服务端内存 | — |
 | B7 | GUI 呈现排队消除 | **已完成**：`Renderer` 改为到帧即时泵送 `view.draw()`，消除 60Hz 显示链路平均 8 ms 等待 | [B5 延迟报告](../reports/2026-10-23-b5-latency.md) |
@@ -144,3 +144,21 @@ R-1/R-2/R-6 测量细节、命令与原始数字见 [2026-12-04 测量报告](..
 评审的「局域网/Wi-Fi 不在正式支持范围」裁决按用户实际拓扑收窄更新：**同网段有线以太网自 0.18.0 起为兼容路径**——被控端 `--bind auto` 在无雷雳桥地址时自动回退监听同机有线口（`en<N>` + SIOCGIFMEDIA 媒体类 IFM_ETHER；Wi-Fi/隧道/loopback 永不自动选中），R-3 的「仅当 LAN 转正」重估条件就此部分触发（HEVC 路径；ProRes@1GbE 仍是容量问题）。安全边界（LAN 暴露建议 256 位密钥）与带宽建议（ProRes→hevc）由服务端日志提示。实测发现 getifaddrs 对 Wi-Fi 报 `ifi_type == IFT_ETHER`（主控端与 mini 双端实锤），有线/Wi-Fi 判别必须用 SIOCGIFMEDIA 媒体类（坑与矩阵见 [报告](../reports/2026-12-06-wired-lan-fallback.md)）。0.18.0 已双端部署：桥路径回归（auto 仍选桥）、GUI 自动重连、有线网段传输/认证 E2E 通过；帧级有线流受「GUI 授权 helper + 桥必在线 + 无免密 sudo」三重约束未取得，如实登记。同批顺带修复 `--seconds N` 不生效（accept 无限阻塞绕过 deadline）。
 
 遗留触发条件：**物理拔雷雳线的整链验证**（auto 实时落到有线口）——需要免密 sudo 或一次性人工拔插窗口，任一具备时补测；`en*` 非标准媒体类（如实测 media0x26）按保守策略排除，如遇真实网卡被误排再扩白名单。
+
+## 7. v0.19.0–v0.20.2 演进与当前开放项（2026-12-10）
+
+已完成的主要演进：
+
+- **0.19.0（T1–T11）**：传输安全与零拷贝热路径、认证缓存与固定盐默认拒绝、全屏 HUD、UDS 控制面、硬件光标同步、脏矩形混合编码（`--codec hybrid`）、QUIC 四流与 Bonjour 发现（`--transport quic/auto`，默认仍 TCP）、Promise 懒拉取剪贴板与流式文件传输（[M3 Spike 报告](../reports/2026-12-07-m3-spikes.md)）。
+- **v0.20.0**：TCP `writev` 零拷贝、硬件 AES-256-GCM 协商（4 MiB 帧 8.66×）、QUIC TLS 1.3 单层去重、主控端三面板迁 SwiftUI（[发布记录](../reports/2026-12-10-v0.20.0-release.md)、[门禁报告](../reports/2026-12-08-perf-slimming-gate.md)）。
+- **v0.20.1**：修复 6K ProRes 会话客户端 autorelease 滞留导致的内存暴涨（15.9 GB → 410.9 MB，0 Swap）、每主机传输选择（TCP / QUIC / auto）与状态栏/HUD 传输层指示、QUIC 建连超时覆盖四流建流（[发布记录](../reports/2026-12-10-v0.20.1-release.md)）。
+- **v0.20.2**：T12 分片 AEAD（256 KiB 分片密封 + `FrameBufferPool` 池化接收缓冲，自动向旧端回退整帧格式）、Protocol/Server/Clipboard/ClientController/CLI 五大文件外科式拆分与 push 前三路独立审计（[发布记录](../reports/2026-12-10-v0.20.2-release.md)、[T12 报告](../reports/2026-12-10-chunked-aead.md)）。
+- **CI QUIC 回环超时修复（2026-12-10）**：定位 `23a5d6f` 拆分 `QUICListener` 后 `NetworkListener<QUIC>.run` 连接处理器闭包未 `await` 即提前返回（导致 macOS 26 runner 框架拆连接引发 POSIX 60 `ETIMEDOUT`），已改为 `await engine.adopt(...)` 保持处理器存活至会话结束，并在 `QUICListener.close()` 清理未交付引擎。
+
+当前开放项（截至 2026-12-10）：
+
+| 事项 | 当前状态 | 说明 |
+|---|---|---|
+| T12 双端实跑收益复测 | 待实机窗口 | 验证 0.20.2 双端升级后 6K 会话内存压力下的客户端 RSS 曲线 |
+| 实验 C（6K 原生 Hybrid444 vs ProRes 422） | 移交用户线下自验 | 编码栈维持 ProRes / HEVC / Hybrid 三栈并存（[门禁报告](../reports/2026-12-08-perf-slimming-gate.md) §4） |
+| 夜间长跑窗口（0.20.x） | 待排期 | 0.20.1 已完成 65s 6K 压测；完整夜间长跑待排期 |

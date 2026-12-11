@@ -14,10 +14,10 @@ Low-latency screen control between two Macs. A single app bundle serves both rol
 
 ## Download & Install
 
-Grab the latest `BoltKVM-<version>.zip` and its `.sha256` from [Releases](https://github.com/haitau/boltkvm/releases). The latest published release is **v0.15.0**; **0.19.0** is deployed locally on both ends (10x upgrade T1–T11: transport safety and zero-copy hot path, auth key caching with default fixed-salt rejection, fullscreen HUD, gated virtual-display hot switching, UDS control plane, hardware cursor sync, dirty-rect hybrid codec `--codec hybrid`, QUIC four streams and Bonjour (`--transport quic/auto`, TCP stays the default), promise-based lazy clipboard and streaming file transfer); the tag will be pushed after confirmation. See the [2026-12-07 spike report](docs/reports/2026-12-07-m3-spikes.md) and the [hot-switch panic report](docs/reports/2026-12-07-vd-modeswitch-panic.md).
+Grab the latest `BoltKVM-<version>.zip` and its `.sha256` from [Releases](https://github.com/haitau/boltkvm/releases). The latest published release is **v0.20.2** (2026-12-10): T12 chunked AEAD (256 KiB per-chunk sealing on large frames + pooled receive buffers in `FrameBufferPool`, auto-falling back to whole-frame format with older peers) and modular splitting of five large source files with zero behavior change; see [v0.20.2 release notes](docs/reports/2026-12-10-v0.20.2-release.md) and [T12 report](docs/reports/2026-12-10-chunked-aead.md). Previous releases: **v0.20.1** (6K memory-pathology fix: 15.9 GB → 410.9 MB physical footprint, per-host QUIC transport selection, connect timeout covering 4-stream setup; [notes](docs/reports/2026-12-10-v0.20.1-release.md)), **v0.20.0** (TCP `writev` zero-copy, hardware AES-256-GCM negotiation, QUIC TLS 1.3 single-layer encryption, SwiftUI panels; [notes](docs/reports/2026-12-10-v0.20.0-release.md) & [perf gate](docs/reports/2026-12-08-perf-slimming-gate.md)), and **0.19.0** (10x upgrade T1–T11: fullscreen HUD, UDS control plane, hardware cursor sync, `--codec hybrid`, QUIC four streams & Bonjour, promise-based lazy clipboard; [spike report](docs/reports/2026-12-07-m3-spikes.md)).
 
 ```bash
-V=0.15.0
+V=0.20.2
 unzip BoltKVM-$V.zip -d BoltKVM-$V
 shasum -a 256 -c BoltKVM-$V.zip.sha256
 open BoltKVM-$V/BoltKVM.app
@@ -51,13 +51,14 @@ Virtual Display (app default 3008×1692 logical @2x → 6016×3384 pixels, confi
         │
 ScreenCaptureKit capture
         │
-VideoToolbox encode (ProRes 422 / HEVC) ── TCP ──► VideoToolbox decode
-                               (Thunderbolt Bridge)        │
-CGEvent injection         ◄── input & audio ────── CGEvent/NSEvent capture + Metal present
+VideoToolbox encode (ProRes / HEVC / Hybrid) ── TCP / QUIC ──► VideoToolbox decode
+                                     (Thunderbolt / Wired LAN)          │
+CGEvent injection            ◄── input & audio ──────── CGEvent/NSEvent capture + Metal present
 ```
 
-- **Transport & Security**: Raw TCP with a 20-byte big-endian frame header (`TCP_NODELAY` enabled). After HMAC-SHA256 challenge–response authentication, both peers exchange ephemeral X25519 public keys and derive directional session keys with HKDF-SHA256 over the pre-shared key. Every frame is sealed with ChaCha20-Poly1305 (frame header bound as AAD), providing forward secrecy. Keys are negotiated per connection; there is no periodic packet-count rekey.
-- **Video Codec**: Defaults to ProRes 422 ([ADR-0003](docs/adr/0003-prores-422-primary.md)); switchable to HEVC via `--codec hevc`. At startup the server probes the encoder with a hardware-*required* specification and only proceeds on a confirmed hardware encoder. ProRes encode engines exist only on M1 Pro/Max/Ultra and later Pro-class chips; a base M1/M2/M3 now gets an explicit log line and a client notice (software fallback, dropped frames at high resolution) instead of silently software-encoding. The client probes the hardware ProRes decoder the same way. In HEVC mode a client-side drop (decode queue full or decode failure) asks the server for an immediate forced keyframe (`requestKeyframe`, rate-limited to one per 300 ms), shrinking the corruption window from "until the next IDR (~1 s)" to a single frame; ProRes never sends this because its frames are independent.
+- **Transport & Security**: Default raw TCP with a 20-byte big-endian frame header (`TCP_NODELAY` enabled, `writev` zero-copy send path). After HMAC-SHA256 challenge–response authentication, both peers exchange ephemeral X25519 public keys and derive directional session keys with HKDF-SHA256 over the pre-shared key, providing forward secrecy. During the X25519 upgrade, both ends negotiate hardware-accelerated AES-256-GCM (measured 8.66× faster than ChaCha20-Poly1305 on 4 MiB frames; falls back to ChaCha20-Poly1305 automatically for older peers) and chunked AEAD (frames ≥256 KiB are sealed in independent 256 KiB chunks into pooled receive buffers in `FrameBufferPool`, avoiding whole-frame allocation page-fault storms under memory pressure; falls back to whole-frame sealing automatically).
+- **Optional QUIC Four-Stream Transport (macOS 26+)**: Selectable per host in the Host Editor or via `--transport auto|quic` (TCP stays the default). Isolates control, audio, video, and bulk (clipboard/files) onto four independent QUIC bidirectional streams to prevent head-of-line blocking; runs single-layer TLS 1.3 encryption (removing redundant app-layer AEAD while keeping the PSK auth gate). The GUI controlled Mac enables `--transport auto --advertise` by default for dual TCP/QUIC listening and Bonjour discovery.
+- **Video Codec**: Defaults to ProRes 422 ([ADR-0003](docs/adr/0003-prores-422-primary.md)); switchable to HEVC via `--codec hevc` or dirty-rect hybrid encoding via `--codec hybrid`. At startup the server probes the encoder with a hardware-*required* specification and only proceeds on a confirmed hardware encoder. ProRes encode engines exist only on M1 Pro/Max/Ultra and later Pro-class chips; a base M1/M2/M3 now gets an explicit log line and a client notice (software fallback, dropped frames at high resolution) instead of silently software-encoding. The client probes the hardware ProRes decoder the same way. In HEVC mode a client-side drop (decode queue full or decode failure) asks the server for an immediate forced keyframe (`requestKeyframe`, rate-limited to one per 300 ms), shrinking the corruption window from "until the next IDR (~1 s)" to a single frame; ProRes never sends this because its frames are independent.
 
 ## App Mode (Recommended)
 
@@ -75,12 +76,12 @@ A single app bundle supports both roles:
 - Screen capture and virtual display creation run inside the bundled `boltkvm-server` helper process, which automatically restarts 3 seconds after an unexpected exit;
 - Clicking **New password…** generates a fresh password and restarts the server, immediately invalidating the old password.
 
-**Controller** (single window)
+**Controller** (single window; host list, host editor, and server settings panels migrated to SwiftUI in v0.20.0)
 
-- Opens to the saved host list—double-click a host to connect, or click **Edit** to configure display name, IP address, port, resolution, password, color mode, and input/audio/clipboard toggles per host;
+- Opens to the saved host list (including nearby Bonjour-discovered hosts)—double-click a host to connect, or click **Edit** to configure display name, IP address, port, resolution, password, color mode, transport (`TCP / QUIC / auto`), and input/audio/clipboard toggles per host;
 - After connecting, the window maps one stream pixel to one physical pixel (**1:1**) when it fits; otherwise it scales down proportionally to the visible area and the toolbar shows the scale percentage (only when below 100%). Full screen (⌃⌘F) on a matching display is 100%, giving the crispest text;
-- The centered toolbar provides **Mission Control** and **Desktop** shortcuts for the remote Mac; **Desktop** becomes **Restore Windows** when pressed again. Live `fps · Mbps` metrics sit on the right;
-- In full screen the toolbar is an overlay: it auto-hides and reveals after a short dwell at the top edge, and the remote picture moves down by exactly one toolbar height without being resized or re-scaled (the bottom goes off-screen). This matches macOS Screen Sharing instead of squeezing the drawable;
+- The centered toolbar provides **Mission Control** and **Desktop** shortcuts for the remote Mac; **Desktop** becomes **Restore Windows** when pressed again. Live `fps · Mbps` metrics and the active transport badge (`TCP` / `QUIC`) sit on the right;
+- In full screen a floating capsule HUD auto-hides at the top edge and reveals after a short dwell, showing remote controls, active transport, and live stats without resizing or squeezing the remote picture;
 - Closing the video window disconnects the session and returns to the host list. If audio is being forwarded for this host, the client sends `pauseMedia` first and the server restores the controlled Mac's output after a best-effort pause confirmation (an unresponsive player costs a 0.5 s muted grace period, then output restores anyway; see Known Limitations);
 - Keyboard and mouse events are forwarded only while the pointer is inside the video view. Pressing keys or mouse buttons and then moving the pointer out, unfocusing the window, or disconnecting automatically synthesizes release events; modifier flags are also reconciled before each key event to prevent stuck modifiers. When audio is selected and playing for this host, the hardware volume up/down/mute keys stay local; with audio unselected they are forwarded.
 
@@ -159,6 +160,10 @@ Launch the app, select **As the controller**, click **Add Remote Mac**, and ente
 
 **Note**: Always enter the literal IP address of the Thunderbolt Bridge interface rather than a `.local` or custom hostname—local proxy tools with fake-ip DNS interception can hijack hostnames and reset the connection.
 
+### Zero-Config Discovery (One Row per Machine)
+
+When the controlled Mac runs with QUIC co-listening (`--transport auto`, default in GUI mode), it advertises `_boltkvm._udp` over Bonjour on Thunderbolt Bridge or wired Ethernet links (Wi-Fi and unknown links are never advertised). The controller automatically browses nearby hosts and merges any discovered host whose resolved address or PSK fingerprint prefix matches a saved host into that single row (showing online status, link type, and QUIC availability) instead of duplicating it.
+
 ### 4. Connect
 
 Double-click the host or click **Connect**. Changing the resolution in the host editor automatically rebuilds the remote virtual display on the next connection; picture quality (**Standard** caps stream width at 3840, **Sharp** streams the full 2× backing pixels, capped at 8192 wide for custom sizes over 4096 logical) can be toggled from the controlled Mac's menu bar or settings panel.
@@ -221,13 +226,17 @@ Common server flags:
 --virtual-display-size 3008x1692   # Logical resolution of the virtual display
 --bind auto                        # Address selection: bridge* Thunderbolt first; with no bridge, falls back to this Mac's wired Ethernet en* (never Wi-Fi); pass 127.0.0.1 for loopback tests
 --bind <ipv4>                      # Bind an explicit address (LAN IP, 0.0.0.0, ...); explicit binds never fall back
+--transport tcp|quic|auto          # Transport selection (default tcp; quic requires macOS 26+; auto listens on both TCP and QUIC)
+--advertise                        # Advertise via Bonjour (_boltkvm._udp, bridge/wired only; requires QUIC listener)
 --audio                            # Enable system audio capture (48 kHz stereo; negotiated 16/24-bit, ~1.5/2.3 Mbps)
 --local-mute                       # Explicitly mute the controlled Mac's default output (off by default)
---codec hevc                       # Use HEVC instead of the default ProRes 422 encoder
+--codec prores|hevc|hybrid         # Video encoder (default prores; hybrid = dirty-rect hybrid codec)
 --no-clipboard                     # Disable clipboard sync
 --clipboard-max-mb 512             # Non-file clipboard item cap
 --clipboard-max-gb 0               # Optional file-transfer cap (0 = disk minus 20 GB)
 ```
+
+The CLI client also supports `--transport tcp|quic|auto` (default `tcp`), `--lock-on-exit` (lock the controlled Mac on clean exit), and `--remote-action N` (send a semantic command after handshake: `1` Mission Control, `2` Desktop, `4/5` Space Left/Right).
 
 Soak and rescue helper scripts:
 
@@ -242,10 +251,12 @@ Soak and rescue helper scripts:
 Pushing a `v*` tag triggers GitHub Actions to build, run self-tests, package and sign the app bundle, and publish a GitHub Release:
 
 ```bash
-git tag v0.14.0 && git push origin v0.14.0   # replace with the actual version
+git tag v0.20.2 && git push origin v0.20.2   # replace with the actual version
 ```
 
-Pushing `main` alone never publishes a release—`release.yml` only runs for `v*` tags. Make sure CI is green on `main` before tagging. ## Recovery After a Controlled Mac Reboot
+Pushing `main` alone never publishes a release—`release.yml` only runs for `v*` tags. Make sure CI is green on `main` before tagging.
+
+## Recovery After a Controlled Mac Reboot
 
 ```text
 Reboot ──► SSH ready ──► Auto-login into Aqua desktop session
@@ -265,6 +276,8 @@ Reboot ──► SSH ready ──► Auto-login into Aqua desktop session
 - **No Thunderbolt Bridge and No Wired Network**: The controlled Mac still creates and keeps its virtual display (so its resolution can be changed from the menu while accessed through a remote desktop or screen sharing), but does not listen for BoltKVM clients until a bridge or a wired port has an address. The menu bar shows "Display ready, waiting for network"; plugging in the cable starts listening without rebuilding the display, and the menu bar then shows the actual listen address. This prevents the helper from restarting in a loop and the desktop from flipping between two resolutions. `boltkvm doctor` lists every interface `--bind auto` considers and the one it picks.
 - **Stale Server Processes**: Ensure no orphaned `boltkvm server` process is running before starting the CLI server manually, or `SCStream` initialization may hang.
 - **Secure Input & Lock Screen**: macOS blocks session-level event capture and injection while the lock screen or a Secure Input password field is active; use built-in macOS Screen Sharing (VNC) to unlock a locked screen.
+- **Remote Space Switching & System Shortcuts (`⌃⌥←/→/↑/↓`, `⇧⌘Space`)**: Pressing `⌃⌥←/→` switches Spaces on the controlled Mac (translated into semantic commands; `Ctrl+←/→` remains local to the controller). `⌃⌥↑` opens Mission Control, `⌃⌥↓` opens App Exposé, and `⇧⌘Space` opens Spotlight on the controlled Mac. See [2026-12-02 report](docs/reports/2026-12-02-space-switch-forwarding.md).
+- **Lock on Disconnect**: Closing the controller window or quitting cleanly locks the controlled Mac via `SACLockScreenImmediate` (controlled by the controlled Mac panel's "Lock screen on disconnect" toggle, on by default; network drops/crashes do not lock; CLI requires explicit `--lock-on-exit`). See [2026-11-15 report](docs/reports/2026-11-15-lock-on-disconnect.md).
 - **Single-Monitor Streaming**: The server creates and captures a single virtual display per session.
 - **No Audio Output Device**: If `--audio` is enabled on a machine without a usable output device (e.g. a CI runner), the audio path degrades to silence and logs `audio: playback unavailable (...)`; video and input keep working, the server no longer crashes, and the client retries when a device appears.
 - **Output Route Changes / Bluetooth Reconnect**: When Bluetooth headphones disconnect and reconnect, or a display with speakers is plugged in, the default output changes. The controller immediately stops forwarded playback and mutes its whole default output, asks the controlled Mac to pause Now Playing, rebuilds the audio graph once after the route settles (log: `audio: playing to <default device> (...; graph #n)`), and restores the controller output after 2.5 s. If audio is still silent, look for `audio: retrying output` / `audio: playback unavailable`. Selecting audio alone does not pause the controlled Mac; it mutes its output. Closing the controller does pause it; the server then makes a best-effort confirmation before restoring output (an unresponsive player costs a 0.5 s muted grace period, then output restores anyway). With audio unselected, the controller sends no mute/pause command and the server captures no audio.
@@ -288,22 +301,24 @@ Background and target metrics are documented in the [Project Charter](docs/desig
 - [Project Charter](docs/design/project-charter.md)
 - [Open Items](docs/plans/open-items.md)
 - [Release Guide](docs/releasing.md)
-- [Connection Manager Design](docs/plans/2026-10-22-connection-manager-design.md)
-- [B5 Frame Rate & Latency Report](docs/reports/2026-10-23-b5-latency.md)
-- [Audio & GUI Stability Report](docs/reports/2026-10-23-audio-and-gui-stability.md)
-- [Audio Route and Local Mute](docs/reports/2026-10-28-audio-route-mute.md)
-- [Code Audit and Fixes (2026-10-28)](docs/reports/2026-10-28-code-audit-fixes.md)
-- [Transport Encryption Report](docs/reports/2026-10-22-transport-encryption.md)
+- [v0.20.2 Release Notes](docs/reports/2026-12-10-v0.20.2-release.md) · [v0.20.1 Release Notes](docs/reports/2026-12-10-v0.20.1-release.md) · [v0.20.0 Release Notes](docs/reports/2026-12-10-v0.20.0-release.md)
+- [T12 Chunked AEAD & Buffer Pool Report](docs/reports/2026-12-10-chunked-aead.md)
+- [Performance Gate & Slimming Report](docs/reports/2026-12-08-perf-slimming-gate.md)
+- [2026-12-07 M3 Spike Report (QUIC / Dirty-Rect / Clipboard)](docs/reports/2026-12-07-m3-spikes.md)
+- [Wired LAN Fallback Report](docs/reports/2026-12-06-wired-lan-fallback.md)
+- [Space Switch & Remote Shortcuts Report](docs/reports/2026-12-02-space-switch-forwarding.md)
+- [Lock on Disconnect Report](docs/reports/2026-11-15-lock-on-disconnect.md)
+- [B5 Frame Rate & Latency Report](docs/reports/2026-10-23-b5-latency.md) · [Audio & GUI Stability Report](docs/reports/2026-10-23-audio-and-gui-stability.md)
 - [Verification Report Index](docs/reports/README.md)
 - [Architecture Decision Records (ADR) Index](docs/adr/README.md), [Plans](docs/plans/)
 
 ## Requirements
 
-- macOS 15+ on Apple Silicon;
+- macOS 15+ on Apple Silicon; optional QUIC four-stream transport requires macOS 26+ (older systems automatically use TCP);
 - **ProRes (default) needs a ProRes hardware engine**: M1 Pro / Max / Ultra and later Pro-class chips. Base M1/M2/M3 machines (MacBook Air, base Mac mini, …) do not have the engine and should use `--codec hevc`. The server probes automatically and announces the software fallback in its log and the client status; ProRes on those chips is software encoding and cannot hold 60 fps at 6K;
 - Direct Thunderbolt Bridge connection; wired Ethernet in the same subnet is a supported compatibility path since 0.18.0 (the controlled Mac falls back to it automatically — see Known Limitations for bandwidth and security notes); Wi-Fi is unsupported;
-- Swift 6 / Xcode Command Line Tools to build from source;
-- CI runs on `macos-15` with the runner's Swift 6.1.2, which can differ from a newer local toolchain—trust CI for release behaviour (toolchain pitfalls are recorded in [docs/releasing.md](docs/releasing.md)).
+- Swift 6 / Xcode Command Line Tools to build from source (macOS 26+ SDK required to compile the QUIC engine);
+- Both CI and Release workflows run on `macos-26` runners (deployment target remains macOS 15+); toolchain notes and pitfalls are recorded in [docs/releasing.md](docs/releasing.md).
 
 ## Contributing
 

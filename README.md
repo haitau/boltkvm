@@ -17,7 +17,7 @@
 最新发布包见 [Releases](https://github.com/haitau/boltkvm/releases)，每次发布附带 `BoltKVM-<版本>.zip` 与同名 `.sha256`。当前最新发布为 **v0.20.2**（2026-12-10，内存病理收尾版）：T12 分片 AEAD（解密侧大帧 256 KiB 分片密封 + 池化接收缓冲，分配有界；旧端混连自动回退整帧格式），五大文件外科式拆分（零行为改动，经 push 前三路独立审计），审计整改（错误路径回池、池策略加固、socketpair 三场景 E2E）；实测与审计结论见 [v0.20.2 发布记录](docs/reports/2026-12-10-v0.20.2-release.md) 与 [T12 报告](docs/reports/2026-12-10-chunked-aead.md)。此前 v0.20.1（卡顿修复版：6K 会话物理内存 15.9 GB → 410.9 MB、QUIC 会话产品化、建连超时覆盖四流建流）见 [v0.20.1 发布记录](docs/reports/2026-12-10-v0.20.1-release.md)。此前 v0.20.0（T1–T3 性能栈：TCP writev 零拷贝、硬件 AES-256-GCM 协商、QUIC 单层去重；主控端三面板迁 SwiftUI；实机缺陷修复链）见 [v0.20.0 发布记录](docs/reports/2026-12-10-v0.20.0-release.md) 与 [性能门禁报告](docs/reports/2026-12-08-perf-slimming-gate.md)。此前 0.19.0（10x 升级 T1–T11：传输安全与零拷贝热路径、认证缓存与固定盐默认拒绝、全屏 HUD、门控虚拟屏热切、UDS 控制面、硬件光标同步、脏矩形混合编码 `--codec hybrid`、QUIC 四流与 Bonjour（`--transport quic/auto`，默认仍 TCP）、Promise 懒拉取剪贴板与流式文件）的压测事故与标定记录见 [2026-12-07 Spike 报告](docs/reports/2026-12-07-m3-spikes.md) 与 [热切 panic 报告](docs/reports/2026-12-07-vd-modeswitch-panic.md)。
 
 ```bash
-V=0.15.0
+V=0.20.2
 unzip BoltKVM-$V.zip -d BoltKVM-$V
 shasum -a 256 -c BoltKVM-$V.zip.sha256
 open BoltKVM-$V/BoltKVM.app
@@ -51,13 +51,14 @@ open BoltKVM-$V/BoltKVM.app
         │
 ScreenCaptureKit 采集
         │
-VideoToolbox 硬编（ProRes 422 / HEVC）── TCP ──► VideoToolbox 硬解
-                                (雷雳桥直连)              │
-CGEvent 注入              ◄── 输入与音频 ──────── CGEvent/NSEvent 捕获 + Metal 上屏
+VideoToolbox 硬编（ProRes / HEVC / Hybrid）── TCP / QUIC ──► VideoToolbox 硬解
+                                      (雷雳桥直连 / 有线回退)         │
+CGEvent 注入                   ◄── 输入与音频 ──────── CGEvent/NSEvent 捕获 + Metal 上屏
 ```
 
-- **传输与安全**：裸 TCP + 20 字节大端帧头（启用 `TCP_NODELAY`）。挑战-应答认证通过后，双方通过 X25519 交换临时公钥，结合预共享密钥经 HKDF-SHA256 派生会话密钥，具备前向保密能力。会话加密算法在 X25519 升级时协商：双端支持则用硬件加速 AES-256-GCM（4 MiB 帧实测比 ChaCha20-Poly1305 快 8.66×），任一端不支持自动回退 ChaCha20-Poly1305；帧头作为 AAD。双端支持分片 AEAD 时（同一能力协商），≥256 KiB 的大帧按 256 KiB 分片独立密封（逐片计数器 nonce 与 tag，帧头+分片序号作 AAD），配合主控端池化接收缓冲，消除内存压力下整帧解密新分配触发的页错误风暴；任一端不支持则保持整帧密封格式。
-- **视频编码**：默认使用 ProRes 422（[ADR-0003](docs/adr/0003-prores-422-primary.md)），可通过 `--codec hevc` 切换为 HEVC。服务端启动时会先用「必须硬件」参数探测编码器：确认拿到硬编才继续；ProRes 硬编引擎只在 M1 Pro/Max/Ultra 及之后的 Pro 级芯片上存在，基础款 M1/M2/M3 会得到明确的日志与客户端提示（回退软编，高分辨率丢帧），不再静默降级。客户端同样探测 ProRes 硬解并记录。HEVC 模式下，客户端解码队列拥塞丢帧或解码失败时，会向服务端请求立即强制关键帧（`requestKeyframe`，300 ms 限流），把花屏窗口从「到下一个 IDR（约 1 s）」缩短到单帧；ProRes 帧间独立，不做此请求。
+- **传输与安全**：默认裸 TCP + 20 字节大端帧头（启用 `TCP_NODELAY`，写路径 `writev` 零拷贝直发）。挑战-应答认证通过后，双方通过 X25519 交换临时公钥，结合预共享密钥经 HKDF-SHA256 派生会话密钥，具备前向保密能力。TCP 会话加密算法在 X25519 升级时协商：双端支持则用硬件加速 AES-256-GCM（4 MiB 帧实测比 ChaCha20-Poly1305 快 8.66×），任一端不支持自动回退 ChaCha20-Poly1305；帧头作为 AAD。双端支持分片 AEAD 时（同一能力协商），≥256 KiB 的大帧按 256 KiB 分片独立密封（逐片计数器 nonce 与 tag，帧头+分片序号作 AAD），配合主控端池化接收缓冲（`FrameBufferPool`），消除内存压力下整帧解密新分配触发的页错误风暴；任一端不支持则保持整帧密封格式。
+- **可选 QUIC 四流传输（macOS 26+）**：通过 `--transport auto|quic` 或主控端主机编辑器按主机选择（默认仍为 TCP）。将控制、音频、视频、大载荷（剪贴板/文件）隔离到四条独立 QUIC 双向流，消除大文件传输对输入/心跳的队头阻塞；链路强制 TLS 1.3 单层加密（移除应用层重复 AEAD，保留 PSK 认证门卫）。GUI 启动的被控端默认开启 `--transport auto --advertise`，自动共存监听 TCP 与 QUIC 并广播 Bonjour。
+- **视频编码**：默认使用 ProRes 422（[ADR-0003](docs/adr/0003-prores-422-primary.md)），可通过 `--codec hevc` 切换为 HEVC，或 `--codec hybrid` 启用脏矩形混合编码（全屏 HEVC + 局部高频补丁）。服务端启动时会先用「必须硬件」参数探测编码器：确认拿到硬编才继续；ProRes 硬编引擎只在 M1 Pro/Max/Ultra 及之后的 Pro 级芯片上存在，基础款 M1/M2/M3 会得到明确的日志与客户端提示（回退软编，高分辨率丢帧），不再静默降级。客户端同样探测 ProRes 硬解并记录。HEVC 模式下，客户端解码队列拥塞丢帧或解码失败时，会向服务端请求立即强制关键帧（`requestKeyframe`，300 ms 限流），把花屏窗口从「到下一个 IDR（约 1 s）」缩短到单帧；ProRes 帧间独立，不做此请求。
 
 ## 应用模式（推荐）
 
@@ -75,12 +76,12 @@ CGEvent 注入              ◄── 输入与音频 ──────── C
 - 屏幕采集与虚拟屏创建由应用包内的 `boltkvm-server` 子进程执行，子进程异常退出后 3 秒自动重启；
 - 点击「重新生成密码…」会生成新口令并重启服务，旧密码立即失效。
 
-**主控端**（单窗口）
+**主控端**（单窗口，v0.20.0 起主机列表、主机编辑与被控端设置三面板迁至 SwiftUI）
 
-- 启动后显示被控端列表并自动选中上次所选的条目（首次使用尚无记录时不选中），双击或回车即可连接；点击「编辑」可按主机配置名称、地址、端口、分辨率、连接密码、色彩模式及键鼠/音频开关；
+- 启动后显示被控端列表（含局域网 Bonjour 附近发现）并自动选中上次所选的条目（首次使用尚无记录时不选中），双击或回车即可连接；点击「编辑」可按主机配置名称、地址、端口、分辨率、连接密码、色彩模式、传输层（`TCP / QUIC / auto`）及键鼠/音频/剪切板开关；
 - 连接后窗口按 **1:1** 适配（一个码流像素对一个物理像素）：屏幕放得下就直接 1:1，放不下则按可见区域等比缩小，工具栏尾部显示缩放百分比（仅缩放时显示）；全屏（⌃⌘F）在尺寸匹配的屏幕上就是 100%，文字最清晰；
-- 工具栏居中提供「调度中心」与「桌面」两个远端系统操作（后者按下后变成「还原窗口」，再按一次恢复原来的窗口）；最右侧实时显示 `fps · Mbps`；
-- 全屏下工具栏作为浮层自动隐藏，指针在屏幕顶边停留片刻后浮现；远端画面整体下移一个工具栏高度，尺寸和比例不变（底部超出屏幕），与 macOS「屏幕共享」的表现一致，不再因工具栏出现而被压扁重新缩放；
+- 工具栏居中提供「调度中心」与「桌面」两个远端系统操作（后者按下后变成「还原窗口」，再按一次恢复原来的窗口）；最右侧实时显示 `fps · Mbps` 与当前生效传输层（`TCP` / `QUIC`）；
+- 全屏下使用顶边悬浮胶囊 HUD（自动隐藏，指针在屏幕顶边停留片刻后浮现，显示操作按钮、传输层标识与实时指标），不挤压或重新缩放远端画面；
 - 关闭视频窗口即断开连接并返回主机列表；若正在转发该主机音频，先发 `pauseMedia` 暂停被控端 Now Playing，服务端尽力确认停止后恢复被控端输出（播放器不响应 MediaRemote 时最多多保持 0.5 s 静音宽限后照常恢复，见「已知限制」）；
 - 仅当鼠标指针位于画面区域内时转发键鼠事件。指针移出画面、窗口失焦或连接断开时，已按下的按键与鼠标键会自动抬起；每次按键注入前也会按事件携带的修饰键掩码对齐远端状态，防止修饰键卡死。为该主机开启音频并播放时，键盘上的音量加/减/静音键保留在主控端，用来调整本地输出，不再发给被控端；未选音频时仍照常转发。
 
@@ -246,13 +247,17 @@ defaults write io.github.boltkvm server.audio -bool true
 --virtual-display-size 3008x1692   # 虚拟屏逻辑尺寸
 --bind auto                        # 绑定地址选择：bridge* 雷雳桥优先；无桥时回退同机有线以太网 en*（非 Wi-Fi）；本机回环测试传 127.0.0.1
 --bind <ipv4>                      # 显式指定监听地址（如局域网 IP、0.0.0.0），显式指定时不做任何回退
+--transport tcp|quic|auto          # 传输层选择（默认 tcp；quic 仅 macOS 26+；auto 为 TCP+QUIC 共存监听）
+--advertise                        # 开启 Bonjour 局域网广播（_boltkvm._udp，仅桥/有线链路，需配合 QUIC 监听）
 --audio                            # 开启系统音频采集与转发（48 kHz 双声道；协商 16/24-bit，约 1.5/2.3 Mbps）
 --local-mute                       # 显式静音被控端默认输出（默认不静音；仅特殊场景使用）
 --no-clipboard                     # 关闭剪切板同步（默认开启）
 --clipboard-max-mb 512             # 非文件项单次上限（MB）
 --clipboard-max-gb 0               # 文件传输额外上限（GB）；0 表示只按磁盘空间收紧
---codec hevc                       # 切换编码器为 HEVC（默认 prores）
+--codec prores|hevc|hybrid         # 编码器选择（默认 prores；hybrid 为脏矩形混合编码）
 ```
+
+客户端另支持 `--transport tcp|quic|auto`（默认 `tcp`；`auto` 先试 QUIC 再回 TCP）与 `--lock-on-exit`（退出前发锁屏命令）。
 
 长跑辅助脚本：
 
@@ -267,7 +272,7 @@ defaults write io.github.boltkvm server.audio -bool true
 推送 `v*` 标签即可触发 GitHub Actions 自动编译、自测、打包签名并创建 GitHub Release：
 
 ```bash
-git tag v0.14.0 && git push origin v0.14.0   # 换成实际版本
+git tag v0.20.2 && git push origin v0.20.2   # 换成实际版本
 ```
 
 只推送 `main` 不会触发发布——`release.yml` 仅在推送 `v*` 标签时运行；打标签前请确认 `main` 上的 CI 全绿。签名与公证机制说明见 [发布流程](docs/releasing.md)。
@@ -315,22 +320,24 @@ git tag v0.14.0 && git push origin v0.14.0   # 换成实际版本
 - [项目设计文档](docs/design/project-charter.md)
 - [未完成事项](docs/plans/open-items.md)
 - [发布流程](docs/releasing.md)
-- [连接管理器设计](docs/plans/2026-10-22-connection-manager-design.md)
-- [B5 帧率与延迟报告](docs/reports/2026-10-23-b5-latency.md)
-- [音频与 GUI 稳定性报告](docs/reports/2026-10-23-audio-and-gui-stability.md)
-- [音频会话：选中静音本地，换设备停两端](docs/reports/2026-10-28-audio-route-mute.md)
-- [代码审计与修复（2026-10-28）](docs/reports/2026-10-28-code-audit-fixes.md)
-- [传输加密报告](docs/reports/2026-10-22-transport-encryption.md)
+- [v0.20.2 发布记录](docs/reports/2026-12-10-v0.20.2-release.md) · [v0.20.1 发布记录](docs/reports/2026-12-10-v0.20.1-release.md) · [v0.20.0 发布记录](docs/reports/2026-12-10-v0.20.0-release.md)
+- [T12 分片 AEAD 与池化缓冲报告](docs/reports/2026-12-10-chunked-aead.md)
+- [性能门禁与代码瘦身报告](docs/reports/2026-12-08-perf-slimming-gate.md)
+- [2026-12-07 M3 Spike 报告（QUIC / 脏矩形 / 剪贴板）](docs/reports/2026-12-07-m3-spikes.md)
+- [有线局域网回退报告](docs/reports/2026-12-06-wired-lan-fallback.md)
+- [空间切换与远端快捷键转发报告](docs/reports/2026-12-02-space-switch-forwarding.md)
+- [断开自动锁屏报告](docs/reports/2026-11-15-lock-on-disconnect.md)
+- [B5 帧率与延迟报告](docs/reports/2026-10-23-b5-latency.md) · [音频与 GUI 稳定性报告](docs/reports/2026-10-23-audio-and-gui-stability.md)
 - [全部验证报告索引](docs/reports/README.md)
 - [架构决策记录（ADR）索引](docs/adr/README.md)、[实施计划](docs/plans/)
 
 ## 环境要求
 
-- macOS 15+（Apple Silicon）；
+- macOS 15+（Apple Silicon）；可选 QUIC 四流传输需 macOS 26+（客户端/服务端在旧系统上自动使用 TCP）；
 - **ProRes 默认路径需要带 ProRes 硬件引擎的芯片**（M1 Pro / Max / Ultra 及之后的 Pro 级芯片）；基础款 M1/M2/M3（MacBook Air、基础版 mini 等）没有该引擎，请使用 `--codec hevc`。服务端会自动探测并在日志与客户端状态栏提示回退；基础款芯片跑 ProRes 属于软编，6K 分辨率下无法维持 60 fps；
 - 雷雳网桥（Thunderbolt Bridge）直连；同网段有线以太网自 0.18.0 起为兼容路径（被控端自动回退监听，带宽与安全提示见「已知限制」）；Wi-Fi 不支持；
-- 从源码构建需安装 Swift 6 / Xcode Command Line Tools；
-- CI 在 `macos-15` 上使用 runner 自带的 Swift 6.1.2，与本地更新版本可能行为不同；升级工具链后请以 CI 为准（踩坑记录见 [发布流程](docs/releasing.md)）。
+- 从源码构建需安装 Swift 6 / Xcode Command Line Tools（编入 QUIC 引擎需 macOS 26+ SDK）；
+- CI 与 Release 工作流均在 `macos-26` runner 上运行（部署目标仍为 macOS 15+）；工具链差异与踩坑记录见 [发布流程](docs/releasing.md)。
 
 ## 贡献指南
 

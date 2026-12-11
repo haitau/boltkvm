@@ -932,19 +932,25 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
         readerTasks.append(task)
         if readerTasks.count > 64 { readerTasks.removeFirst(readerTasks.count - 32) }
         readerLock.unlock()
+        if isClosed() {
+            task.cancel()
+        }
     }
 
     // MARK: server accept
 
-    /// accept 侧把就绪的 QUIC 连接接入**本会话引擎**。`conn.inboundStreams`
-    /// 是「流序列结束才返回」的阻塞调用，整个注册过程挂到后台任务；四条流
-    /// 的 1 字节标签全部登记完即回调 onComplete（QUICListener 据此把引擎
-    /// 入队并 signal 唤醒 waitConnection，T2：信号量替代 acceptGeneration
-    /// 轮询）——调用方在此之前不能发帧。注册中途出错回调 onAbandoned，
-    /// 让监听方释放这半接入的引擎。
+    /// accept 侧把就绪的 QUIC 连接接入**本会话引擎**并保持挂起至连接结束或
+    /// 本会话 `close()`。`NetworkListener<QUIC>.run` 的连接处理器闭包决定
+    /// 底层连接的生命周期——处理器提前返回会被框架拆连接（T8 探针记录：
+    /// 握手能过、~100ms 后两端 ETIMEDOUT）。这里仍用受 `readerTasks` 追踪的
+    /// Task 运行 `conn.inboundStreams`，并在当前 async 上下文 `await task.value`：
+    /// 既保证连接处理器在会话存活期内不提前返回，又保证 `engine.close()` 能
+    /// 立即取消 `inboundStreams` 让处理器干净退出、不影响同监听的后续重连。
+    /// 四条流的 1 字节标签全部登记完即回调 onComplete（QUICListener 据此把
+    /// 引擎入队并 signal 唤醒 waitConnection）。
     func adopt(connection conn: NetworkConnection<QUIC>,
                onComplete: @escaping @Sendable (QUICEngine) -> Void,
-               onAbandoned: @escaping @Sendable (QUICEngine) -> Void) {
+               onAbandoned: @escaping @Sendable (QUICEngine) -> Void) async {
         setConnection(conn)
         let task = Task { [weak self] in
             do {
@@ -969,6 +975,7 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
             }
         }
         track(task)
+        await task.value
     }
 
     // MARK: shared QUIC options（T8 探针口径）
@@ -1307,14 +1314,16 @@ final class QUICListener: QUICListenerHandle, @unchecked Sendable {
             }
         }
         // 连接处理器为每条连接造一个全新 QUICEngine 并登记进 adopting（监听
-        // 持有强引用），随即返回；就位/废弃回调都由监听侧收敛。
+        // 持有强引用），await adopt 保持处理器存活至会话结束或 close()——
+        // 处理器提前返回会被 NetworkListener 拆连接（T8 探针记录：~100ms
+        // 后两端 ETIMEDOUT）。就位/废弃回调由监听侧收敛。
         let runner = Task { [weak self] in
             do {
                 try await made.run { [weak self] conn in
                     guard let self else { return }
                     let engine = QUICEngine(isClient: false)
                     self.registerAdopting(engine)
-                    engine.adopt(connection: conn) { [weak self] session in
+                    await engine.adopt(connection: conn) { [weak self] session in
                         self?.sessionBecameReady(session)
                     } onAbandoned: { [weak self] session in
                         self?.sessionAbandoned(session)
@@ -1379,15 +1388,19 @@ final class QUICListener: QUICListenerHandle, @unchecked Sendable {
         }
     }
 
-    /// 幂等关闭监听：结束监听任务、丢掉未取走的会话引用。已交付出去的
-    /// 会话引擎归各自 QUICTransport 所有，不受影响。
+    /// 幂等关闭监听：结束监听任务、关闭尚未交付的接入中/排队中会话引擎。
+    /// 已交付出去的会话引擎归各自 QUICTransport 所有，不受影响。
     func close() {
         acceptLock.lock()
         let runner = listenerRunner
         listenerRunner = nil
+        let unadopted = adopting
+        let queued = readyQueue
         adopting = []
         readyQueue = []
         acceptLock.unlock()
         runner?.cancel()
+        for engine in unadopted { engine.close() }
+        for engine in queued { engine.close() }
     }
 }

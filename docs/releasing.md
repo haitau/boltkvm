@@ -6,8 +6,8 @@
 
 ```bash
 # Info.plist 中的版本号仅为默认值，CI 与本地构建都会盖章
-git tag v0.14.0
-git push origin v0.14.0   # 换成实际版本
+git tag v0.20.2
+git push origin v0.20.2   # 换成实际版本
 ```
 
 `.github/workflows/release.yml` 执行步骤：
@@ -24,15 +24,15 @@ git push origin v0.14.0   # 换成实际版本
 发版前检查：
 
 - `main` 的 CI 全绿；
-- 本地构建的版本号已盖章：`build-app.sh` 默认使用 `Packaging/Info.plist` 的数值版本（当前本地开发版本 0.14.0）与提交数 `git rev-list --count HEAD`，CI 用 `BOLTKVM_VERSION`（标签）与 `BOLTKVM_BUILD`（运行号）覆盖；本地不再把 `git describe` 的 `0.14-29-g...` 直接写进 `CFBundleShortVersionString`，因为它不是合法的数值版本；
+- 本地构建的版本号已盖章：`build-app.sh` 默认使用 `Packaging/Info.plist` 的数值版本（当前本地开发版本 `0.20.2`）与提交数 `git rev-list --count HEAD`，CI 用 `BOLTKVM_VERSION`（标签）与 `BOLTKVM_BUILD`（运行号）覆盖；本地不再把 `git describe` 的 `0.20-29-g...` 直接写进 `CFBundleShortVersionString`，因为它不是合法的数值版本；
 - 只给要发布的提交打 `v*` 标签，不要在普通提交上打标签。
 
 **只推送 `main` 不会发布**：`release.yml` 只监听 `v*` 标签，普通提交只触发 `ci.yml`。因此日常合并、文档修正都不需要担心误发版；要发版时先确认 `main` 的 CI 全绿，再打标签。
 
 ## 版本号规则
 
-- Git 标签：`v0.14.0`（发布名显示为 `0.14.0`，示例；实际按发布版本替换）；
-- `CFBundleShortVersionString`：发布时用标签去掉 `v`（如 `0.14.0`）；本地开发默认 `0.14.0`；
+- Git 标签：`v0.20.2`（发布名显示为 `0.20.2`，示例；实际按发布版本替换）；
+- `CFBundleShortVersionString`：发布时用标签去掉 `v`（如 `0.20.2`）；本地开发默认随 `Packaging/Info.plist`（当前 `0.20.2`）；
 - `CFBundleVersion`：CI 使用 `GITHUB_RUN_NUMBER`，本地使用提交数 `git rev-list --count HEAD`；两者不要求相同，比较版本时只看 `CFBundleShortVersionString`；
 - 本地构建用 `CFBundleVersion`（提交数）区分最新代码；工作树有未提交改动时不会改变 `CFBundleShortVersionString`，避免产生 macOS 不接受的版本串。
 
@@ -46,13 +46,13 @@ git push origin v0.14.0   # 换成实际版本
 3. 运行 `selftest` 与 `cryptotest`；
 4. 执行 `Packaging/build-app.sh` 组装应用并上传为构建产物（Artifact）。
 
-CI 跑全部 XCTest（不写死数量，当前 105 项、1 项跳过）；没有音频输出设备的 runner 会跳过音频回归项（见 [音频设备报告](reports/2026-10-26-audio-no-output-device.md)）。
+CI 跑全部 XCTest（不写死数量，v0.20.2 基线为 344 项、1 项跳过）；没有音频输出设备的 runner 会跳过音频回归项（见 [音频设备报告](reports/2026-10-26-audio-no-output-device.md)）。
 
 ## 开发环境与工具链
 
-CI 使用 `macos-15` runner 自带的 **Swift 6.1.2**，本地通常更新（例如 6.4 / SDK 27）。两者在类型检查上可能不同，出现过只有 CI 报错的情况：
+CI（`.github/workflows/ci.yml`）与 Release（`.github/workflows/release.yml`）均使用 **`macos-26` runner**（因 T10 QUIC 引擎依赖 macOS 26 SDK 编译；应用部署目标仍为 macOS 15+）。本地开发机工具链可能更新（例如 Swift 6.4 / SDK 27），两者在类型检查与运行时行为上仍可能存在差异：
 
-- `Sources/BoltKVMCore/InputCapture.swift` 的 14 项事件掩码或链在 6.1.2 上触发 `the compiler is unable to type-check this expression in reasonable time`，本地 6.4 不复现；改为事件类型列表 + `reduce` 折叠后通过，掩码值不变。详见 [报告](reports/2026-10-26-input-event-mask.md)。
+- 历史踩坑（旧 `macos-15` / Swift 6.1.2 时期）：`Sources/BoltKVMCore/InputCapture.swift` 的 14 项事件掩码或链在 6.1.2 上触发 `the compiler is unable to type-check this expression in reasonable time`，本地 6.4 不复现；改为事件类型列表 + `reduce` 折叠后通过，掩码值不变。详见 [报告](reports/2026-10-26-input-event-mask.md)。
 
 实践建议：
 

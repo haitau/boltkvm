@@ -154,14 +154,22 @@ final class QUICTransportTests: XCTestCase {
         }
 
         let client = try QUICTransport.connect(host: "127.0.0.1", port: port)
+        var succeeded = false
+        defer {
+            if !succeeded {
+                client.close()
+                serverTransport?.close()
+                handle.close()
+            }
+        }
         try completeClientHandshake(client)
         XCTAssertEqual(serverSem.wait(timeout: .now() + 10), .success)
         XCTAssertNil(serverError, "server handshake failed: \(String(describing: serverError))")
         guard let server = serverTransport else {
-            handle.close()
             throw POSIXError(.ECONNRESET)
         }
         XCTAssertTrue(server.hasSessionCipher)
+        succeeded = true
         return (server, client, handle)
     }
 
