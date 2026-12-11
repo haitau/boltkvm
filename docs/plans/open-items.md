@@ -153,7 +153,7 @@ R-1/R-2/R-6 测量细节、命令与原始数字见 [2026-12-04 测量报告](..
 - **v0.20.0**：TCP `writev` 零拷贝、硬件 AES-256-GCM 协商（4 MiB 帧 8.66×）、QUIC TLS 1.3 单层去重、主控端三面板迁 SwiftUI（[发布记录](../reports/2026-12-10-v0.20.0-release.md)、[门禁报告](../reports/2026-12-08-perf-slimming-gate.md)）。
 - **v0.20.1**：修复 6K ProRes 会话客户端 autorelease 滞留导致的内存暴涨（15.9 GB → 410.9 MB，0 Swap）、每主机传输选择（TCP / QUIC / auto）与状态栏/HUD 传输层指示、QUIC 建连超时覆盖四流建流（[发布记录](../reports/2026-12-10-v0.20.1-release.md)）。
 - **v0.20.2**：T12 分片 AEAD（256 KiB 分片密封 + `FrameBufferPool` 池化接收缓冲，自动向旧端回退整帧格式）、Protocol/Server/Clipboard/ClientController/CLI 五大文件外科式拆分与 push 前三路独立审计（[发布记录](../reports/2026-12-10-v0.20.2-release.md)、[T12 报告](../reports/2026-12-10-chunked-aead.md)）。
-- **CI QUIC 回环超时修复（2026-12-10）**：定位 `23a5d6f` 拆分 `QUICListener` 后 `NetworkListener<QUIC>.run` 连接处理器闭包未 `await` 即提前返回（导致 macOS 26 runner 框架拆连接引发 POSIX 60 `ETIMEDOUT`），已改为 `await engine.adopt(...)` 保持处理器存活至会话结束，并在 `QUICListener.close()` 清理未交付引擎。
+- **CI QUIC 回环超时修复（2026-12-10/11，三层递进）**：① `23a5d6f` 拆分 `QUICListener` 后 `NetworkListener<QUIC>.run` 连接处理器闭包未 `await` 即提前返回，框架（T8 探针语义：处理器返回即拆连接）拆掉活会话——改为 `await engine.adopt(...)` 并在 `QUICListener.close()` 清理未交付引擎（`d2b5b5d`）。② `inboundStreams` 桥接对任务取消响应滞后数秒、处理器被占住拖慢重连——adopt 处理器改等一次性 `AdoptGate`（close 即返回，框架随即拆连接；`9b56228`）。③ **根因收口（`baca979`）**：`NetworkListener` 默认 `newConnectionLimit=1`（承袭 `NWListener`），一条连接拆除未完成时后续连接只完成传输握手、不派发处理器——重连「握手成功但 authChallenge 永不到来」；放宽至 16。三步后 macos-26 runner 上连败 4 轮的重连用例首次通过。**剩余**：runner 高负载窗口存在跨用例的环境级抖动（第 5 轮 3 个互不相干用例超时、含非 QUIC 的真 socket 帧化用例，全程 85s vs 常态 48–74s；本地同代码全量 + 压测 25 轮全绿），按环境类开放项观察，不再逐用例追改。
 
 当前开放项（截至 2026-12-10）：
 
