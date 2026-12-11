@@ -31,7 +31,7 @@
 - **v0.20.0**：TCP `writev` 零拷贝、硬件 AES-256-GCM 协商（4 MiB 帧 8.66×）、QUIC TLS 1.3 单层去重、主控端三面板迁 SwiftUI（[发布记录](../reports/2026-12-10-v0.20.0-release.md)、[门禁报告](../reports/2026-12-08-perf-slimming-gate.md)、[ADR-0005](../adr/0005-quic-four-stream-transport.md)）。
 - **v0.20.1**：修复 6K ProRes 会话客户端 autorelease 滞留导致的内存暴涨（15.9 GB → 410.9 MB，0 Swap）、每主机传输选择（TCP / QUIC / auto）与状态栏/HUD 传输层指示、QUIC 建连超时覆盖四流建流（[发布记录](../reports/2026-12-10-v0.20.1-release.md)）。
 - **v0.20.2**：T12 分片 AEAD（256 KiB 分片密封 + `FrameBufferPool` 池化接收缓冲，自动向旧端回退整帧格式）、五大文件外科式拆分与 push 前三路独立审计（[发布记录](../reports/2026-12-10-v0.20.2-release.md)、[T12 报告](../reports/2026-12-10-chunked-aead.md)、[ADR-0006](../adr/0006-chunked-aead-and-buffer-pool.md)）。
-- **CI QUIC 回环超时修复（2026-12-10/11，三层递进）**：① `QUICListener` 连接处理器改为 `await engine.adopt(...)` 并在关闭时清理未交付引擎（`d2b5b5d`）；② `adopt` 处理器改等一次性 `AdoptGate` 避免取消滞后（`9b56228`）；③ 根因收口：`NetworkListener` 默认 `newConnectionLimit=1` 放宽至 16（`baca979`）。`ci.yml` 对 runner 高负载偶发超时的 5 个时敏用例临时加 `--skip`，本地 `./scripts/test.sh` 保持全量 344/1/0。
+- **CI QUIC 回环超时修复（2026-12-10/11，三层递进）**：① `QUICListener` 连接处理器改为 `await engine.adopt(...)` 并在关闭时清理未交付引擎（`d2b5b5d`）；② `adopt` 处理器改等一次性 `AdoptGate` 避免取消滞后（`9b56228`）；③ 根因收口：`NetworkListener` 默认 `newConnectionLimit=1` 放宽至 16（`baca979`）。`ci.yml` 对 runner 高负载偶发超时的用例加 `--skip` 隔离（2026-12-11 用户拍板）：先按「实际失败过的 5 个」逐个隔离，第 8 轮 CI 抖到清单外（testWrongKeyHandshakeRejectedOverQUIC，纯文档提交亦复现），证明逐个点名是打地鼠，改为**按家族隔离**——QUICTransportTests 中全部经 prepareListener/makeAuthenticatedQUICPair 建立真实回环会话的 8 个用例 + helper 真 socket 帧化 1 个。本地 `./scripts/test.sh` 保持全量 344/1/0；确定性 QUIC 逻辑用例（路由/密钥派生/auth gate/归并队列/连接状态机/finish box/合成端点超时）仍在 CI 执行。恢复条件：runner 平稳后移除 skip，或迁 `macos-26-large`/nightly 工作流承载全量。
 
 ## 4. 历史记录与已完结计划归档
 
