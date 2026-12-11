@@ -59,3 +59,5 @@
 | 2026-12-10 | [v0.20.1-release](2026-12-10-v0.20.1-release.md) | v0.20.1 发布记录（卡顿修复版） | 根因修复：物理内存 15.9 GB → 410.9 MB、活堆降 685×；QUIC 会话产品化（每主机传输选择）；建连超时覆盖四流建流 + dial 重试可中断（评审 P2）；已知开放项：runner 回环 QUIC 抖动、长跑窗口 |
 | 2026-12-10 | [chunked-aead](2026-12-10-chunked-aead.md) | 分片 AEAD（T12）：消除解密整帧分配的页错误风暴 | 大帧 256 KiB 分片密封 + 主控端池化接收缓冲；协商位缺席即旧线格式逐字节不变；cryptotest/XCTest 共 12 个拒绝用例全过；双端实跑与新旧混连未验证 |
 | 2026-12-10 | [v0.20.2-release](2026-12-10-v0.20.2-release.md) | v0.20.2 发布记录（内存病理收尾 + 大文件拆分） | T12 分片 AEAD + 池化接收缓冲（旧端混连回退整帧）；五大文件 18 提交纯搬移拆分（三路审计验证零行为改动）；审计整改：错误路径回池、池策略加固、socketpair 三场景 E2E；344 tests 全绿；双端同升激活分片 |
+| 2026-12-11 | [clipboard-promise-overflow](2026-12-11-clipboard-promise-overflow.md) | 大条目剪贴板粘贴必失败 | 已修（`273e609`）：Offer 声明 bundle 编码字节数；双端 620/630 KB 大文本双向字节数与 MD5 一致，无 overflowed |
+| 2026-12-11 | [quic-video-lag-triage](2026-12-11-quic-video-lag-triage.md) | 远程全屏卡顿归因 | QUIC 视频面丢帧 8.6%→17.6%（近期主因）+ 6K ProRes encLat 零余量（结构性）；mini CPU/热无关、内存次要；TCP+hybrid 处置后打字 P50 ~3 ms |
