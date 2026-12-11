@@ -1,6 +1,6 @@
 # BoltKVM 项目设计文档
 
-> 状态：M0 显示层、M1、M2、M3 与应用化均已落地并完成实测（2026-10-26）。解码链路 P95 25.4–27.0 ms，GUI 采集→上屏 P95 33.2 ms，8 小时连续运行 0 断连，重启自动恢复已验证。M0 整体尚未关闭——真无头拔线复测、睡眠/唤醒、音频可听性与物理延迟基准仍开放，详见 [M0 报告结论](../reports/2026-10-21-m0-display.md#9-结论) 与 [未完成事项](../plans/open-items.md)。
+> 状态：已迭代至 **v0.20.2**（2026-12-10）。M0 显示层、M1–M3、应用化、有线回退、QUIC 四流、硬件 AES-256-GCM、T12 分片 AEAD、SwiftUI 面板与 Promise 懒拉取剪贴板均已落地并完成验证。M0 物理边界项（真无头拔线复测、睡眠/唤醒、物理高速相机延迟基准）仍在 [未完成事项](../plans/open-items.md) 持续跟踪。
 
 ## 1. 目标
 
@@ -76,7 +76,7 @@
    - **α′（4K 缩放 + 全屏切 1× 模式）**：采集端缩放到 3840×2160，客户端全屏时将物理 4K 屏切为 1× 原生模式 1:1 显示；对应服务端「标准」画质档位及 CLI `--switch-mode`。
    - **β（2× 背板原画传输）**：直接采集并编码 6016×3384 像素（ProRes 422），由主控端合成器完成与本地一致的缩放，窗口化与全屏均清晰且无需切换显示器模式；对应服务端默认的「清晰」画质档位。
 4. **ProRes 422 编码延迟显著低于 HEVC。【事实】** 在 Apple Silicon 硬件编码器上，4K HEVC 的管线延迟约 22 ms（6K 下更无法达到 60 fps）；而 ProRes 422 在 4K 下编码延迟约 9 ms，在 6K（6016×3384）下约 12.5 ms 且能稳定满帧 60 fps（见 [ADR-0003](../adr/0003-prores-422-primary.md)）。
-5. **点对点直连无需 WebRTC。【事实】** 雷雳网桥无乱序且 RTT < 1 ms，采用裸 TCP（`TCP_NODELAY`）配简单的帧头与发送队列丢帧控制即可实现最低延迟，省去 WebRTC 的抖动缓冲与复杂构建依赖。
+5. **点对点直连无需 WebRTC。【事实】** 雷雳网桥无乱序且 RTT < 1 ms，默认采用裸 TCP（`TCP_NODELAY` + `writev`）配 20 字节帧头与发送队列丢帧控制即可实现最低延迟；在 1GbE 饱和或大文件并发场景下，macOS 26+ 可启用可选的 **QUIC 四流隔离**（TLS 1.3 单层加密），无需引入 WebRTC 的抖动缓冲与重型依赖。
 6. **无头采集依赖已登录的 Aqua 图形会话。【事实】** ScreenCaptureKit 与 CGEvent 均需在已登录桌面会话中运行。被控端需关闭 FileVault 并开启自动登录（配合可信物理环境），若停留在锁屏界面则通过系统 VNC 救援解锁。
 7. **GUI 进程直接创建虚拟屏不稳定，需由子进程持有。【事实】** 同一份 `CGVirtualDisplay` 代码在 CLI 进程中稳定创建 HiDPI 虚拟屏，但在 GUI 应用主进程或开启 Hardened Runtime 时会被拒绝或退化为 LoDPI。因此 `BoltKVM.app` 采用主进程管 UI、子进程 `boltkvm-server` 持有虚拟屏与采集管线的架构，TCC 权限按责任进程自动继承。
 
@@ -99,13 +99,13 @@
 
 ### 8.1 核心分层
 
-- **虚拟显示**：`Sources/CVirtualDisplay`（封装自开源 `vdscreen` 的 MIT 核心代码），由 `boltkvm-server` 子进程创建并持有；
-- **屏幕与音频采集**：ScreenCaptureKit（`Server.swift`），按 `displayID` 精确锁定目标屏，持有 `PreventUserIdleDisplaySleep` 防止无头显示器休眠冻屏；
-- **视频编解码**：VideoToolbox 硬件加速，默认 ProRes 422，可选 HEVC；解码端限制在途帧上限（2 帧）防止积压；ProRes 一律按 10-bit 4:2:2 解码（标准模式也不降到 8-bit）。**色彩模式**分「标准」（采集 8-bit 4:2:0 BT.709）与「广色域」（采集 10-bit 4:2:2 Display P3），随 `config` 包按主机下发；虚拟屏的帧缓冲本身是 sRGB，所以广色域只在 `--display-id` 直接采集物理 P3 显示器时带来真实色域收益；
-- **传输与加密**：TCP（`TCP_NODELAY`、`SO_SNDTIMEO` 2s 发送超时 + 4 帧/8 MB 发送队列上限防止慢客户端反压堆积）；PSK + HMAC-SHA256 挑战应答认证，X25519 临时密钥交换 + ChaCha20-Poly1305 会话加密；
-- **画面渲染**：Metal（`MTKView`），4 顶点 Triangle Strip 等比缩放渲染，默认开启 `displaySyncEnabled` 并由解码回调直接泵送 `view.draw()`；
-- **输入捕获与注入**：App 主控端使用窗口内 `NSEvent` 本地监听（免输入监控 TCC，移出画面或失焦自动释放按键）；CLI 主控端使用 `CGEventTap`；被控端使用 `CGEvent` 注入并实时对齐修饰键掩码，系统级操作（调度中心、显示桌面）通过 `CoreDockSendNotification` 命令通道执行（桌面切换用带 1/0 参数的 `showdesktop.set`，旧 Dock 回退到 `showdesktop.awake`）；键鼠发送走独立串行队列，队列上限 64，拥塞时丢弃过时事件而不阻塞主线程；
-- **连接管理与重连**：主控端维护多主机列表，按主机保存地址、端口、分辨率、键鼠/音频开关与色彩模式；会话中断后自动重连（0.5–5 秒退避并显示重连次数），错误密码仍直接失败。
+- **虚拟显示与控制面**：`Sources/CVirtualDisplay`（封装自开源 `vdscreen` 的 MIT 核心代码），由 `boltkvm-server` 子进程创建并持有，宿主 App 与子进程之间通过本地 UDS（`HelperIPC`）通信；
+- **屏幕与音频采集**：ScreenCaptureKit，按 `displayID` 精确锁定目标屏，持有 `PreventUserIdleDisplaySleep` 防止无头显示器休眠冻屏；音频默认不采集，开启后协商 48 kHz 双声道 16-bit / 24-bit PCM，配合 `AudioOutputMute` 与 MediaRemote 实现本地静音与路由切换保护；
+- **视频编解码**：VideoToolbox 硬件加速，默认 ProRes 422（10-bit 4:2:2 硬解），可选 HEVC（支持客户端丢帧 300 ms 限流请求 IDR）与 Hybrid 4:4:4 脏矩形混合编码（`--codec hybrid`）；启动时显式探测硬编/硬解能力；解码端限制在途帧上限（2 帧）防止积压。**色彩模式**分「标准」（8-bit 4:2:0 BT.709）与「广色域」（10-bit 4:2:2 Display P3），虚拟屏帧缓冲本身为 sRGB，广色域仅在直接采集物理 P3 屏时提供色域收益；
+- **传输与加密**：默认裸 TCP（`TCP_NODELAY`、`writev` 零拷贝、`SO_SNDTIMEO` 2s 发送超时 + 4 帧/8 MB 发送队列上限），可选 macOS 26+ **QUIC 四流隔离**（Control / Audio / Video / Bulk，TLS 1.3 单层加密 + Bonjour `_boltkvm._udp` 发现）；`--bind auto` 优先绑定雷雳网桥 `bridge*`，无桥时自动回退同网段有线以太网 `en*`（经 `SIOCGIFMEDIA` 严格排除 Wi-Fi）。认证采用每部署随机盐 + PBKDF2-SHA256（60 万次）或 256 位静态密钥，经 X25519 临时密钥交换后协商硬件 AES-256-GCM（旧端回退 ChaCha20-Poly1305）及 T12 256 KiB 分片 AEAD（配 `FrameBufferPool` 池化接收缓冲）；
+- **画面渲染与 HUD**：Metal（`MTKView`），4 顶点 Triangle Strip 等比缩放渲染，默认开启 `displaySyncEnabled` 并由解码回调直接泵送 `view.draw()`；支持硬件光标同步（`CursorSync`）与全屏顶边悬浮胶囊 HUD；
+- **输入捕获、远端命令与剪贴板**：App 主控端使用窗口内 `NSEvent` 本地监听（免输入监控 TCC），CLI 使用 `CGEventTap`；被控端通过 `CGEvent` 注入并对齐修饰键掩码，语义命令通道支持调度中心、显示桌面、空间切换（⌃⌥←/→）、App Exposé（⌃⌥↓）、聚焦搜索（⇧⌘Space）与断开自动锁屏（`SACLockScreenImmediate`）。剪贴板支持文本/富文本/图片/文件夹双向同步，大条目走 Promise 懒拉取与流式文件直写（进程内 zip 兼容旧端）；
+- **连接管理与界面**：v0.20.0 起主控端主机列表、主机编辑与被控端设置三面板迁至 SwiftUI；支持 Bonjour 附近发现同机去重合并，按主机保存地址、端口、分辨率、传输层（`TCP / QUIC / auto`）、色彩模式与键鼠/音频/剪贴板开关；断线自动退避重连（0.5–5 秒），错误密码立即失败。
 
 ### 8.2 运行护栏
 

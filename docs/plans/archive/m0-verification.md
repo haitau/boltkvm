@@ -1,6 +1,6 @@
 # M0 前置验证计划
 
-- 状态：**显示层验证通过**（2026-10-21，实测结果见 [M0 显示层报告](../reports/2026-10-21-m0-display.md)）；M0 整体尚未关闭——真无头拔线复测、睡眠/唤醒恢复、音频可听性与物理延迟基准仍开放，见[报告结论](../reports/2026-10-21-m0-display.md#9-结论)与[未完成事项](open-items.md)
+- 状态：**显示层验证通过**（2026-10-21，实测结果见 [M0 显示层报告](../../reports/2026-10-21-m0-display.md)）；M0 整体尚未关闭——真无头拔线复测、睡眠/唤醒恢复、音频可听性与物理延迟基准仍开放，见[报告结论](../../reports/2026-10-21-m0-display.md#9-结论)与[未完成事项](../open-items.md)
 
 ## 1. 前置条件
 
@@ -34,7 +34,7 @@ ssh <mini-host> 'eval "$(/opt/homebrew/bin/brew shellenv)" && vdscreen on 3008x1
 
 ### 2.3 捕获面像素尺寸探针
 
-在被控端 GUI 会话内编译并运行 [`tools/probe-capture.swift`](../../tools/probe-capture.swift)，枚举 `SCDisplay` 并抓取单帧 PNG：
+在被控端 GUI 会话内编译并运行 [`tools/probe-capture.swift`](../../../tools/probe-capture.swift)，枚举 `SCDisplay` 并抓取单帧 PNG：
 
 ```bash
 xcrun swiftc -O -parse-as-library tools/probe-capture.swift -o /tmp/probe-capture

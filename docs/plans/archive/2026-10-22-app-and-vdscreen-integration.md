@@ -2,7 +2,7 @@
 
 - 状态：已完成（阶段 1–9 全部落地并实测，2026-10-22；阶段 7–9 的逐项证据见第 4 节与后续的音频/GUI、B5 报告）
 - 日期：2026-10-22
-- 关联：[ADR 0001](../adr/0001-thin-self-built-layer.md)、[应用化验证报告](../reports/2026-10-22-app-conversion.md)
+- 关联：[ADR 0001](../../adr/0001-thin-self-built-layer.md)、[应用化验证报告](../../reports/2026-10-22-app-conversion.md)
 
 ## 1. 核心决策
 
@@ -96,4 +96,4 @@ void     BKVVirtualDisplayDestroy(BKVVirtualDisplay *display);
 | 8 | 主控端免 TCC 窗口输入捕获 | `NSEvent` 本地监听 + 画面区域 `hitTest` 分流，移出画面或失焦自动释放修饰键 |
 | 9 | 无头虚拟屏防休眠 | 服务端常驻持有 `PreventUserIdleDisplaySleep` 断言，消除静止桌面休眠冻屏问题 |
 
-阶段 7–9 的原始验收数据不在本文件，分别见 [应用化报告](../reports/2026-10-22-app-conversion.md)、[音频与 GUI 稳定性报告](../reports/2026-10-23-audio-and-gui-stability.md) 与 [B5 延迟报告](../reports/2026-10-23-b5-latency.md)。
+阶段 7–9 的原始验收数据不在本文件，分别见 [应用化报告](../../reports/2026-10-22-app-conversion.md)、[音频与 GUI 稳定性报告](../../reports/2026-10-23-audio-and-gui-stability.md) 与 [B5 延迟报告](../../reports/2026-10-23-b5-latency.md)。

@@ -2,7 +2,7 @@
 
 - 状态：已接受
 - 日期：2026-10-23
-- 相关：[README 快速开始](../../README.md)、[连接管理器设计](../plans/2026-10-22-connection-manager-design.md)
+- 相关：[README 快速开始](../../README.md)、[连接管理器设计](../plans/archive/2026-10-22-connection-manager-design.md)
 
 ## 背景
 

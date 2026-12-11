@@ -1,19 +1,26 @@
 # 文档索引
 
+## 用户与运维指南
+
+| 文档 | 内容 |
+|---|---|
+| [user-guide.md](user-guide.md) | 应用模式、权限与本地稳定签名、色彩模式、远端快捷键、音频隔离、剪切板同步与排障 |
+| [cli-and-ops.md](cli-and-ops.md) | `boltkvm` CLI 参数、诊断自测命令、长跑脚本与重启故障恢复 |
+| [known-limitations.md](known-limitations.md) | 已知限制、网络/带宽边界、硬件编码要求与安全模型说明 |
+| [releasing.md](releasing.md) | 发布流程、CI、签名与公证机制及工具链注意事项 |
+
+## 设计、决策与实测记录
+
 | 目录 | 内容 |
 |---|---|
 | [`design/`](design/) | 目标、约束、已验证事实、方案空间与里程碑；入口是 [project-charter.md](design/project-charter.md) |
-| [`plans/`](plans/) | 可复现的验证与实施计划，例如 [M0 前置验证](plans/m0-verification.md) |
-| [`adr/`](adr/) | 架构决策记录，一次决策一篇；入口是 [ADR 索引](adr/README.md) |
-| [`reports/`](reports/) | 验证报告：命令、原始输出、结论；入口是 [报告索引](reports/README.md) |
+| [`plans/`](plans/) | 当前 [未完成事项](plans/open-items.md) 与已完结历史计划归档（[`plans/archive/`](plans/archive/)） |
+| [`adr/`](adr/) | 架构决策记录（ADR 0001–0006），一次决策一篇；入口是 [ADR 索引](adr/README.md) |
+| [`reports/`](reports/) | 验证报告与各版本发布记录；入口是 [报告索引](reports/README.md) |
+| [`assets/`](assets/) | 架构图（中英文 2× PNG）与图标资源 |
 | `_scratch/` | 本地草稿与 agent 运行产物，已加入 `.gitignore`，不入库 |
 
-根目录与相邻入口：
-
-- [README.md](../README.md)：面向使用者的安装、配置与已知限制；英文版 [README_EN.md](../README_EN.md)
-- [releasing.md](releasing.md)：发布流程、CI、签名限制与工具链注意事项
-- [AGENTS.md](../AGENTS.md)：贡献与提交约定
-- [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)：第三方代码许可
+根目录入口：[README.md](../README.md) · [README_EN.md](../README_EN.md) · [AGENTS.md](../AGENTS.md) · [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)
 
 ## 写作约定
 

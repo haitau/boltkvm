@@ -8,5 +8,7 @@
 | [0002](0002-pixel-path-deferred.md) | 像素等价路径：α′（4K 缩放）与 β（2× 背板原画），M1 落 α′，应用化阶段 β 为默认 | 已接受（2026-10-22 更新） |
 | [0003](0003-prores-422-primary.md) | 默认 ProRes 422，HEVC 作为可选回退 | 已接受 |
 | [0004](0004-psk-over-pairing-code.md) | 用预共享口令而非配对码 | 已接受 |
+| [0005](0005-quic-four-stream-transport.md) | 可选 QUIC 四流传输（macOS 26+，TLS 1.3 单层加密，与 TCP 双栈并存） | 已接受 |
+| [0006](0006-chunked-aead-and-buffer-pool.md) | 硬件 AES-256-GCM 协商与 T12 256 KiB 分片 AEAD + 池化接收缓冲 | 已接受 |
 
 新增 ADR 请沿用 `NNNN-短横线主题.md`，并在上表登记。

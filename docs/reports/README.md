@@ -36,6 +36,7 @@
 | 2026-10-28 | [permissions-and-tcc](2026-10-28-permissions-and-tcc.md) | 双权限入口与 TCC 重授权 | 两个入口与重置项已落地；mini 辅助功能待授权 |
 | 2026-10-28 | [fullscreen-toolbar-first-reveal](2026-10-28-fullscreen-toolbar-first-reveal.md) | 全屏工具栏首次弹出无按钮 | 已修：改回原生标准工具栏项 + 首次显隐预热；放弃视觉不符的浮层 |
 | 2026-10-28 | [audio-local-mute](2026-10-28-audio-local-mute.md) | mini 本地被莫名静音 | 历史记录；最终语义见 audio-route-mute：选中静音本地输出、不暂停源，关闭窗口/换设备才暂停 |
+| 2026-10-28 | [audio-pause-only-when-selected](2026-10-28-audio-pause-only-when-selected.md) | 仅主控端选音频时才影响被控端播放 | 根因定位与语义收敛（后续修正见 audio-route-mute 与 v0.13 记录） |
 | 2026-10-28 | [audio-route-mute](2026-10-28-audio-route-mute.md) | 音频选中静音、换设备停两端 | 代码/无音频单测通过，实机听感待验证 |
 | 2026-10-28 | [code-audit-fixes](2026-10-28-code-audit-fixes.md) | 全量代码审计：认证前分配、明文降级、按键释放、44.1 kHz 转换、录制语义 | 10 项已修复；105 项测试通过（1 skip）；authOk flags/共享 marker/unmute 边界保留 |
 | 2026-10-28 | [音频转换器复用回归](2026-10-28-audio-converter-reuse.md) | 0.13 (243) 每会话只剩首个音频包，Pro 无声；改为 `.noDataNow` 后 record-only 恢复 2.3 Mbps | 105 项测试通过（1 skip）；245 双端部署；用户复测音频无异常，随 v0.13 发布 |
@@ -46,6 +47,7 @@
 | 2026-11-15 | [lock-on-disconnect](2026-11-15-lock-on-disconnect.md) | 结束远程会话时被控端自动锁屏 | 已实现并通过双端 E2E 实测 |
 | 2026-11-18 | [fullscreen-toolbar-macos272](2026-11-18-fullscreen-toolbar-macos272.md) | 27.2.1 全屏菜单栏卡死与 orderOut 方案证伪 | 根因系统级 wedge；`killall Dock` 解除；Feedback FB25636635 已提交 |
 | 2026-11-29 | [fullscreen-menubar-wedge](2026-11-29-fullscreen-menubar-wedge.md) | 同族复发：killall Dock 失效，注销解除，UU 远程排除 | 运维梯子升级为 killall Dock → 注销；UU 四条证据排除；产品代码 0 改动 |
+| 2026-12-02 | [space-switch-forwarding](2026-12-02-space-switch-forwarding.md) | ⌃⌥←/→ 切桌面、⌃⌥↑/↓ 调度中心/应用窗口、⇧⌘Space 聚焦搜索 | SecondaryFn 补位 + 语义命令通道 + 快捷键面板落地（v0.15.0），实测通过 |
 | 2026-12-04 | [review-fixes](2026-12-04-review-fixes.md) | 外部评审 9 命题逐条核对与 A 组修复 | 6 项落地（安全 fail-closed、剪贴板配额/预扫描、硬编探测、客户端 IDR、文档降级）；ditto symlink 实验与 R-1~R-6 登记 |
 | 2026-12-04 | [r1-r2-r6-measurements](2026-12-04-r1-r2-r6-measurements.md) | R-1/R-2/R-6 双端实测与 0.16.0 部署 | IDR 恢复 p50=30ms（旧 ~1s）；高细节桌面 @60fps ≈2.2Gbps；1GbE 满载下音频 gap 无变化；HEVC 6K 硬编 58.8fps；0.16.0 双端部署 |
 | 2026-12-04 | [r4-handshake-salt](2026-12-04-r4-handshake-salt.md) | R-4 每部署随机盐随握手下发（v0.17.0） | 真机四组合兼容矩阵 + 错口令拒绝全部通过；静态密钥路径不受影响；0.17.0 双端部署 |
