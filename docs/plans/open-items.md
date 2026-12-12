@@ -13,7 +13,7 @@
 | GUI 编码器选项 | 待排期 | `server.codec` 偏好已存在（prores/hevc/hybrid）但面板无入口，当前需 `defaults write io.github.boltkvm server.codec <值>` + 重启被控端 helper |
 | 实验 C（6K 原生 Hybrid444 vs ProRes 422） | 部分完成 | 2026-12-11 用户实机切 hybrid：打字 tiles P50 ~3 ms、码率降 ~20 倍，主观"好不少"；动态 video 路径见上项。三场景系统对比仍待窗口（[门禁报告](../reports/2026-12-08-perf-slimming-gate.md) §3–§4） |
 | 夜间长跑窗口（0.20.x） | 待排期 | 0.20.1 已完成 65s 6K 压测（410.9 MB / 0 Swap）；完整 8 小时夜间长跑待排期 |
-| CI 时敏用例 `--skip` 恢复 | 观察中 | 2026-12-11 对 `macos-26` runner 高负载抖动的 5 个时敏用例临时 `--skip`（本地 `./scripts/test.sh` 仍全量 344/1/0）；待 runner 平稳或迁 `macos-26-large`/nightly 后移除 |
+| CI 时敏用例 `--skip` 恢复 | 观察中 | 2026-12-11 对 `macos-26` runner 高负载抖动的 **9 个时敏用例按家族临时 `--skip`**（QUIC 真实回环 8 个 + helper 真 socket 帧化 1 个；本地 `./scripts/test.sh` 仍全量 344/1/0）；待 runner 平稳或迁 `macos-26-large`/nightly 后移除 |
 | R-2 HEVC 低延迟完整管线 | 待双端窗口 | 客户端丢帧→IDR 恢复已落地（P50 30 ms，[测量报告](../reports/2026-12-04-r1-r2-r6-measurements.md)）；`EnableLowLatencyRateControl` + 1 帧在途管线待搭 |
 | 物理拔雷雳线实时落有线口整链验证 | 待人工窗口 | `--bind auto` 有线回退已落地并验证传输/认证 E2E；物理拔线实测待一次性人工拔插窗口（[有线回退报告](../reports/2026-12-06-wired-lan-fallback.md)） |
 | R-5 基础款芯片（M1/M2/M3）ProRes 探针实测 | blocked（无硬件） | 探针失败回退路径已代码审查覆盖，待获得无 ProRes 引擎的基础款机器补测 |

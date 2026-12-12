@@ -3,7 +3,7 @@
   <h1>BoltKVM</h1>
   <p><strong>Ultra-low-latency, pixel-equivalent direct KVM between two Macs</strong></p>
   <p>
-    <a href="https://github.com/haitau/boltkvm/releases"><strong>v0.20.2</strong></a> ·
+    <a href="https://github.com/haitau/boltkvm/releases"><strong>v0.20.3</strong></a> ·
     macOS 15+ (Apple Silicon) ·
     Swift 6 ·
     <a href="LICENSE">MIT License</a>
@@ -41,21 +41,21 @@
 | Audio | 0 bytes by default | No capture unless the controller selects audio; when enabled 48 kHz stereo, 16-bit 1.54 Mbps or 24-bit 2.30 Mbps (route-change and close-pause fixes landed in 0.14+) | verified since 2026-10-23 ([audio route report](docs/reports/2026-10-26-audio-route-and-fullscreen-chrome.md)) |
 | Input continuity | 8 hours without dropped events | 466 forwarded batches over 8h, 0 tap failures (CLI); GUI 8-hour run user-confirmed 2026-10-28 | 2026-10-23/28 |
 
-Decode latency and GUI presentation latency are tracked separately: capture-to-decode P95 stays under 27 ms, while the GUI renderer triggers `MTKView.draw()` immediately upon frame arrival rather than waiting for the next vsync tick. The 0.19–0.20.2 performance work (writev zero-copy, hardware AES-GCM, memory-pathology fix, chunked AEAD) is measured in the [perf gate report](docs/reports/2026-12-08-perf-slimming-gate.md) and the release notes.
+Decode latency and GUI presentation latency are tracked separately: capture-to-decode P95 stays under 27 ms, while the GUI renderer triggers `MTKView.draw()` immediately upon frame arrival rather than waiting for the next vsync tick. The 0.19–0.20.3 performance work and triage (writev zero-copy, hardware AES-GCM, memory-pathology fix, chunked AEAD, large-clipboard Promise fix, and QUIC/Hybrid analysis) are measured in the [perf gate report](docs/reports/2026-12-08-perf-slimming-gate.md) and the release notes.
 
 ## Architecture
 
 ![BoltKVM System Architecture](docs/assets/architecture-en.png)
 
 - **Transport & Security**: Default raw TCP with a 20-byte big-endian frame header (`TCP_NODELAY` enabled, `writev` zero-copy send path). After HMAC-SHA256 challenge–response authentication, both peers exchange ephemeral X25519 public keys and derive directional session keys with HKDF-SHA256 over the pre-shared key, providing forward secrecy. During the X25519 upgrade, both ends negotiate hardware-accelerated AES-256-GCM (measured 8.66× faster than ChaCha20-Poly1305 on 4 MiB frames; falls back to ChaCha20-Poly1305 automatically for older peers) and chunked AEAD (frames ≥256 KiB are sealed in independent 256 KiB chunks into pooled receive buffers in `FrameBufferPool`, avoiding whole-frame allocation page-fault storms under memory pressure; falls back to whole-frame sealing automatically).
-- **Optional QUIC Four-Stream Transport (macOS 26+)**: Selectable per host in the Host Editor or via `--transport auto|quic` (TCP stays the default). Isolates control, audio, video, and bulk (clipboard/files) onto four independent QUIC bidirectional streams to prevent head-of-line blocking; runs single-layer TLS 1.3 encryption (removing redundant app-layer AEAD while keeping the PSK auth gate). The GUI controlled Mac enables `--transport auto --advertise` by default for dual TCP/QUIC listening and Bonjour discovery.
+- **Optional QUIC Four-Stream Transport (macOS 26+)**: Selectable per host in the Host Editor or via `--transport auto|quic` (TCP stays the default). Isolates control, audio, video, and bulk (clipboard/files) onto four independent QUIC bidirectional streams to prevent head-of-line blocking; runs single-layer TLS 1.3 encryption (removing redundant app-layer AEAD while keeping the PSK auth gate). The GUI controlled Mac enables `--transport auto --advertise` by default for dual TCP/QUIC listening and Bonjour discovery. Note: under sustained 6K ProRes bursts (0.6–2 Gbps), QUIC currently drops more video frames than TCP; pinning the host to `TCP` (or pairing with `--codec hybrid`) is recommended for heavy-motion 6K sessions (see [Known Limitations](docs/known-limitations.md)).
 - **Video Codec**: Defaults to ProRes 422 ([ADR-0003](docs/adr/0003-prores-422-primary.md)); switchable to HEVC via `--codec hevc` or dirty-rect hybrid encoding via `--codec hybrid`. At startup the server probes the encoder with a hardware-*required* specification and only proceeds on a confirmed hardware encoder. ProRes encode engines exist only on M1 Pro/Max/Ultra and later Pro-class chips; a base M1/M2/M3 now gets an explicit log line and a client notice (software fallback, dropped frames at high resolution) instead of silently software-encoding. The client probes the hardware ProRes decoder the same way. In HEVC mode a client-side drop (decode queue full or decode failure) asks the server for an immediate forced keyframe (`requestKeyframe`, rate-limited to one per 300 ms), shrinking the corruption window from "until the next IDR (~1 s)" to a single frame; ProRes never sends this because its frames are independent.
 
 ## Quick Start
 
 ### Option 1: Download Prebuilt App
 
-Download `BoltKVM-<version>.zip` and `.sha256` from [Releases](https://github.com/haitau/boltkvm/releases) (latest: **v0.20.2**), verify the checksum, and launch `BoltKVM.app`.
+Download `BoltKVM-<version>.zip` and `.sha256` from [Releases](https://github.com/haitau/boltkvm/releases) (latest: **v0.20.3**), verify the checksum, and launch `BoltKVM.app`.
 
 > Release archives are ad-hoc signed; allow the app once in **System Settings → Privacy & Security**. For persistent TCC permissions across rebuilds, create a local `BoltKVM Local` signing identity and build from source (see [User Guide](docs/user-guide.md)).
 

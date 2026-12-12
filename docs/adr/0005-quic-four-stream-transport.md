@@ -1,8 +1,8 @@
 # ADR 0005：可选 QUIC 四流传输（macOS 26+，TLS 1.3 单层加密）
 
 - 状态：已接受（TCP 保留为默认与兼容回退，QUIC 作为可选加速与拥塞隔离栈并存）
-- 日期：2026-12-10
-- 相关：[M3 Spike 报告](../reports/2026-12-07-m3-spikes.md)、[性能门禁报告](../reports/2026-12-08-perf-slimming-gate.md)、[v0.20.1 发布记录](../reports/2026-12-10-v0.20.1-release.md)
+- 日期：2026-12-10（2026-12-11 补充实机 6K 长会话观测）
+- 相关：[M3 Spike 报告](../reports/2026-12-07-m3-spikes.md)、[性能门禁报告](../reports/2026-12-08-perf-slimming-gate.md)、[v0.20.1 发布记录](../reports/2026-12-10-v0.20.1-release.md)、[QUIC 视频面卡顿归因报告](../reports/2026-12-11-quic-video-lag-triage.md)
 
 ## 背景
 
@@ -32,11 +32,11 @@
 
 ## 理由与取舍
 
-- **为何不删 TCP 仅保留 QUIC**：① QUIC 需要 macOS 26+ SDK/运行期，TCP 承担 macOS 15+ 兼容底线；② 实测显示同负载下 QUIC 服务端 CPU 占用约为 TCP 的 2–3×（1GbE 饱和时冲至 41–45% vs TCP ~15%）；③ 干净雷雳桥上 TCP（配合 `writev` + 硬件 AES-GCM + T12 分片 AEAD）依然最轻量。因此 2026-12-09 门禁裁决**暂保留双栈并存**，不删除 TCP。
+- **为何不删 TCP 仅保留 QUIC**：① QUIC 需要 macOS 26+ SDK/运行期，TCP 承担 macOS 15+ 兼容底线；② 实测显示同负载下 QUIC 服务端 CPU 占用约为 TCP 的 2–3×（1GbE 饱和时冲至 41–45% vs TCP ~15%）；③ 干净雷雳桥上 TCP（配合 `writev` + 硬件 AES-GCM + T12 分片 AEAD）依然最轻量；④ **2026-12-11 长会话复测**：在 6K ProRes 满动态洪峰（0.6–2 Gbps）下，QUIC 视频面排水能力弱于裸 TCP `writev` 路径，丢帧率约为 TCP 两倍（17.6% vs 8.6%，19 h 会话 render P50 62.7 ms / 1009 次 SLO 告警；同负载切回 TCP 丢帧 ~2%、render P50 22–23 ms）。因此 2026-12-09 门禁裁决**保留双栈并存**的判断得到进一步印证，QUIC 视频面排水调优已登记开放项。
 - **连接池与监听器约束（2026-12-10 复盘）**：`NetworkListener<QUIC>` 承袭 `NWListener` 默认 `newConnectionLimit=1`，在快速重连场景下会阻塞新连接派发，已在 `baca979` 显式放宽至 16；建连超时覆盖四流建流阶段，避免半开会话卡死。
 
 ## 后果
 
-- 默认体验零破坏：现有用户与旧版本对端继续默认走 TCP；
+- 默认体验零破坏：现有用户与旧版本对端继续默认走 TCP；6K ProRes 重动态负载当前建议固定 `TCP` 或搭配 `--codec hybrid`；
 - 在有线 1GbE 饱和、频繁剪贴板大文件传输或希望规避应用层大帧解密分配的场景下，用户可在主机编辑器一键切至 `QUIC` 或 `auto`；
-- 维护成本增加一套传输实现与四流连接生命周期测试，需在 CI 与实机双端回归中共同覆盖。
+- 维护成本增加一套传输实现与四流连接生命周期测试：确定性 QUIC 逻辑用例常驻 CI，真实回环 QUIC 会话族（8 项）因共享 `macos-26` runner 调度抖动在 CI 临时 `--skip`（`ee660d9`），由本地 `./scripts/test.sh` 全量回归兜底。

@@ -40,14 +40,14 @@
 | 音频 | 默认零字节 | 默认不传；`--audio` 开启后 48 kHz 双声道，16-bit 1.54 Mbps 或 24-bit 2.30 Mbps（已实测，路由切换/关窗暂停见 0.14+ 修复链） | 2026-10-23 起持续验证（[音频路由报告](docs/reports/2026-10-26-audio-route-and-fullscreen-chrome.md)） |
 | 输入连续性 | 8 小时不丢事件 | 8h 466 次转发、tap 失效 0（CLI）；GUI 客户端 8h 长跑用户确认（2026-10-28） | 2026-10-23/28 |
 
-解码链路与 GUI 呈现链路分开统计：解码链路 P95 在 27 ms 以内；GUI 渲染采用到帧即时触发 `MTKView.draw()` 的泵送模式，消除了等待显示刷新周期的排队开销。0.19–0.20.2 的性能改造实测（writev 零拷贝、硬件 AES-GCM、内存病理修复、分片 AEAD）见 [性能门禁报告](docs/reports/2026-12-08-perf-slimming-gate.md) 与各发布记录。
+解码链路与 GUI 呈现链路分开统计：解码链路 P95 在 27 ms 以内；GUI 渲染采用到帧即时触发 `MTKView.draw()` 的泵送模式，消除了等待显示刷新周期的排队开销。0.19–0.20.3 的性能改造与排障实测（writev 零拷贝、硬件 AES-GCM、内存病理修复、分片 AEAD、剪贴板大条目修复与 QUIC/Hybrid 归因）见 [性能门禁报告](docs/reports/2026-12-08-perf-slimming-gate.md) 与各发布记录。
 
 ## 架构
 
 ![BoltKVM 系统架构](docs/assets/architecture-zh.png)
 
 - **传输与安全**：默认裸 TCP + 20 字节大端帧头（启用 `TCP_NODELAY`，写路径 `writev` 零拷贝直发）。挑战-应答认证通过后，双方通过 X25519 交换临时公钥，结合预共享密钥经 HKDF-SHA256 派生会话密钥，具备前向保密能力。TCP 会话加密算法在 X25519 升级时协商：双端支持则用硬件加速 AES-256-GCM（4 MiB 帧实测比 ChaCha20-Poly1305 快 8.66×），任一端不支持自动回退 ChaCha20-Poly1305；帧头作为 AAD。双端支持分片 AEAD 时（同一能力协商），≥256 KiB 的大帧按 256 KiB 分片独立密封（逐片计数器 nonce 与 tag，帧头+分片序号作 AAD），配合主控端池化接收缓冲（`FrameBufferPool`），消除内存压力下整帧解密新分配触发的页错误风暴；任一端不支持则保持整帧密封格式。
-- **可选 QUIC 四流传输（macOS 26+）**：通过 `--transport auto|quic` 或主控端主机编辑器按主机选择（默认仍为 TCP）。将控制、音频、视频、大载荷（剪贴板/文件）隔离到四条独立 QUIC 双向流，消除大文件传输对输入/心跳的队头阻塞；链路强制 TLS 1.3 单层加密（移除应用层重复 AEAD，保留 PSK 认证门卫）。GUI 启动的被控端默认开启 `--transport auto --advertise`，自动共存监听 TCP 与 QUIC 并广播 Bonjour。
+- **可选 QUIC 四流传输（macOS 26+）**：通过 `--transport auto|quic` 或主控端主机编辑器按主机选择（默认仍为 TCP）。将控制、音频、视频、大载荷（剪贴板/文件）隔离到四条独立 QUIC 双向流，消除大文件传输对输入/心跳的队头阻塞；链路强制 TLS 1.3 单层加密（移除应用层重复 AEAD，保留 PSK 认证门卫）。GUI 启动的被控端默认开启 `--transport auto --advertise`，自动共存监听 TCP 与 QUIC 并广播 Bonjour。注：6K ProRes 满动态（0.6–2 Gbps）下 QUIC 视频面丢帧率目前高于 TCP，重动态场景建议将主机传输固定为 `TCP` 或搭配 `--codec hybrid`（详见[已知限制](docs/known-limitations.md)）。
 - **视频编码**：默认使用 ProRes 422（[ADR-0003](docs/adr/0003-prores-422-primary.md)），可通过 `--codec hevc` 切换为 HEVC，或 `--codec hybrid` 启用脏矩形混合编码（全屏 HEVC + 局部高频补丁）。服务端启动时会先用「必须硬件」参数探测编码器：确认拿到硬编才继续；ProRes 硬编引擎只在 M1 Pro/Max/Ultra 及之后的 Pro 级芯片上存在，基础款 M1/M2/M3 会得到明确的日志与客户端提示（回退软编，高分辨率丢帧），不再静默降级。客户端同样探测 ProRes 硬解并记录。HEVC 模式下，客户端解码队列拥塞丢帧或解码失败时，会向服务端请求立即强制关键帧（`requestKeyframe`，300 ms 限流），把花屏窗口从「到下一个 IDR（约 1 s）」缩短到单帧；ProRes 帧间独立，不做此请求。
 
 ## 快速开始

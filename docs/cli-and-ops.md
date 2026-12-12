@@ -53,6 +53,18 @@
 - `--lock-on-exit`：正常退出前向被控端发送锁屏命令（默认不锁屏）。
 - `--remote-action N`：握手后立即发送语义命令并退出。
 
+### GUI 应用偏好设置（`defaults write io.github.boltkvm ...`）
+
+部分高级选项尚未暴露到 GUI 面板，可直接通过 `defaults write` 配置（修改 `server.*` 后需在被控端菜单栏重启服务生效）：
+
+| 键名 | 类型 / 可选值 | 默认值 | 说明 |
+|---|---|---|---|
+| `server.codec` | `prores` / `hevc` / `hybrid` | `prores` | 被控端视频编码器 |
+| `server.audio` | `bool` | `false` | 被控端启用音频采集与转发 |
+| `client.clipboard` | `bool` | `true` | 主控端剪切板同步总开关 |
+| `client.clipboardMaxMB` | `int` | `512` | 非文件剪贴板单次上限（MB） |
+| `client.clipboardMaxGB` | `int` | `0` | 文件剪贴板额外上限（GB，`0` 表示按可用磁盘 − 20 GB 收紧） |
+
 ## 构建、部署与长跑辅助脚本
 
 ```bash
