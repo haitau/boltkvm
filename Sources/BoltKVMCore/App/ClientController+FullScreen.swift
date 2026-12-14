@@ -183,20 +183,6 @@ extension ClientController {
         let screen = window.screen ?? NSScreen.main
         guard let screenFrame = screen?.frame else { return }
 
-        let strip = FullScreenHUDTriggerStrip()
-        strip.translatesAutoresizingMaskIntoConstraints = false
-        if let content = window.contentView {
-            content.addSubview(strip, positioned: .above, relativeTo: videoView)
-            NSLayoutConstraint.activate([
-                strip.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-                strip.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-                strip.topAnchor.constraint(equalTo: content.topAnchor),
-                strip.heightAnchor.constraint(equalToConstant: FullScreenHUDView.topTriggerBandHeight),
-            ])
-        }
-        strip.onPointerEntered = { [weak self] in self?.hudDidEnterTriggerBand() }
-        strip.onPointerExited = { [weak self] in self?.hudDidLeaveTriggerBand() }
-
         let view = FullScreenHUDView(actions: FullScreenHUDView.Actions(
             missionControl: { [weak self] in self?.showMissionControl() },
             desktop: { [weak self] in self?.showDesktop() },
@@ -230,7 +216,29 @@ extension ClientController {
         view.setStatus(statusLine)
         view.setDesktop(title: desktopHidden ? L.t("client.toolbar.desktop.restore")
                                              : L.t("client.toolbar.desktop"))
+        view.layoutSubtreeIfNeeded()
         panel.orderFrontRegardless()
+
+        // 顶部触发带居中对齐且与定宽胶囊同宽（不再铺满全宽），避免指针移动到
+        // 屏幕左上/右上远端菜单栏时误弹胶囊或拦截顶沿点击。
+        let strip = FullScreenHUDTriggerStrip()
+        strip.translatesAutoresizingMaskIntoConstraints = false
+        if let content = window.contentView {
+            content.addSubview(strip, positioned: .above, relativeTo: videoView)
+            let capsuleWidth = ceil(view.fittingSize.width)
+            let widthConstraint = strip.widthAnchor.constraint(equalToConstant: capsuleWidth)
+            widthConstraint.priority = .defaultHigh
+            NSLayoutConstraint.activate([
+                strip.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+                widthConstraint,
+                strip.widthAnchor.constraint(lessThanOrEqualTo: content.widthAnchor),
+                strip.topAnchor.constraint(equalTo: content.topAnchor),
+                strip.heightAnchor.constraint(equalToConstant: FullScreenHUDView.topTriggerBandHeight),
+            ])
+        }
+        strip.onPointerEntered = { [weak self] in self?.hudDidEnterTriggerBand() }
+        strip.onPointerExited = { [weak self] in self?.hudDidLeaveTriggerBand() }
+
         hud = view
         hudPanel = panel
         hudTrigger = strip

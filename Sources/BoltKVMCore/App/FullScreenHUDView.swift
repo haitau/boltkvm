@@ -14,10 +14,10 @@ enum FullScreenHUDHoverPolicy {
     static let bottomGracePadding: CGFloat = 10
 
     /// 判断当前屏幕指针是否仍在「保持 HUD 展开」的安全区内：
-    /// 1. 屏幕顶部触发带（全宽 × `triggerBandHeight`）：指针贴顶或横向滑向胶囊途中不收回；
-    /// 2. 胶囊本体 + 顶边无缝桥接区（延伸至 `screenFrame.maxY`）+ 左右/底部宽容边距：
-    ///    把 `0..topInset` 的 4 pt 顶边空隙包进安全区，消灭死区并免疫 `hudPanel`
-    ///    遮挡 `hudTrigger` 引发的虚假 `mouseExited`。
+    /// 仅覆盖胶囊本体对应的水平范围（含左右宽容边距）以及从胶囊底边宽容区
+    /// 到 `screenFrame.maxY` 的顶边无缝桥接区——既消灭 `0..topInset` 4 pt 死区
+    /// 并免疫 `hudPanel` 遮挡 `hudTrigger` 引发的虚假 `mouseExited`，又避免
+    /// 屏幕左上/右上顶边（远端菜单栏区域）误触或保活胶囊。
     static func shouldKeepVisible(
         mouseScreenPoint: CGPoint,
         screenFrame: CGRect,
@@ -26,14 +26,9 @@ enum FullScreenHUDHoverPolicy {
         horizontalGrace: CGFloat = horizontalGracePadding,
         bottomGrace: CGFloat = bottomGracePadding
     ) -> Bool {
-        guard screenFrame.width > 0, screenFrame.height > 0 else { return false }
-        if mouseScreenPoint.x >= screenFrame.minX,
-           mouseScreenPoint.x <= screenFrame.maxX,
-           mouseScreenPoint.y >= screenFrame.maxY - max(0, triggerBandHeight),
-           mouseScreenPoint.y <= screenFrame.maxY {
-            return true
-        }
-        guard capsuleScreenFrame.width > 0, capsuleScreenFrame.height > 0 else { return false }
+        _ = triggerBandHeight
+        guard screenFrame.width > 0, screenFrame.height > 0,
+              capsuleScreenFrame.width > 0, capsuleScreenFrame.height > 0 else { return false }
         let minX = capsuleScreenFrame.minX - max(0, horizontalGrace)
         let maxX = capsuleScreenFrame.maxX + max(0, horizontalGrace)
         let minY = capsuleScreenFrame.minY - max(0, bottomGrace)
@@ -314,9 +309,9 @@ final class FullScreenHUDView: NSVisualEffectView {
     @objc private func desktopFired() { actions?.desktop() }
 }
 
-/// 窗口最上沿的透明触发带：指针进入即请求 HUD 淡入，离开后交给控制器安排
-/// 淡出。独立成视图是为了拿到 mouseEntered/Exited（跟踪区 owner 必须是
-/// 视图），顺带让顶部 4 pt 的点击天然落在本层，不穿透到远端画面。
+/// 窗口最上沿居中、与定宽胶囊同宽的透明触发带：指针进入胶囊对应顶边即
+/// 请求 HUD 淡入，离开后交给控制器安排淡出；顶边左右两侧不覆盖，避免
+/// 误触胶囊或拦截远端菜单栏点击。
 final class FullScreenHUDTriggerStrip: NSView {
     var onPointerEntered: (() -> Void)?
     var onPointerExited: (() -> Void)?

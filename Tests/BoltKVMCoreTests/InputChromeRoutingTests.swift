@@ -418,18 +418,27 @@ final class InputChromeRoutingTests: XCTestCase {
         )
     }
 
-    func testFullScreenHUDHoverPolicyKeepsVisibleAcrossTopTriggerBandAndGracePadding() {
+    func testFullScreenHUDHoverPolicyKeepsVisibleAcrossCapsuleTopEdgeAndGracePadding() {
         let screen = CGRect(x: 0, y: 0, width: 1728, height: 1117)
         let capsuleSize = CGSize(width: 540, height: 36)
         let capsule = FullScreenHUDHoverPolicy.settledCapsuleScreenFrame(screenFrame: screen, capsuleSize: capsuleSize)
 
-        // 顶部触发带但在胶囊左侧/右侧（横向滑向胶囊途中）
-        XCTAssertTrue(
+        // 胶囊左右边界之外的顶边（如远端左上/右上菜单栏）不再保活
+        XCTAssertFalse(
             FullScreenHUDHoverPolicy.shouldKeepVisible(
                 mouseScreenPoint: CGPoint(x: 100, y: screen.maxY - 2),
                 screenFrame: screen,
                 capsuleScreenFrame: capsule
-            )
+            ),
+            "胶囊水平范围外的顶边左侧不应保活 HUD"
+        )
+        XCTAssertFalse(
+            FullScreenHUDHoverPolicy.shouldKeepVisible(
+                mouseScreenPoint: CGPoint(x: screen.maxX - 100, y: screen.maxY - 2),
+                screenFrame: screen,
+                capsuleScreenFrame: capsule
+            ),
+            "胶囊水平范围外的顶边右侧不应保活 HUD"
         )
         // 胶囊本体内与左右/底部宽容边距内
         XCTAssertTrue(
@@ -481,7 +490,7 @@ final class InputChromeRoutingTests: XCTestCase {
         )
         XCTAssertFalse(
             FullScreenHUDHoverPolicy.shouldKeepVisible(
-                mouseScreenPoint: CGPoint(x: screen.minX + 50, y: screen.maxY - 20),
+                mouseScreenPoint: CGPoint(x: screen.minX + 50, y: screen.maxY - 2),
                 screenFrame: screen,
                 capsuleScreenFrame: capsule
             )
