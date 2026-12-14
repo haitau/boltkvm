@@ -3,7 +3,7 @@
   <h1>BoltKVM</h1>
   <p><strong>Ultra-low-latency, pixel-equivalent direct KVM between two Macs</strong></p>
   <p>
-    <a href="https://github.com/haitau/boltkvm/releases"><strong>v0.20.3</strong></a> ·
+    <a href="https://github.com/haitau/boltkvm/releases"><strong>v0.20.4</strong></a> ·
     macOS 15+ (Apple Silicon) ·
     Swift 6 ·
     <a href="LICENSE">MIT License</a>
@@ -55,7 +55,7 @@ Decode latency and GUI presentation latency are tracked separately: capture-to-d
 
 ### Option 1: Download Prebuilt App
 
-Download `BoltKVM-<version>.zip` and `.sha256` from [Releases](https://github.com/haitau/boltkvm/releases) (latest: **v0.20.3**), verify the checksum, and launch `BoltKVM.app`.
+Download `BoltKVM-<version>.zip` and `.sha256` from [Releases](https://github.com/haitau/boltkvm/releases) (latest: **v0.20.4**), verify the checksum, and launch `BoltKVM.app`.
 
 > Release archives are ad-hoc signed; allow the app once in **System Settings → Privacy & Security**. For persistent TCC permissions across rebuilds, create a local `BoltKVM Local` signing identity and build from source (see [User Guide](docs/user-guide.md)).
 
