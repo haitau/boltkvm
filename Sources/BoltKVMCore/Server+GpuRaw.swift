@@ -7,12 +7,66 @@ import CoreVideo
 /// Server+Hybrid.swift 对称；hevc/prores/hybrid 会话不经过这里。
 ///
 /// 防漏块不变量（lead 裁定）：`prevTex`（differ 的 GPU 基线）只在两种情况
-/// 下推进——(1) `.overflow`/`.ringBusy` 回退了 ProRes 整帧（整幅覆盖，基线
-/// 必须跟上）；(2) 一帧裸块的**全部分片**都成功入队 `sendQueue`。任何一条
-/// 分片被 `closed`/`sendByteCap` 拥塞丢弃时基线原地不动，下一帧 diff 会对
-/// 着旧基线重新检出同一批脏块并重发——代价是重复发送，绝不永久花屏。
+/// 下推进——(1) `.overflow`/`.ringBusy` 回退了 ProRes 整帧，且该整帧**真的
+/// 进了 sendQueue**（`GpuRawEncodeBox` 由 `onEncoded` 回报；被 sendCap/
+/// sendByteCap 拥塞丢弃或 VT 失败都不算）；(2) 一帧裸块的**全部分片**都
+/// 成功入队 `sendQueue`。任何一条分片被 `closed`/`sendByteCap` 拥塞丢弃时
+/// 基线原地不动，下一帧 diff 会对着旧基线重新检出同一批脏块并重发——代价
+/// 是重复发送，绝不永久花屏。
+///
+/// 为什么整帧也要这层门禁（2026-12-15 6K 实测教训）：`encodeWithVideoToolbox`
+/// 返回 true 只表示 VT 接受了这一帧，真正入队发生在异步 `onEncoded` 回调，
+/// 那里还有 `pending > sendCap || queuedBytes > sendByteCap` 的拥塞丢弃。
+/// 只按 VT 返回值推进基线 → 被丢弃的整幅永远到不了客户端，后续裸块只补
+/// 新变化 → 画面永久混着旧窗与新窗（用户截图为证）。
+///
+/// 额外收益：等 `onEncoded` 回报保证整帧的 sendQueue 入队完成先于后续裸块
+/// 分片，避免慢编码时裸块先发、旧整帧后发盖掉新内容。
 extension Server {
     // MARK: gpu-raw frame path
+
+    /// 一次整帧编码的投递结果信箱（信号量 + admitted）。同会话 inFlight=1，
+    /// 任一时刻最多一个未决信箱。
+    final class GpuRawEncodeBox {
+        let semaphore = DispatchSemaphore(value: 0)
+        var admitted = false
+    }
+
+    /// 登记信箱并等待 onEncoded 回报。超时按未投递处理（基线不推进）。
+    private func encodeGpuRawProResFrameAndWait(_ pb: CVPixelBuffer, pts: CMTime) -> Bool {
+        let key = Int64(pts.value)
+        let box = GpuRawEncodeBox()
+        lock.lock(); gpuRawEncodeBoxes[key] = box; lock.unlock()
+        guard encodeWithVideoToolbox(pb: pb, pts: pts) else {
+            lock.lock(); gpuRawEncodeBoxes.removeValue(forKey: key); lock.unlock()
+            return false
+        }
+        // ProRes 6K 编码实测 5–8ms；250ms 留足 -O2 之外的构建余量，同时避免
+        // VT 异常时把采集队列永久卡住。
+        if box.semaphore.wait(timeout: .now() + .milliseconds(250)) == .timedOut {
+            lock.lock(); gpuRawEncodeBoxes.removeValue(forKey: key); lock.unlock()
+            log("gpu-raw: ProRes frame admission timed out; baseline held")
+            return false
+        }
+        return box.admitted
+    }
+
+    /// onEncoded 侧回报（任意线程；只在 codec 为 gpu-raw 时被调用）。
+    func completeGpuRawEncodeAdmission(ptsValue: Int64, admitted: Bool) {
+        lock.lock()
+        var box = gpuRawEncodeBoxes.removeValue(forKey: ptsValue)
+        if box == nil, gpuRawEncodeBoxes.count == 1,
+           let onlyKey = gpuRawEncodeBoxes.keys.first {
+            // VT 失败/丢帧时 sampleBuffer 的 pts 不可用（pts.value == 0）：
+            // inFlight=1 保证只有唯一未决信箱，按它结案，别让采集线程干等超时。
+            box = gpuRawEncodeBoxes.removeValue(forKey: onlyKey)
+        }
+        lock.unlock()
+        if let box {
+            box.admitted = admitted
+            box.semaphore.signal()
+        }
+    }
 
     /// SCStream 屏幕帧的 gpu-raw 入口（capture 队列线程调用；Server.stream
     /// 已做 feedTimes 打点与 captured 计数）。
@@ -32,11 +86,11 @@ extension Server {
 
         // 首帧锚定：先发一帧 ProRes 整帧打底（客户端 baseTexture 有整幅
         // 内容，后续裸块才不会贴在黑底上），同时把 GPU 基线指向本帧。
-        // T5(P1)：只有 ProRes 真正投递进编码器才 seed 基线——encode 被
-        // inFlight 拥塞/session 缺席丢弃时本帧从未到达客户端，基线指向它
-        // 会让静态画面永久卡在旧内容；锚定失败则下一帧重试。
+        // T5(P1)+T6：只有整帧**真的进了 sendQueue** 才 seed 基线——VT 接受
+        // 还不够，onEncoded 里的拥塞丢弃同样意味着客户端没收到；失败则下
+        // 一帧重试。
         if !gpuRawHasBaseline {
-            if encodeWithVideoToolbox(pb: pb, pts: pts) {
+            if encodeGpuRawProResFrameAndWait(pb, pts: pts) {
                 lock.lock(); gpuRawProResFrames += 1; lock.unlock()
                 if differ.seedBaseline(pixelBuffer: pb) {
                     gpuRawHasBaseline = true
@@ -62,7 +116,7 @@ extension Server {
             //    基线与客户端刚收到的 ProRes 帧错位；
             // 2) encode 被丢弃时基线原地不动（画面从未到达客户端），
             //    下一帧 diff 对旧基线重试，绝不永久花屏。
-            if encodeWithVideoToolbox(pb: pb, pts: pts) {
+            if encodeGpuRawProResFrameAndWait(pb, pts: pts) {
                 lock.lock(); gpuRawProResFrames += 1; lock.unlock()
                 differ.seedBaseline(pixelBuffer: pb)
             }
@@ -158,7 +212,11 @@ extension Server {
         let d = gpuRawDiffer
         gpuRawDiffer = nil
         gpuRawHasBaseline = false
+        // 唤醒还在等 onEncoded 的采集线程（按未投递结案），清空信箱。
+        let boxes = Array(gpuRawEncodeBoxes.values)
+        gpuRawEncodeBoxes.removeAll()
         lock.unlock()
+        for b in boxes { b.semaphore.signal() }
         return d
     }
 }

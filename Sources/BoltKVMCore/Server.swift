@@ -181,6 +181,12 @@ final class Server: NSObject, SCStreamOutput {
     var rawTilesBytes = 0
     /// 走 ProRes 整帧的帧数（首帧锚定 + overflow/ringBusy 回退）。
     var gpuRawProResFrames = 0
+    /// gpu-raw 整帧（锚定/回退）投递结果信箱，按 pts.value 索引。
+    /// 2026-12-15 6K 实测：ProRes 被 VT 接受后还会在 `onEncoded` 里被
+    /// sendCap/sendByteCap 拥塞丢弃（会话里 22 帧），只凭 VT 返回值推进基线
+    /// 会让客户端永久缺失整幅、与后续裸块混帧。handleGpuRawFrame 登记信箱
+    /// 并等 `onEncoded` 回报实际入队结果后才决定是否 seed 基线。
+    var gpuRawEncodeBoxes: [Int64: GpuRawEncodeBox] = [:]
 
     /// A single tileFrame payload must fit the wire cap; the Lossless Refine
     /// chunker keeps payloads below this (TCPConnection.maxPayload is 16 MB).

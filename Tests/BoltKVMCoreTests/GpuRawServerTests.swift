@@ -399,6 +399,85 @@ final class GpuRawServerTests: XCTestCase {
         XCTAssertEqual(stub.rawTileFrameCount(), 0, "overflow 路径全程不发裸块")
     }
 
+    // MARK: T6 审计回归：整帧投递门禁（onEncoded 拥塞丢弃）
+
+    /// 首帧锚定的 ProRes 被 VT 接受后又在 onEncoded 里被 sendByteCap 拥塞
+    /// 丢弃：基线绝不能 seed（客户端从未收到整幅）；放到下一帧重锚定才成。
+    func testAnchorDroppedByCongestionDoesNotSeedBaseline() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            return XCTFail("本用例需要真实 Metal 设备")
+        }
+        let stub = StubCollectTransport()
+        let server = Server(width: 1920, height: 1080, codec: .gpuRawTile,
+                            connection: stub, dumpPath: nil)
+        let session = try installProResEncoder(on: server)
+        defer { VTCompressionSessionInvalidate(session) }
+        let f1 = try XCTUnwrap(makeFrame(width: 1920, height: 1080, fill: 0x11))
+        // 拥塞：队列字节顶满 → onEncoded 里的 sendByteCap 门禁丢弃锚定帧。
+        server.lock.lock(); server.queuedBytes = server.sendByteCap; server.lock.unlock()
+        server.handleGpuRawFrame(pb: f1, pts: CMTime(value: 1, timescale: 600))
+        XCTAssertFalse(server.gpuRawHasBaseline, "被拥塞丢弃的锚定帧不得 seed 基线")
+        XCTAssertEqual(server.gpuRawProResFrames, 0)
+        XCTAssertEqual(stub.frameCount(), 0, "被丢弃的锚定帧不得出现在线上")
+
+        // 放开拥塞后同帧重试 → 真的入队 → 锚定成功。
+        server.lock.lock(); server.queuedBytes = 0; server.lock.unlock()
+        let f1b = try XCTUnwrap(copyFrame(f1))
+        server.handleGpuRawFrame(pb: f1b, pts: CMTime(value: 2, timescale: 600))
+        XCTAssertTrue(waitUntilEncoded(server, atLeast: 2), "重试锚定的 ProRes 必须编出来")
+        XCTAssertTrue(server.gpuRawHasBaseline, "重试锚定成功后才置基线就绪")
+        XCTAssertEqual(server.gpuRawProResFrames, 1)
+        XCTAssertTrue(waitForFrameCount(stub, count: 1), "锚定帧必须真的进 sendQueue")
+    }
+
+    /// overflow 回退的整帧在 onEncoded 里被 sendByteCap 丢弃：基线原地不动，
+    /// 同内容下一帧必须再次 overflow 并成功回退，绝不出现永久混帧。
+    func testOverflowFallbackDroppedByCongestionHoldsBaseline() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            return XCTFail("本用例需要真实 Metal 设备")
+        }
+        let stub = StubCollectTransport()
+        let server = Server(width: 1920, height: 1080, codec: .gpuRawTile,
+                            connection: stub, dumpPath: nil)
+        let session = try installProResEncoder(on: server)
+        defer { VTCompressionSessionInvalidate(session) }
+        let fA = try XCTUnwrap(makeFrame(width: 1920, height: 1080, fill: 0x55))
+        // 正常锚定 fA（空队列）。
+        server.handleGpuRawFrame(pb: fA, pts: CMTime(value: 1, timescale: 600))
+        XCTAssertTrue(server.gpuRawHasBaseline)
+        XCTAssertEqual(server.gpuRawProResFrames, 1)
+        XCTAssertTrue(waitForFrameCount(stub, count: 1), "锚定帧必须上线")
+
+        // fB：196 块脏区 > 1920×1080 的 35% 预算（178 块）→ .overflow 回退。
+        let fB = try XCTUnwrap(copyFrame(fA))
+        for ty in 0..<14 {
+            for tx in 0..<14 { paintTile(fB, tx: tx, ty: ty, value: 0x66) }
+        }
+        // 拥塞：onEncoded 的 sendByteCap 门禁丢弃这帧回退 ProRes。
+        server.lock.lock(); server.queuedBytes = server.sendByteCap; server.lock.unlock()
+        server.handleGpuRawFrame(pb: fB, pts: CMTime(value: 2, timescale: 600))
+        XCTAssertEqual(server.gpuRawProResFrames, 1, "被丢弃的回退帧不得计入")
+        XCTAssertTrue(server.gpuRawHasBaseline, "基线仍是 fA，不得被丢弃帧污染")
+        XCTAssertEqual(stub.frameCount(), 1, "被丢弃的回退帧不得上线")
+
+        // 放开拥塞后同内容 fB2：基线没动 → 必须再次 overflow 并成功回退。
+        server.lock.lock(); server.queuedBytes = 0; server.lock.unlock()
+        let fB2 = try XCTUnwrap(copyFrame(fB))
+        server.handleGpuRawFrame(pb: fB2, pts: CMTime(value: 3, timescale: 600))
+        XCTAssertTrue(waitUntilEncoded(server, atLeast: 2), "重试回退帧必须编出来")
+        XCTAssertEqual(server.gpuRawProResFrames, 2)
+        XCTAssertTrue(waitForFrameCount(stub, count: 2), "重试回退帧必须上线")
+
+        // 收敛：基线已对齐 fB，同内容帧 noChange、不再发任何帧/裸块。
+        let fB3 = try XCTUnwrap(copyFrame(fB2))
+        let sentBefore = server.rawTilesSent
+        let framesBefore = stub.frameCount()
+        server.handleGpuRawFrame(pb: fB3, pts: CMTime(value: 4, timescale: 600))
+        XCTAssertEqual(server.rawTilesSent, sentBefore)
+        XCTAssertEqual(stub.rawTileFrameCount(), 0, "overflow 路径全程不发裸块")
+        XCTAssertEqual(stub.frameCount(), framesBefore, "收敛后的同内容帧不得再发整帧")
+    }
+
     // MARK: 替身与轮询
 
     /// 收集型传输：send 只记账不真发网（rawTileFrame 的 payload 引用着环形
@@ -451,5 +530,16 @@ final class GpuRawServerTests: XCTestCase {
             Thread.sleep(forTimeInterval: 0.02)
         }
         return stub.rawTileFrameCount() >= count
+    }
+
+    /// 整帧（.frame）经串行 sendQueue 异步落地，轮询等到位。
+    private func waitForFrameCount(_ stub: StubCollectTransport, count: Int,
+                                   timeout: TimeInterval = 3) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if stub.frameCount() >= count { return true }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        return stub.frameCount() >= count
     }
 }

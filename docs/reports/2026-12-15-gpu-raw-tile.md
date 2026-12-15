@@ -62,3 +62,17 @@
 - Intel/独显 Mac 的 `.managed` 回读路径仅单测覆盖；CI（GitHub macOS runner 虚拟 GPU）上 ProRes 走软编，gputest/GpuDirtyTileDifferTests 依赖 Metal compute 可用。
 - T2 设计取舍：不满 255 块的尾段在 CPU 侧一次 `memmove` 压紧（满段零成本）；`RawTileCoord: Equatable → Hashable`（T2 测试需 Set 比对坐标）。
 - gpu-raw 保持 opt-in；默认 codec 未动（`Prefs.swift` 不在范围）。
+
+## 5. 真机使用期追加修复（T6，2026-12-15 晚）
+
+二轮 AUDIT 收口后把 gpu-raw 切到 6K mini 真机使用，用户截图显示整屏「旧窗/新窗混帧 + 灰色空洞」。日志铁证：该会话 `rawTiles=7,864,151 sent / 8,196,319 dropped`、`dropped=22` 整帧、流量 1.8 Gbps。根因是 T5 门禁仍漏了一层：`encodeWithVideoToolbox` 返回 true 只表示 **VT 接受了**，整帧真正入队发生在异步 `onEncoded`，那里还有 `pending > sendCap || queuedBytes > sendByteCap` 的拥塞丢弃。被丢弃的 ProRes 锚定/回退帧仍推进了 GPU 基线 → 客户端从未收到那幅整屏，后续裸块只补新变化 → 旧内容永久残留并与新内容混杂。
+
+修复：
+- `GpuRawEncodeBox` 信箱：`handleGpuRawFrame` 在锚定/回退 encode 前登记（按 pts.value），`onEncoded` 在真正入队时回报 `admitted=true`（被 sendCap/sendByteCap 丢弃、closed、VT 失败均 false），`encodeGpuRawProResFrameAndWait` 等回报（250ms 超时按未投递）后才 `seedBaseline` / 置 `gpuRawHasBaseline`。
+- 顺带修掉编码慢时裸块先发、旧整帧后发盖新内容的顺序窗口（等 onEncoded 回报即保证整帧先入 sendQueue）。
+- 拆解时清空信箱并唤醒等待者；`inFlight.signal()` 提到回报之前避免下一帧撞许可超时。
+- 新增回归：`testAnchorDroppedByCongestionDoesNotSeedBaseline`、`testOverflowFallbackDroppedByCongestionHoldsBaseline`；反向验证（临时还原只看 VT 返回值的旧逻辑）两条均变红后还原全绿。
+
+验证：`swift build -c release` 0 错误；`./scripts/test.sh` **384 tests 0 failures**（1 skip 既有环境开关）；selftest/cryptotest/gputest 全 PASS（4K 1%/10%/35% diff+pack 0.92/0.82/0.73 ms 均值）。
+
+使用期结论（供后续决策）：6K 桌面持续动画（Chrome/WorkBuddy 等）时 raw 裸块无压缩，即使脏区仅 ~10% 也会产生 ~数百 MB/s 流量，远超可用带宽；gpu-raw 适合打字/小更新等低动态场景，高动态应回退 ProRes（`BOLTKVM_GPU_RAW_MAX_PCT` 调低可更早回退，或直接用 `--codec hybrid`）。上述修复只解决永久混帧，不改变裸块带宽性质。

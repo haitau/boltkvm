@@ -104,6 +104,7 @@ extension Server {
         // packet overtake an in-flight frame of the previous format). The
         // actual socket writes run on the queue, outside this lock.
         lock.lock()
+        var gpuFrameAdmitted = false
         if ok, let candidate = formatKeyCandidate,
            (codec.videoSubCodecIsHEVC && !sets.isEmpty) || codec.videoSubCodecIsProRes,
            candidate != formatKey {
@@ -174,11 +175,18 @@ extension Server {
                             self.signalDisconnect()
                         }
                     }
+                    gpuFrameAdmitted = true
                 }
             }
         }
         lock.unlock()
         inFlight.signal()
+        if codec.usesGpuRawTiles {
+            // gpu-raw：把「整帧到底有没有真的进 sendQueue」回报给锚定/回退
+            // 路径（被拥塞丢弃、closed、VT 失败都算没投递）。放在 inFlight
+            // 归还之后：等待方醒来时并发许可已空闲，下一帧不会无故撞 wait 超时。
+            completeGpuRawEncodeAdmission(ptsValue: Int64(pts.value), admitted: gpuFrameAdmitted)
+        }
 
         if encoded > 0 && encoded % 120 == 0 {
             reportLine()
