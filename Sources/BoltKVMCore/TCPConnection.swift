@@ -302,7 +302,8 @@ final class TCPConnection: @unchecked Sendable {
                 // instead of faulting in a fresh multi-MB allocation per
                 // frame (the 2026-12-10 page-fault storm). Everything else is
                 // low-rate and takes the plain fresh-Data path.
-                if head.type == .frame || head.type == .tileFrame, ptLen >= SessionCipher.aeadChunkSize {
+                if head.type == .frame || head.type == .tileFrame || head.type == .rawTileFrame,
+                   ptLen >= SessionCipher.aeadChunkSize {
                     let rental = bufferPool.rent(minimumCapacity: ptLen)
                     let written: Int
                     do {

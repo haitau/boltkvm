@@ -21,6 +21,7 @@ final class DirtyRectCodecTests: XCTestCase {
     func testWireConstants() {
         XCTAssertEqual(PacketType.tileFrame.rawValue, 17)
         XCTAssertEqual(VideoCodec.hybrid444.rawValue, 3)
+        XCTAssertEqual(VideoCodec.hybridProRes.rawValue, 4)
         XCTAssertEqual(VideoCodec.hevc.rawValue, 1)
         XCTAssertEqual(VideoCodec.prores422.rawValue, 2)
         // Header roundtrip keeps type 17 intact.
@@ -37,6 +38,11 @@ final class DirtyRectCodecTests: XCTestCase {
         XCTAssertEqual(d.codec, .hybrid444)
         XCTAssertEqual(d.parameterSets, sets)
         XCTAssertEqual(d.width, 1920)
+        // hybridProRes carries no HEVC parameter sets (ProRes sub-codec).
+        let hp = StreamFormat(width: 3008, height: 1692, codec: .hybridProRes, parameterSets: [])
+        guard let dhp = StreamFormat.decode(hp.encode()) else { return XCTFail("hybridProRes format decode") }
+        XCTAssertEqual(dhp.codec, .hybridProRes)
+        XCTAssertTrue(dhp.parameterSets.isEmpty)
         // A client predating hybrid444 fails VideoCodec(rawValue:) and the
         // whole format packet is rejected — that is the negotiation failure
         // mode, and why tileFrame must only ride negotiated sessions.
@@ -48,9 +54,10 @@ final class DirtyRectCodecTests: XCTestCase {
         XCTAssertTrue(d2.parameterSets.isEmpty)
     }
 
-    /// 兼容契约：tileFrame 只允许发给协商了 hybrid444 的会话。
+    /// 兼容契约：tileFrame 只允许发给协商了 hybrid444 / hybridProRes 的会话。
     func testTileEmissionGuard() {
         XCTAssertTrue(DirtyRectPathGuard.tileEmissionAllowed(negotiatedCodec: .hybrid444))
+        XCTAssertTrue(DirtyRectPathGuard.tileEmissionAllowed(negotiatedCodec: .hybridProRes))
         XCTAssertFalse(DirtyRectPathGuard.tileEmissionAllowed(negotiatedCodec: .hevc))
         XCTAssertFalse(DirtyRectPathGuard.tileEmissionAllowed(negotiatedCodec: .prores422))
     }

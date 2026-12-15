@@ -342,6 +342,13 @@ final class SessionPump {
             // session gate.
             try requireSession()
             decoder.handleTileFrame(payload: payload, ptsMicros: header.ptsMicros)
+        case .rawTileFrame:
+            // gpu-raw (T3)：与 .tileFrame 同构——会话门禁后原样转交解码器，
+            // 泵不加自己的逻辑。未协商 gpuRawTile 的会话在
+            // handleRawTileFrame 里（RawTileCodec.validate 之前）就被静默
+            // 丢弃，type 20 不可能触碰屏幕。
+            try requireSession()
+            decoder.handleRawTileFrame(payload: payload, ptsMicros: header.ptsMicros)
         case .audio:
             try requireSession()
             onAudio?(payload)

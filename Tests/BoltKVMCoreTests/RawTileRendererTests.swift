@@ -1,0 +1,382 @@
+import XCTest
+import Metal
+import Darwin
+@testable import BoltKVMCore
+
+/// T3 gpu-raw 客户端落屏链路：`VideoDecoder` 的 rawTileFrame 门禁/放行/拒收、
+/// `SessionPump` 的 type 20 分派、`Renderer.hybridRawPassOrder` 纯函数，以及
+/// `RawTileBlitUploader` 在真实 Metal 设备上的逐块 blit 往返（非 64 倍数
+/// 尺寸的边缘块 clamp、staging 池复用）。
+///
+/// 不创建 MTKView/NSWindow（2026-12-07 panic 红线）：渲染器内部把
+/// "staging 池 + 逐块 blit" 抽成了可独立驱动的 `RawTileBlitUploader`，这里
+/// 直接对离屏纹理驱动它并 `getBytes` 读回逐像素比对；Renderer.drawHybrid
+/// 只负责接线（编码顺序由源码位置钉住，见 `hybridRawPassOrder` 注释）。
+final class RawTileRendererTests: XCTestCase {
+
+    // MARK: - 测试素材
+
+    /// 生成一块线格式的 64×64 BGRA：有效区域（clamped）是确定性图案，
+    /// 越界区填 0——与发送端契约一致（越界像素发送端填 0，接收端只 blit
+    /// 有效区域）。
+    private func tilePixels(tx: Int, ty: Int, width: Int, height: Int, seed: UInt8) -> [UInt8] {
+        var bgra = [UInt8](repeating: 0, count: RawTileLayout.tileByteCount)
+        let clamp = RawTileCodec.clampedTileSize(tx: tx, ty: ty, width: width, height: height)
+        let rowBytes = RawTileLayout.tileRowBytes
+        for y in 0..<clamp.height {
+            for x in 0..<clamp.width {
+                let px = tx * RawTileLayout.tileSize + x
+                let py = ty * RawTileLayout.tileSize + y
+                let off = y * rowBytes + x * RawTileLayout.bytesPerPixel
+                bgra[off + 0] = UInt8(px & 0xFF) ^ seed
+                bgra[off + 1] = UInt8(py & 0xFF) &+ seed
+                bgra[off + 2] = UInt8((px * 3 + py * 7) & 0xFF) ^ (seed &+ 0x5A)
+                bgra[off + 3] = 0xFF
+            }
+        }
+        return bgra
+    }
+
+    /// 一份合法的裸块集合：左上一个整块、一个内点整块、右下角边缘块
+    /// （右/下都被 clamp）、右缘与下缘的边缘块。非重叠，便于逐像素断言。
+    private func validTiles(width: Int, height: Int) -> [(tx: Int, ty: Int, bgra: [UInt8])] {
+        let txMax = RawTileLayout.tilesAcross(width) - 1
+        let tyMax = RawTileLayout.tilesAcross(height) - 1
+        func tile(_ tx: Int, _ ty: Int, _ seed: UInt8) -> (tx: Int, ty: Int, bgra: [UInt8]) {
+            (tx: tx, ty: ty, bgra: tilePixels(tx: tx, ty: ty, width: width, height: height, seed: seed))
+        }
+        return [
+            tile(0, 0, 0x11),
+            tile(txMax / 2, tyMax / 2, 0x77),
+            tile(txMax, tyMax, 0xEE),
+            tile(txMax, 0, 0x33),
+            tile(0, tyMax, 0x99),
+        ]
+    }
+
+    // MARK: - VideoDecoder 门禁
+
+    /// 未协商 gpuRawTile 时 rawTileFrame 静默丢弃：`dropped` 都不加
+    /// （与 handleTileFrame 的 hybridActive 门禁同构），tilesApplied 不动。
+    func testUnnegotiatedSessionDropsRawTileFrameSilently() throws {
+        let payload = RawTileCodec.pack(validTiles(width: 3840, height: 2160))
+
+        // 1) 完全未 configure：没有流尺寸可校验坐标，连解析都不做。
+        let unconfigured = VideoDecoder()
+        unconfigured.handleRawTileFrame(payload: payload, ptsMicros: 1_000)
+        XCTAssertEqual(unconfigured.dropped, 0, "未协商会话必须静默丢弃，不占用 dropped 计数")
+        XCTAssertEqual(unconfigured.tilesApplied, 0)
+
+        // 2) configure 成其他 codec（prores422 建真实 VT 会话，纯软件可用）：
+        //    rawTileActive 必须被关掉。
+        let prores = VideoDecoder()
+        try prores.configure(StreamFormat(width: 3840, height: 2160, codec: .prores422,
+                                          parameterSets: []))
+        prores.handleRawTileFrame(payload: payload, ptsMicros: 1_000)
+        XCTAssertEqual(prores.dropped, 0)
+        XCTAssertEqual(prores.tilesApplied, 0)
+    }
+
+    /// gpuRawTile 会话：合法载荷放行（tilesApplied += 块数，dropped 不动），
+    /// 畸形载荷整帧拒收（dropped += 1，tilesApplied 不动）。
+    func testGpuRawSessionAcceptsValidAndRejectsMalformed() throws {
+        let dec = VideoDecoder()
+        try dec.configure(StreamFormat(width: 3840, height: 2160, codec: .gpuRawTile,
+                                       parameterSets: []))
+        let tiles = validTiles(width: 3840, height: 2160)
+        let payload = RawTileCodec.pack(tiles)
+
+        // 合法 → 放行。
+        dec.handleRawTileFrame(payload: payload, ptsMicros: 9_000)
+        XCTAssertEqual(dec.tilesApplied, tiles.count, "合法载荷必须交给 renderer 计数")
+        XCTAssertEqual(dec.dropped, 0)
+        XCTAssertEqual(dec.decoded, 0, "裸块路径不经过 VideoToolbox，不动 decoded")
+
+        // 截断 → 整帧拒收。
+        dec.handleRawTileFrame(payload: payload.dropLast(1), ptsMicros: 9_001)
+        XCTAssertEqual(dec.dropped, 1)
+        XCTAssertEqual(dec.tilesApplied, tiles.count)
+
+        // 尾随垃圾 → 整帧拒收（长度与布局必须严丝合缝）。
+        var trailing = payload
+        trailing.append(0x00)
+        dec.handleRawTileFrame(payload: trailing, ptsMicros: 9_002)
+        XCTAssertEqual(dec.dropped, 2)
+        XCTAssertEqual(dec.tilesApplied, tiles.count)
+
+        // 越界坐标：3840×2160 只有 60×34 个格点，tx=60 越界。
+        let oob = RawTileCodec.pack([
+            (tx: 60, ty: 33,
+             bgra: tilePixels(tx: 0, ty: 0, width: 3840, height: 2160, seed: 0)),
+        ])
+        dec.handleRawTileFrame(payload: oob, ptsMicros: 9_003)
+        XCTAssertEqual(dec.dropped, 3)
+
+        // 契约外的 tileSize（64 之外）→ 拒收。
+        var wrongTileSize = payload
+        wrongTileSize[0] = 0x00
+        wrongTileSize[1] = 0x20   // 32
+        dec.handleRawTileFrame(payload: wrongTileSize, ptsMicros: 9_004)
+        XCTAssertEqual(dec.dropped, 4)
+
+        // 流尺寸不匹配：同一份载荷对 128×128 的会话（2×2 格点）越界 → 拒收。
+        let small = VideoDecoder()
+        try small.configure(StreamFormat(width: 128, height: 128, codec: .gpuRawTile,
+                                         parameterSets: []))
+        small.handleRawTileFrame(payload: payload, ptsMicros: 9_005)
+        XCTAssertEqual(small.dropped, 1)
+        XCTAssertEqual(small.tilesApplied, 0)
+    }
+
+    /// 反复 configure 时门禁随 codec 切换：gpuRawTile → prores422 后
+    /// rawTileFrame 必须重新变成静默丢弃（非 gpu-raw 的 configure 关掉开关）。
+    func testReconfigureAwayFromGpuRawClosesTheGate() throws {
+        let dec = VideoDecoder()
+        try dec.configure(StreamFormat(width: 3840, height: 2160, codec: .gpuRawTile,
+                                       parameterSets: []))
+        let tiles = validTiles(width: 3840, height: 2160)
+        let payload = RawTileCodec.pack(tiles)
+        dec.handleRawTileFrame(payload: payload, ptsMicros: 1)
+        XCTAssertEqual(dec.tilesApplied, tiles.count)
+
+        try dec.configure(StreamFormat(width: 3840, height: 2160, codec: .prores422,
+                                       parameterSets: []))
+        dec.handleRawTileFrame(payload: payload, ptsMicros: 2)
+        XCTAssertEqual(dec.tilesApplied, tiles.count, "门禁关掉后不得再计数")
+        XCTAssertEqual(dec.dropped, 0, "静默丢弃，不进 dropped")
+    }
+
+    // MARK: - SessionPump 分派
+
+    /// type 20 必须过会话门禁后原样转交 decoder.handleRawTileFrame
+    /// （与 .tileFrame 对称），而不是停在泵里的 `break`。
+    func testPumpDispatchesRawTileFrameToDecoder() throws {
+        var fds: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        let (conn, peer) = (TCPConnection(fd: fds[0]), fds[1])
+
+        let dec = VideoDecoder()
+        try dec.configure(StreamFormat(width: 3840, height: 2160, codec: .gpuRawTile,
+                                       parameterSets: []))
+        let pump = SessionPump(transport: LegacyTCPTransport(conn), decoder: dec)
+        let tiles = validTiles(width: 3840, height: 2160)
+        let packetBytes = packet(type: .rawTileFrame, ptsMicros: 42,
+                                 payload: RawTileCodec.pack(tiles))
+        // 一份合法的 5 块载荷约 82 KB，默认 8 KB 的 socketpair 缓冲会在
+        // pump 开始读之前把 send 堵死（这里是同进程测试，先写后跑）；
+        // 把收发缓冲放大到 1 MiB 让它一次写完（macOS 允许到 maxsockbuf）。
+        enlargeSocketBuffer(fd: fds[1], option: SO_SNDBUF)
+        enlargeSocketBuffer(fd: fds[0], option: SO_RCVBUF)
+        writeAll(peer, packetBytes)
+        close(peer)
+
+        XCTAssertThrowsError(try pump.run())
+        XCTAssertEqual(pump.lastType, .rawTileFrame)
+        XCTAssertEqual(pump.packets, 1)
+        XCTAssertEqual(dec.tilesApplied, tiles.count,
+                       "pump 必须把 type 20 转交给 decoder.handleRawTileFrame")
+        XCTAssertEqual(dec.dropped, 0)
+    }
+
+    // MARK: - hybridRawPassOrder 纯函数
+
+    /// 三种时序 + 相等 + 缺一路（`nil`）的判定，与 hybridPassOrder 平行：
+    /// 裸块不旧于整帧 → 同一 command buffer 先视频后 blit；整帧严格更新 →
+    /// 旧裸块丢弃；只有裸块 → blit + 呈屏。
+    func testHybridRawPassOrderBranches() {
+        XCTAssertEqual(Renderer.hybridRawPassOrder(captureMicros: 1_000, rawMicros: 2_000),
+                       .videoThenRawBlit,
+                       "裸块更新：同一 command buffer 内视频 pass 先、blit 后")
+        XCTAssertEqual(Renderer.hybridRawPassOrder(captureMicros: 3_000, rawMicros: 2_000),
+                       .videoOnly,
+                       "回退整帧严格更新：旧裸块直接丢弃")
+        XCTAssertEqual(Renderer.hybridRawPassOrder(captureMicros: nil, rawMicros: 2_000),
+                       .rawBlitOnly,
+                       "只有裸块：blit + 呈屏")
+        XCTAssertEqual(Renderer.hybridRawPassOrder(captureMicros: 1_000, rawMicros: nil),
+                       .videoOnly,
+                       "只有整帧：走原视频 pass")
+        XCTAssertEqual(Renderer.hybridRawPassOrder(captureMicros: 5_000, rawMicros: 5_000),
+                       .videoThenRawBlit,
+                       "时间戳相等按不旧处理（blit 排在视频 pass 之后）")
+        // 平行实现，另一条路的判定不受影响（回归哨兵）。
+        XCTAssertEqual(Renderer.hybridPassOrder(captureMicros: 1_000, tileMicros: 2_000),
+                       .videoThenPatches)
+        XCTAssertEqual(Renderer.hybridPassOrder(captureMicros: 3_000, tileMicros: 2_000),
+                       .videoOnly)
+    }
+
+    // MARK: - 真实 Metal 设备上的 blit 往返
+
+    private func makeBaseTexture(_ device: MTLDevice, width: Int, height: Int) throws -> MTLTexture {
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm,
+                                                            width: width, height: height,
+                                                            mipmapped: false)
+        // 与 Renderer.setHybridStream 同构：统一内存用 .shared，否则 .managed。
+        desc.usage = [.shaderRead, .renderTarget]
+        desc.storageMode = device.hasUnifiedMemory ? .shared : .managed
+        return try XCTUnwrap(device.makeTexture(descriptor: desc),
+                             "base texture \(width)x\(height) creation failed")
+    }
+
+    private func zeroTexture(_ tex: MTLTexture) throws {
+        let rowBytes = tex.width * RawTileLayout.bytesPerPixel
+        let zeros = [UInt8](repeating: 0, count: rowBytes * tex.height)
+        let base = try XCTUnwrap(zeros.withUnsafeBytes { $0.baseAddress })
+        tex.replace(region: MTLRegion(origin: MTLOrigin(x: 0, y: 0, z: 0),
+                                      size: MTLSize(width: tex.width, height: tex.height, depth: 1)),
+                    mipmapLevel: 0, withBytes: base, bytesPerRow: rowBytes)
+    }
+
+    private func readBack(_ tex: MTLTexture) throws -> [UInt8] {
+        let rowBytes = tex.width * RawTileLayout.bytesPerPixel
+        var out = [UInt8](repeating: 0, count: rowBytes * tex.height)
+        let base = try XCTUnwrap(out.withUnsafeMutableBytes { $0.baseAddress })
+        tex.getBytes(base, bytesPerRow: rowBytes,
+                     from: MTLRegion(origin: MTLOrigin(x: 0, y: 0, z: 0),
+                                     size: MTLSize(width: tex.width, height: tex.height, depth: 1)),
+                     mipmapLevel: 0)
+        return out
+    }
+
+    /// 提交并等待；读回 `.managed` 纹理前显式 synchronize（GPU→CPU）。
+    /// `.shared`（Apple Silicon 统一内存）不需要，blit 从 shared buffer 拷进
+    /// 纹理本身也不需要 CPU→GPU 同步。
+    private func commitAndWait(_ cmd: MTLCommandBuffer, texture: MTLTexture) throws {
+        if texture.storageMode == .managed {
+            let sync = try XCTUnwrap(cmd.makeBlitCommandEncoder())
+            sync.synchronize(resource: texture)
+            sync.endEncoding()
+        }
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        XCTAssertEqual(cmd.status, .completed, "blit command buffer must complete")
+    }
+
+    /// 期望帧 = 全 0 + 每块 clamped 有效区域的源像素；与读回帧整体比对
+    /// （块外像素必须仍为 0，即证明没有越界写）。
+    private func assertTexture(_ tex: MTLTexture, matches tiles: [(tx: Int, ty: Int, bgra: [UInt8])],
+                               file: StaticString = #filePath, line: UInt = #line) throws {
+        let width = tex.width
+        let height = tex.height
+        let rowBytes = width * RawTileLayout.bytesPerPixel
+        let got = try readBack(tex)
+        var expected = [UInt8](repeating: 0, count: rowBytes * height)
+        for t in tiles {
+            let clamp = RawTileCodec.clampedTileSize(tx: t.tx, ty: t.ty, width: width, height: height)
+            for y in 0..<clamp.height {
+                let srcRow = y * RawTileLayout.tileRowBytes
+                let dstRow = (t.ty * RawTileLayout.tileSize + y) * rowBytes
+                    + t.tx * RawTileLayout.tileSize * RawTileLayout.bytesPerPixel
+                for x in 0..<(clamp.width * RawTileLayout.bytesPerPixel) {
+                    expected[dstRow + x] = t.bgra[srcRow + x]
+                }
+            }
+        }
+        if got != expected {
+            let first = zip(got, expected).enumerated().first { $0.element.0 != $0.element.1 }?.offset ?? -1
+            let x = first >= 0 ? (first % rowBytes) / RawTileLayout.bytesPerPixel : -1
+            let y = first >= 0 ? first / rowBytes : -1
+            XCTFail("blit readback mismatch at \(width)x\(height): first differing byte \(first) (x=\(x), y=\(y))",
+                    file: file, line: line)
+        }
+    }
+
+    /// 非 64 倍数尺寸（3840×2160 底缘高 48；1728×1117 底缘高 29）下，
+    /// 裸块经 staging + 逐块 blit 写入 bgra8Unorm 纹理后逐像素一致；同一
+    /// command buffer 内多帧、完成回调归还后复用 staging 两种形态都验证。
+    func testBlitUploaderRoundTripsPixelsAtNonTileMultipleSizes() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice(),
+                                   "raw blit 路径需要真实的 Metal 设备")
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let uploader = RawTileBlitUploader(device: device, queue: queue)
+
+        for (width, height) in [(3840, 2160), (1728, 1117)] {
+            let tex = try makeBaseTexture(device, width: width, height: height)
+            try zeroTexture(tex)
+            let all = validTiles(width: width, height: height)
+
+            // 1) 一次 draw 里合并两帧（两个 apply 共用一个 command buffer，
+            //    需要两块 staging 同时存活）。
+            let cmd = try XCTUnwrap(queue.makeCommandBuffer())
+            for part in [Array(all.prefix(2)), Array(all.dropFirst(2))] {
+                let payload = RawTileCodec.pack(part)
+                let view = try XCTUnwrap(RawTileCodec.validate(payload,
+                                                               expectedWidth: width,
+                                                               expectedHeight: height),
+                                         "well-formed payload rejected at \(width)x\(height)")
+                XCTAssertTrue(uploader.apply(frame: view, to: tex, cmd: cmd))
+            }
+            try commitAndWait(cmd, texture: tex)
+            try assertTexture(tex, matches: all)
+
+            // 2) 完成回调已归还 staging：下一帧复用池里的 buffer，仍须
+            //    逐像素正确（复写仍在飞的 staging 会在这里暴露）。
+            let extra: [(tx: Int, ty: Int, bgra: [UInt8])] = [
+                (tx: 1, ty: 1,
+                 bgra: tilePixels(tx: 1, ty: 1, width: width, height: height, seed: 0x33)),
+            ]
+            let payload2 = RawTileCodec.pack(extra)
+            let view2 = try XCTUnwrap(RawTileCodec.validate(payload2,
+                                                            expectedWidth: width,
+                                                            expectedHeight: height))
+            let cmd2 = try XCTUnwrap(queue.makeCommandBuffer())
+            XCTAssertTrue(uploader.apply(frame: view2, to: tex, cmd: cmd2))
+            try commitAndWait(cmd2, texture: tex)
+            try assertTexture(tex, matches: all + extra)
+        }
+    }
+
+    /// T5(P1)：apply 的失败路径必须返回 false 且**不产生任何 blit**——
+    /// Renderer.drawHybrid 拿这个返回值把失败帧及后续帧 requeue（那里无法
+    /// 在单测里驱动：MVKView 红线），本用例钉住它的另一半契约：同 command
+    /// buffer 里前序已应用的帧不受影响、失败帧一个字节都不落纹理。
+    func testBlitUploaderFailureWritesNothingAndKeepsPriorFrames() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice(),
+                                   "raw blit 路径需要真实的 Metal 设备")
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let uploader = RawTileBlitUploader(device: device, queue: queue)
+        let width = 1920, height = 1080
+        let tex = try makeBaseTexture(device, width: width, height: height)
+        try zeroTexture(tex)
+        let all = validTiles(width: width, height: height)
+        let first = Array(all.prefix(2))
+        let second = Array(all.dropFirst(2).prefix(2))
+
+        func view(_ tiles: [(tx: Int, ty: Int, bgra: [UInt8])]) throws -> RawTileFrameView {
+            try XCTUnwrap(RawTileCodec.validate(RawTileCodec.pack(tiles),
+                                               expectedWidth: width, expectedHeight: height))
+        }
+
+        let cmd = try XCTUnwrap(queue.makeCommandBuffer())
+        XCTAssertTrue(try uploader.apply(frame: view(first), to: tex, cmd: cmd))
+        // staging 分配失败 → false，绝不静默吞掉。
+        uploader.testForceStagingFailure = true
+        XCTAssertFalse(try uploader.apply(frame: view(second), to: tex, cmd: cmd),
+                      "staging 分配失败必须返回 false（调用方据此 requeue）")
+        uploader.testForceStagingFailure = false
+        try commitAndWait(cmd, texture: tex)
+        // 只有第一帧落纹理：失败帧零写入、成功帧不受影响。
+        try assertTexture(tex, matches: first)
+    }
+
+    // MARK: - socketpair helpers（同 SessionPumpTests，避免依赖网络）
+
+    private func writeAll(_ fd: Int32, _ data: Data) {
+        data.withUnsafeBytes { raw in
+            var off = 0
+            guard let base = raw.baseAddress else { return }
+            while off < raw.count {
+                let n = Darwin.send(fd, base.advanced(by: off), raw.count - off, 0)
+                if n <= 0 { return }
+                off += n
+            }
+        }
+    }
+
+    /// 放大 socketpair 的单向缓冲（默认 8 KB 装不下一帧裸块的 82 KB 载荷）。
+    private func enlargeSocketBuffer(fd: Int32, option: Int32) {
+        var size: Int32 = 1 << 20
+        setsockopt(fd, SOL_SOCKET, option, &size, socklen_t(MemoryLayout<Int32>.size))
+    }
+}

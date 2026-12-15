@@ -115,7 +115,8 @@ func prepareVirtualDisplay(args: [String]) -> BuiltinVirtualDisplay? {
     }
     let took = String(format: "%.1fs", Date().timeIntervalSince(started))
     let backing = display.backingPixels().map { "\($0.width)x\($0.height)" } ?? "unknown"
-    log("virtual display: id=\(display.displayID) logical=\(logicalWidth)x\(logicalHeight) backing=\(backing) hiDPI=\(display.isHiDPI) (\(took))")
+    let refreshHz = CGDisplayCopyDisplayMode(display.displayID).map { Int(round($0.refreshRate)) } ?? 0
+    log("virtual display: id=\(display.displayID) logical=\(logicalWidth)x\(logicalHeight) backing=\(backing) refresh=\(refreshHz)Hz hiDPI=\(display.isHiDPI) (\(took))")
     return display
 }
 

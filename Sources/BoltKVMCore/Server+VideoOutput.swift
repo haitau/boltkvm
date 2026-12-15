@@ -47,8 +47,8 @@ extension Server {
         var pts = CMTime.invalid
         if ok, let sbuf {
             if let fmt = CMSampleBufferGetFormatDescription(sbuf) {
-                if codec == .hevc || codec == .hybrid444 { sets = Self.extractParameterSets(fmt) ?? [] }
-                formatKeyCandidate = codec == .prores422
+                if codec.videoSubCodecIsHEVC { sets = Self.extractParameterSets(fmt) ?? [] }
+                formatKeyCandidate = codec.videoSubCodecIsProRes
                     ? "prores"
                     : sets.map { $0.map { String(format: "%02x", $0) }.joined() }.joined(separator: "|")
             }
@@ -105,7 +105,7 @@ extension Server {
         // actual socket writes run on the queue, outside this lock.
         lock.lock()
         if ok, let candidate = formatKeyCandidate,
-           ((codec == .hevc || codec == .hybrid444) && !sets.isEmpty) || codec == .prores422,
+           (codec.videoSubCodecIsHEVC && !sets.isEmpty) || codec.videoSubCodecIsProRes,
            candidate != formatKey {
             formatKey = candidate
             // hybrid444 rides the same packet: the codec field IS the tile
@@ -135,7 +135,7 @@ extension Server {
             // T9 hybrid: an HEVC frame on the wire means lossy pixels the
             // static-quiet Lossless Refine must later wash away. Same locked
             // section as the admission logic — the state machine is cheap.
-            if codec == .hybrid444 {
+            if codec.usesTiles {
                 dirtyState.noteEncodedVideoFrame(nowNanos: now)
             }
             bytes += length
@@ -213,11 +213,14 @@ extension Server {
         lock.lock()
         let c = captured, e = encoded, s = sent, d = dropped, b = bytes, k = keyframes
         let t = tilesSent, td = tilesDropped, tb = tilesBytes
+        let rts = rawTilesSent, rtd = rawTilesDropped, rtb = rawTilesBytes, rpf = gpuRawProResFrames
         let lat = latencyCount > 0 ? latencySum / Double(latencyCount) : 0
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startTime) / 1e9
         let modeLine: String
-        if codec == .hybrid444 {
+        if codec.usesTiles {
             modeLine = dirtyState.mode == .tiles ? " tiles" : " video"
+        } else if codec.usesGpuRawTiles {
+            modeLine = " gpu-raw"
         } else {
             modeLine = ""
         }
@@ -225,10 +228,15 @@ extension Server {
         let fps = elapsed > 0 ? Double(e) / elapsed : 0
         let mbps = elapsed > 0 ? Double(b) * 8 / elapsed / 1e6 : 0
         let audioLine = audioEnabled ? String(format: " audio=%d pkts/%.1fMbps", audioPackets, elapsed > 0 ? Double(audioBytes) * 8 / elapsed / 1e6 : 0) : ""
-        let tileLine = codec == .hybrid444
+        let tileLine = codec.usesTiles
             ? String(format: " tiles=%d sent/%d dropped/%.1fMbps", t, td, elapsed > 0 ? Double(tb) * 8 / elapsed / 1e6 : 0)
             : ""
-        log(String(format: "stats captured=%d encoded=%d sent=%d dropped=%d key=%d fps=%.1f bitrate=%.1fMbps encLat=%.2fms%@%@", c, e, s, d, k, fps, mbps, lat, tileLine, modeLine) + audioLine)
+        // gpu-raw: raw tiles carry the update volume, ProRes frames are only
+        // the anchor/fallback, so the two lines stay separate.
+        let rawLine = codec.usesGpuRawTiles
+            ? String(format: " rawTiles=%d sent/%d dropped/%.1fMbps proresFallback=%d", rts, rtd, elapsed > 0 ? Double(rtb) * 8 / elapsed / 1e6 : 0, rpf)
+            : ""
+        log(String(format: "stats captured=%d encoded=%d sent=%d dropped=%d key=%d fps=%.1f bitrate=%.1fMbps encLat=%.2fms%@%@%@", c, e, s, d, k, fps, mbps, lat, tileLine, rawLine, modeLine) + audioLine)
         // T6b: the same numbers onto the control plane, same cadence — no
         // separate timer, so the stream never pays for the control feed.
         onStats?(fps, mbps, lat)

@@ -1,0 +1,64 @@
+# gpu-raw：GPU 裸块直传（T1–T5）实现与实测
+
+- 日期：2026-12-15
+- 状态：实现完成，二轮 AUDIT 的 2×P1 + 1×P2 已修复；**未提交**（等用户确认 commit 拆分）
+- 基线：main @ 4e5292f + hybrid-prores 前序未提交改动
+- 机器：Apple M5 Pro（统一内存），macOS 27.2.1，Swift 6.4
+- 任务集：`.ai/tasks/20261215-gpu-raw-tile/T1…T5`
+
+## 1. 方案
+
+`--codec gpu-raw` 会话：服务端 Metal compute shader（`diffAndPackTiles`）对**当前捕获帧 vs 已确认 GPU 基线**做 64×64 BGRA 差分，只把脏块**无压缩**直写 4 槽 `.storageModeShared` 环形 MTLBuffer（每槽 = `ceil(maxRawTiles/255)` 个 4,178,944 B 分片段，布局即线格式），以 `PacketType.rawTileFrame`（type 20）零拷贝发出；脏区超预算（`BOLTKVM_GPU_RAW_MAX_PCT`，默认 35%）或槽满时回退 ProRes 422 整帧。客户端在同一 `MTLCommandBuffer` 内先跑视频 pass、`endEncoding()` 后逐块 `MTLBlitCommandEncoder.copy` 进持久 `baseTexture`、再呈屏——GPU 按编码器顺序执行，ProRes 回退帧（旧）绝不覆盖裸块（新），单帧完成（CPU `replace(region:)` 做不到这一点，hybrid LZ4 路因此必须拆两帧）。
+
+### 防漏块 / 防残影不变量（T5 收口后的最终语义）
+
+- 基线只在两种情况推进：① 回退 ProRes **且 `encodeWithVideoToolbox` 返回 true**（帧真正投递进 VT）→ `seedBaseline(本帧)`；② 一帧裸块的**全部分片**成功入队 `sendQueue` → `commitBaseline()`。
+- 分片被 `closed`/`sendByteCap` 拒绝、inFlight 排空超时、encode 丢弃 → 基线原地不动，下一帧 diff 自动重发漏掉的脏块。
+- `.ringBusy` 下不用 `commitBaseline()`（`diff()` 在抢槽阶段返回，`pendingPB` 停在旧帧，commit 会把旧帧刷进 prevTex 与客户端错位）。
+- 客户端 `RawTileBlitUploader.apply` 失败 → 失败帧及后续帧 requeue + 完成回调泵重试，绝不静默丢块。
+
+## 2. 实测数据
+
+### gputest（4K 3840×2160，IOSurface BGRA，n=20 均值/中位，含 `waitUntilCompleted` 全程）
+
+| 场景 | 耗时 | 校验 |
+|---|---|---|
+| 全同帧 `.noChange` | 1.99 / 1.84 ms | 20/20 noChange |
+| 1% 脏区（20 块） | **1.44 / 1.32 ms** | 1 片 327,764 B，逐字节一致 |
+| 10%（204 块） | **1.42 / 1.36 ms** | 1 片 3,343,156 B，逐字节一致 |
+| 35%（714 块） | **1.12 / 1.12 ms** | 3 片 [4,178,944, 4,178,944, 3,343,156]，逐字节一致 |
+| 45%（918 块）→ `.overflow` | 1.51 ms（单次） | dirtyCount=918 精确 |
+| 4 槽占满第 5 次 → `.ringBusy` | 0.0003 ms | 非阻塞；释放后恢复 |
+
+线程组形状（4K@35% 中位）：16×16 线程 × 每线程 4×4 像素 = **0.73 ms** vs 8×8 × 8×8 = 2.17 ms，两者载荷逐字节一致 → 默认 16×16。P2 修复（单次 `curTex.read`）后 35% 档由 ~0.95 降至 1.12 ms 区间的波动内无退化（同轮 1.12/1.12）。
+
+### 真实回环会话（127.0.0.1，1920×1080，本机双进程）
+
+- 服务端：`stats captured=74 encoded=2 sent=51 dropped=1 key=2 ... rawTiles=314 sent/1905 dropped/4.0Mbps proresFallback=2 gpu-raw`
+- 客户端：`decoder ready 1920x1080 codec=gpuRawTile` → `tiles=314 applied`（GPU 产出的线格式载荷被真实客户端全量校验通过）
+- `rawTilesDropped=1905` 是启动期 ProRes 在途时 50ms 排空窗超时的正常丢块 + 基线保持 + 后续重发（防漏块不变量在真实时序下的行为证据）。
+
+### 回归
+
+- `swift build -c release`：0 错误；新增/修改文件零新增 warning。
+- `./scripts/test.sh`：**382 tests, 0 failures**（1 skip 为既有 `AudioRouteChangeTests` 环境开关；新增 RawTileCodecTests 12 + GpuDirtyTileDifferTests 11 + RawTileRendererTests 7 + GpuRawServerTests 8）。
+- `selftest`（gpuRawTile/rawTileFrame 7 项 PASS）、`cryptotest` PASS、`gputest` PASS。
+- T1 反向验证：`validate` 尾随字节检查临时改 `>=` → selftest/XCTest 精准变红，还原后全绿。
+- T5 反向验证：临时还原修复前基线推进逻辑 → `testRingBusyFallbackSeedsBaselineToCurrentFrame` / `testOverflowEncodeDroppedHoldsBaseline` / `testAnchorRefusedWhenEncodeNotDelivered` 全部变红（错误信息与审计描述一一对应），还原后全绿。
+- 5s 冒烟 `server --codec gpu-raw --seconds 5`：建屏、监听、干净退出、无残留进程。注意：内置虚拟屏创建需 ~35s，`--seconds` 只约束监听窗口，短冒烟跑不到客户端接入属预期（回环 e2e 用 80s 窗口覆盖了完整会话）。
+
+## 3. 二轮 AUDIT 处置记录
+
+| 级别 | 问题 | 处置 |
+|---|---|---|
+| P1 | ringBusy/overflow 回退 ProRes 时基线推进存在错帧/丢帧双漏洞 | `encodeWithVideoToolbox` 返回投递结果做门禁；回退改 `seedBaseline(本帧)`；+3 回归用例（含反向验证） |
+| P1 | `drawHybrid` 忽略 `apply` 失败 → 静默丢块永久残影 | 失败即 requeue 当前+剩余帧并置 `redrawOnComplete`；+1 故障注入用例（`testForceStagingFailure` 仅测试缝） |
+| P2 | shader 同一像素 4 次 `curTex.read` | 单次 read 后按分量打包；gputest 复测无退化、逐字节一致 |
+
+## 4. 已知边界 / 未验证
+
+- 仅 M5 Pro 单机实测；双机雷雳桥 60fps 长跑未做（建议 10 分钟冒烟 + 夜间窗口）。
+- GUI `--render` 的 `submitRawTiles` 窗口级渲染未验证（测试红线禁 MTKView/NSWindow；排序按 Metal「编码器按编码顺序执行」契约 + 离屏纹理逐像素往返覆盖）。
+- Intel/独显 Mac 的 `.managed` 回读路径仅单测覆盖；CI（GitHub macOS runner 虚拟 GPU）上 ProRes 走软编，gputest/GpuDirtyTileDifferTests 依赖 Metal compute 可用。
+- T2 设计取舍：不满 255 块的尾段在 CPU 侧一次 `memmove` 压紧（满段零成本）；`RawTileCoord: Equatable → Hashable`（T2 测试需 Set 比对坐标）。
+- gpu-raw 保持 opt-in；默认 codec 未动（`Prefs.swift` 不在范围）。

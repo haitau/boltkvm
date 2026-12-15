@@ -71,7 +71,17 @@ final class VideoDecoder {
     private var hybridActive = false
     private var hybridWidth = 0
     private var hybridHeight = 0
-    private var tilesApplied = 0
+    /// Patches/blocks handed to the renderer since the last report; internal
+    /// (not private) so tests can pin the accept path without a Renderer.
+    var tilesApplied = 0
+    /// T3 gpu-raw: 与 `hybridActive` 平行的独立开关（LZ4 tileFrame 的门禁不
+    /// 受它影响）。rawTileFrame 只在协商了 `VideoCodec.gpuRawTile` 的会话放
+    /// 行；`rawTileWidth/Height` 记录该 format 包的流尺寸，供
+    /// `RawTileCodec.validate` 校验坐标与块数（非 gpu-raw 的 configure 路径
+    /// 把这三个值关掉，hybrid444/hybridProRes 行为不变）。
+    private var rawTileActive = false
+    private var rawTileWidth = 0
+    private var rawTileHeight = 0
     /// Wired by SessionPump to send the `requestKeyframe` command to the server.
     var onRequestKeyframe: (() -> Void)?
     /// Debug-only (R-2, 2026-12-04): when set, every Nth frame is dropped
@@ -117,7 +127,7 @@ final class VideoDecoder {
                           userInfo: [NSLocalizedDescriptionKey: "bad stream size \(f.width)x\(f.height)"])
         }
         lock.lock()
-        needsKeyframes = f.codec == .hevc || f.codec == .hybrid444
+        needsKeyframes = f.codec.videoSubCodecIsHEVC
         keyframeRequests = KeyframeRequestPolicy()
         lock.unlock()
         var fmt: CMFormatDescription?
@@ -126,6 +136,7 @@ final class VideoDecoder {
             format = fmt
             lock.lock()
             hybridActive = false
+            rawTileActive = false
             lock.unlock()
             renderer?.clearHybridStream()
         } else if f.codec == .hybrid444 {
@@ -139,13 +150,34 @@ final class VideoDecoder {
             hybridActive = true
             hybridWidth = f.width
             hybridHeight = f.height
+            rawTileActive = false
             lock.unlock()
             renderer?.setHybridStream(width: f.width, height: f.height)
         } else {
+            // ProRes 422 / hybridProRes / gpuRawTile all ride the ProRes 422
+            // video sub-codec (`videoSubCodecIsProRes`), so the VT setup below
+            // is shared. gpuRawTile (T3) additionally arms rawTileFrame and
+            // reuses the same persistent baseTexture via setHybridStream, so
+            // raw blits and fallback ProRes frames land in one target.
+            let isHybridProRes = f.codec == .hybridProRes
+            let isGpuRawTile = f.codec.usesGpuRawTiles
             lock.lock()
-            hybridActive = false
+            hybridActive = isHybridProRes
+            rawTileActive = isGpuRawTile
+            if isHybridProRes {
+                hybridWidth = f.width
+                hybridHeight = f.height
+            }
+            if isGpuRawTile {
+                rawTileWidth = f.width
+                rawTileHeight = f.height
+            }
             lock.unlock()
-            renderer?.clearHybridStream()
+            if isHybridProRes || isGpuRawTile {
+                renderer?.setHybridStream(width: f.width, height: f.height)
+            } else {
+                renderer?.clearHybridStream()
+            }
             let st = CMVideoFormatDescriptionCreate(
                 allocator: kCFAllocatorDefault,
                 codecType: kCMVideoCodecType_AppleProRes422,
@@ -167,7 +199,7 @@ final class VideoDecoder {
         // ProRes 422 is 10-bit on the wire regardless of the requested colour
         // mode, so decode into 10-bit even for standard: asking for an 8-bit
         // buffer here would throw the extra bits away right after decoding.
-        let pixelFormat: OSType = f.codec == .prores422
+        let pixelFormat: OSType = f.codec.videoSubCodecIsProRes
             ? kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
             : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         let attrs: [CFString: Any] = [
@@ -187,7 +219,7 @@ final class VideoDecoder {
         // later Pro-class chips). Probe with a hardware-required session before
         // the real one so a base-tier Mac learns immediately — in its own log,
         // not as unexplained slowness — that it will be software-decoding.
-        if f.codec == .prores422 {
+        if f.codec.videoSubCodecIsProRes {
             var probeSession: VTDecompressionSession?
             var probeSpec: [CFString: Any] = spec
             probeSpec[kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder] = true
@@ -286,6 +318,35 @@ final class VideoDecoder {
         }
         lock.lock(); tilesApplied += patches.count; lock.unlock()
         renderer.submitTiles(patches, captureLocalMicros: Self.applyClockOffset(ptsMicros, offset: offset))
+    }
+
+    /// T3: `PacketType.rawTileFrame` dispatch (gpuRawTile sessions only). The
+    /// same fail-closed contract as `handleTileFrame`: a raw frame that
+    /// arrives before a gpuRawTile format packet — or on any other negotiated
+    /// codec — never reaches the renderer, because without that format packet
+    /// there is no stream size to validate tile coords against (a forged or
+    /// out-of-band tile would otherwise be able to write anywhere in
+    /// baseTexture). Malformed payloads count as `dropped` exactly like a
+    /// failed LZ4 decode.
+    func handleRawTileFrame(payload: Data, ptsMicros: Int64) {
+        lock.lock()
+        let active = rawTileActive
+        let w = rawTileWidth
+        let h = rawTileHeight
+        lock.unlock()
+        guard active else { return }
+        // Same unlocked offset read as handleTileFrame — no locking change here.
+        let offset = serverToLocalOffsetMicros
+        // Fail-closed: any length/coord/size mismatch rejects the WHOLE frame
+        // (no partial tile application — a half-applied frame would leave the
+        // screen torn with no way to know which tiles arrived).
+        guard let frame = RawTileCodec.validate(payload, expectedWidth: w, expectedHeight: h) else {
+            lock.lock(); dropped += 1; lock.unlock()
+            return
+        }
+        lock.lock(); tilesApplied += frame.tileCount; lock.unlock()
+        renderer?.submitRawTiles(frame,
+                                 captureLocalMicros: Self.applyClockOffset(ptsMicros, offset: offset))
     }
 
     /// Drop-path hook: decode queue full or decode failure. For HEVC the

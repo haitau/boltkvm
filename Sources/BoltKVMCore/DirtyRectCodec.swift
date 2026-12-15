@@ -462,6 +462,6 @@ struct DirtyAreaModeStateMachine {
 /// 的 codec 决定是否丢弃 tileFrame。
 enum DirtyRectPathGuard {
     static func tileEmissionAllowed(negotiatedCodec: VideoCodec) -> Bool {
-        negotiatedCodec == .hybrid444
+        negotiatedCodec.usesTiles
     }
 }

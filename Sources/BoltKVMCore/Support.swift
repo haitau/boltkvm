@@ -77,7 +77,7 @@ func usage() -> Never {
     server:
       boltkvm server [--width 3840] [--height 2160] [--port 7474] [--seconds 0]
                      [--virtual-display builtin|external] [--virtual-display-size WxH]
-                     [--bind auto|<ipv4>] [--codec prores|hevc|hybrid] [--key <psk>|--insecure]
+                     [--bind auto|<ipv4>] [--codec prores|hevc|hybrid|hybrid-prores|gpu-raw] [--key <psk>|--insecure]
                      [--transport tcp|quic|auto] [--advertise]
                      #   --bind auto：bridge* 雷雳优先，无桥回退有线以太网 en*（非 Wi-Fi）
                      #   --transport 默认 tcp（与既有部署逐字节一致）；quic 仅 macOS 26+，
@@ -104,6 +104,7 @@ func usage() -> Never {
                      [--display-id N]   # 强制采集指定显示器（调试用）
       boltkvm watchdog [--once] [--install] [--uninstall] [--interval 5]
       boltkvm selftest
+      boltkvm gputest         # GPU 脏块差分器实测（4K IOSurface BGRA，真实 Metal）
       boltkvm pattern <png> [seconds]
     """)
     exit(2)

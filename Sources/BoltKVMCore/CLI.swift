@@ -89,6 +89,19 @@ public enum CLI {
         }
     }
 
+    /// `--codec` 名称解码。未知值落回 hevc（历史行为：旧三元链把一切非
+    /// prores/hybrid 名都当 hevc）。抽成纯函数供 GpuRawServerTests 钉住
+    /// gpu-raw 解析；gpu-raw 保持 opt-in，默认值不在这层决定。
+    static func parseCodecName(_ raw: String) -> VideoCodec {
+        switch raw {
+        case "prores": return .prores422
+        case "hybrid": return .hybrid444
+        case "hybrid-prores": return .hybridProRes
+        case "gpu-raw": return .gpuRawTile
+        default: return .hevc
+        }
+    }
+
     /// Fired on the main queue right after the builtin virtual display has
     /// been created. The app entry point uses it to start its NSApplication
     /// event loop only after the display's HiDPI negotiation has finished.
@@ -205,7 +218,7 @@ public enum CLI {
         let seconds = Double(argInt(args, "--seconds", 0))
         let dump = argValue(args, "--dump", "")
         let codecName = argValue(args, "--codec", "prores")
-        let codec: VideoCodec = codecName == "prores" ? .prores422 : (codecName == "hybrid" ? .hybrid444 : .hevc)
+        let codec = parseCodecName(codecName)
         let bindSpec = argValue(args, "--bind", "auto")
         // T10：传输选择。默认 tcp（与既有部署逐字节一致，双端实测完成前
         // QUIC 不做默认）；quic 仅 macOS 26+；auto = QUIC 可用才与 TCP 并存。

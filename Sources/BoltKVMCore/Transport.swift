@@ -38,7 +38,7 @@ enum StreamClass: UInt8, CaseIterable, Equatable {
     /// 它触发的 bulk 传输后面。
     static func streamClass(for type: PacketType) -> StreamClass {
         switch type {
-        case .format, .frame, .tileFrame: return .video
+        case .format, .frame, .tileFrame, .rawTileFrame: return .video
         case .audio: return .audio
         case .clipboard, .fileTransfer: return .bulk
         case .heartbeat, .timeSync, .input, .command, .authChallenge, .authResponse,

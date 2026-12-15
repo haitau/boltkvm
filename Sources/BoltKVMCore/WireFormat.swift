@@ -114,6 +114,21 @@ enum PacketType: UInt8 {
     /// stream class on QUIC: the request is a handful of bytes and must not
     /// queue behind the very bulk transfer the paste is asking for.
     case clipboardRequest = 19
+    /// GPU-diffed raw BGRA tile update (gpu-raw). Payload layout is pinned in
+    /// `RawTileLayout` (RawTileCodec.swift): tileSize(UInt16, fixed 64) +
+    /// tileCount(UInt16) + tileCount × {tx,ty} (UInt16 each) + tileCount ×
+    /// 16384 bytes of uncompressed BGRA (fixed 64×64×4 per tile, row width
+    /// 256). No compression on purpose: the tiles come straight off the GPU
+    /// diff of two captured frames and ride the wire as-is.
+    ///
+    /// Compatibility contract (same as tileFrame, appended, never renumbered):
+    /// a server emits rawTileFrame ONLY on a session negotiated as
+    /// `VideoCodec.gpuRawTile` via the format packet's codec field. An old
+    /// peer decodes the type as `.unknown`, skips the length-prefixed payload
+    /// and keeps working, so hevc/prores/hybrid sessions never see type 20 on
+    /// their wire. Rides the video stream class with format/frame so the
+    /// ProRes fallback frame and the tiles it replaces stay strictly ordered.
+    case rawTileFrame = 20
 }
 
 /// Colour pipeline. `.standard` is what every session used before this existed:
@@ -310,6 +325,26 @@ enum VideoCodec: UInt32 {
     /// negotiated unless the operator explicitly runs hybrid — the hevc/
     /// prores422 wire behaviour is unchanged byte for byte.
     case hybrid444 = 3
+    /// Thunderbolt-oriented hybrid 4:4:4: lossless dirty-rect tiles (~1-3 ms)
+    /// for typing/small updates paired with intra-frame ProRes 422 (~8 ms,
+    /// zero HEVC pipeline/IDR stall) for full-screen motion.
+    case hybridProRes = 4
+    /// GPU raw tiles: a Metal compute pass diffs the current capture against
+    /// the last acknowledged frame in 64×64 BGRA tiles (`PacketType.rawTileFrame`,
+    /// uncompressed, ~0.5-1 ms at 4K) and ships only the changed ones; when the
+    /// dirty area exceeds the tile budget the session falls back to a ProRes
+    /// 422 intra frame, which is why `videoSubCodecIsProRes` includes it.
+    /// Negotiation is the format packet's codec field: a client that decodes
+    /// `gpuRawTile` must configure for mixed rawTileFrame+frame traffic; a
+    /// client that predates the value rejects the whole format packet, and the
+    /// mode is opt-in only (`--codec gpu-raw`), so existing sessions are
+    /// unaffected byte for byte.
+    case gpuRawTile = 5
+
+    var usesTiles: Bool { self == .hybrid444 || self == .hybridProRes }
+    var usesGpuRawTiles: Bool { self == .gpuRawTile }
+    var videoSubCodecIsProRes: Bool { self == .prores422 || self == .hybridProRes || self == .gpuRawTile }
+    var videoSubCodecIsHEVC: Bool { self == .hevc || self == .hybrid444 }
 }
 
 struct StreamFormat {

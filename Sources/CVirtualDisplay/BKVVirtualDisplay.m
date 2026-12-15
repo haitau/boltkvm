@@ -142,12 +142,21 @@ static CGVirtualDisplayDescriptor *BKVDescriptor(NSString *name, int w, int h,
     return desc;
 }
 
+static double BKVRequestedRefreshRate(void) {
+    const char *env = getenv("BOLTKVM_VIRTUAL_DISPLAY_HZ");
+    if (!env || !env[0]) return 60.0;
+    double hz = strtod(env, NULL);
+    if (hz < 60.0 || hz > 240.0) return 60.0;
+    return hz;
+}
+
 static CGVirtualDisplay *BKVMakeDisplay(NSString *name, int w, int h, BOOL hiDPI,
                                         NSString *identity, BKVVirtualDisplay *owner) {
     BKVBoundDisplay *bound = nil;
     CGVirtualDisplayDescriptor *desc = BKVDescriptor(name, w, h, hiDPI, identity, owner, &bound);
     CGVirtualDisplaySettings *settings = [[CGVirtualDisplaySettings alloc] init];
     settings.hiDPI = hiDPI ? 1 : 0;
+    double refreshRate = BKVRequestedRefreshRate();
     // One mode object per distinct backing size: the requested size first (the
     // system tends to start on the first registered mode), then every preset's
     // 2x and 1:1 backing. Dedupe matters beyond tidiness - 1920x1080's 2x
@@ -163,7 +172,7 @@ static CGVirtualDisplay *BKVMakeDisplay(NSString *name, int w, int h, BOOL hiDPI
         [seen addObject:key];
         [modes addObject:[[CGVirtualDisplayMode alloc] initWithWidth:(unsigned)bw
                                                               height:(unsigned)bh
-                                                         refreshRate:60.0]];
+                                                         refreshRate:refreshRate]];
     };
     if (!hiDPI) {
         // The 1:1 fallback rebuild keeps the pre-T5 minimal bank: macOS 27
@@ -173,7 +182,7 @@ static CGVirtualDisplay *BKVMakeDisplay(NSString *name, int w, int h, BOOL hiDPI
         // the proportions of the current request.
         settings.modes = @[[[CGVirtualDisplayMode alloc] initWithWidth:(unsigned)w
                                                                 height:(unsigned)h
-                                                           refreshRate:60.0]];
+                                                           refreshRate:refreshRate]];
     } else {
         addMode(w * 2, h * 2);
         addMode(w, h);

@@ -63,3 +63,4 @@
 | 2026-12-11 | [quic-video-lag-triage](2026-12-11-quic-video-lag-triage.md) | 远程全屏卡顿归因 | QUIC 视频面丢帧 8.6%→17.6%（近期主因）+ 6K ProRes encLat 零余量（结构性）；mini CPU/热无关、内存次要；TCP+hybrid 处置后打字 P50 ~3 ms |
 | 2026-12-11 | [v0.20.3-release](2026-12-11-v0.20.3-release.md) | v0.20.3 发布记录（剪贴板大条目修复版） | Offer totalBytes 改声明 bundle 编码字节数；单方向升级即可修复该方向粘贴；双端大文本 E2E 双向 MD5 一致；同日落地 TCP + hybrid 运行基线 |
 | 2026-12-14 | [v0.20.4-release](2026-12-14-v0.20.4-release.md) | v0.20.4 发布记录（全屏胶囊触发区域收窄版） | 触发带收窄为居中胶囊同宽；顶边两端不再误弹/不拦截远端菜单栏点击；344 tests 全绿；用户实机手感确认；双端部署 |
+| 2026-12-15 | [gpu-raw-tile](2026-12-15-gpu-raw-tile.md) | gpu-raw：GPU 裸块直传（Metal diff + `rawTileFrame` + 客户端 Blit） | 4K diff+打包 1.1–1.6 ms（M5 Pro 实测）；382 tests 全绿 + gputest/selftest/cryptotest/回环 e2e；二轮 AUDIT 2×P1+1×P2 已修复并反向验证；未提交（等确认） |

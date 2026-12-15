@@ -53,6 +53,124 @@ struct ViewParams {
     var scale: SIMD2<Float>
 }
 
+/// gpu-raw（T3）：`PacketType.rawTileFrame` 裸块的 GPU 上传器。
+///
+/// 为什么必须走 GPU blit 而不是 `baseTexture.replace(region:)`：与 ProRes
+/// 回退整帧同帧到达时，CPU replace 立即写进纹理，而同一 command buffer 里
+/// 稍后才执行的整帧渲染 pass 会把它整张盖掉——hybrid LZ4 路因此被迫拆两帧
+/// 串行（`HybridPassOrder.videoThenPatches`）。GPU blit 则是一个普通编码
+/// 器：在同一 command buffer 里排在视频 pass 之后、呈屏 pass 之前编码，
+/// GPU 按编码顺序执行，裸块严格落在整帧之上、compositor 采样之前，单帧
+/// 完成，无需串行拆帧。
+///
+/// staging 池：`.storageModeShared` 的 `MTLBuffer`，CPU memcpy 写入、GPU
+/// blit 读出。取用发生在 draw() 的主线程，归还发生在 command buffer 的
+/// 完成回调（GPU 线程），空闲集合必须加锁；`inFlight=2` 意味着同一时刻
+/// 最多 2 个 command buffer（也就 2 个 staging）在飞，归还前复用会覆写
+/// 仍在执行的 blit 的源数据。独立于 Renderer（自带锁）是为了让单测可以
+/// 不经 MTKView/NSWindow 直接驱动本类型（2026-12-07 panic 红线）。
+final class RawTileBlitUploader {
+    private let device: MTLDevice
+    /// 供调用方/单测造 command buffer；生产路径 Renderer 传自己的队列。
+    let queue: MTLCommandQueue
+    private let poolLock = NSLock()
+    private var freeUploads: [MTLBuffer] = []
+    private var loggedAllocFailure = false
+    /// 故障注入缝（仅测试用，生产恒 false）：置 true 后 acquire 恒失败，
+    /// 驱动 T5(P1) 的 apply 返回 false 回归用例。
+    var testForceStagingFailure = false
+
+    init(device: MTLDevice, queue: MTLCommandQueue) {
+        self.device = device
+        self.queue = queue
+    }
+
+    /// 取一个 ≥minBytes 的空闲 staging；没有可复用的就按需扩容（起步即
+    /// 单个满分片 255×16384 字节，常规单帧提交不再增长）。
+    private func acquire(_ minBytes: Int) -> MTLBuffer? {
+        if testForceStagingFailure { return nil }
+        poolLock.lock()
+        if let idx = freeUploads.firstIndex(where: { $0.length >= minBytes }) {
+            let buf = freeUploads.remove(at: idx)
+            poolLock.unlock()
+            return buf
+        }
+        poolLock.unlock()
+        let length = max(minBytes, RawTileLayout.maxTilesPerChunk * RawTileLayout.tileByteCount)
+        guard let buf = device.makeBuffer(length: length, options: .storageModeShared) else {
+            if !loggedAllocFailure {
+                loggedAllocFailure = true
+                log("render: raw tile staging buffer (\(length) bytes) allocation failed; raw frames dropped")
+            }
+            return nil
+        }
+        return buf
+    }
+
+    /// 归还进空闲池（command buffer 完成回调，GPU 线程）。空闲集合超过 3
+    /// 个只留最大的 3 个：在飞 staging 至多 2 个（inFlight=2），批量尖峰
+    /// 长出来的内存随尖峰退去还给系统。
+    private func recycle(_ buf: MTLBuffer) {
+        poolLock.lock()
+        freeUploads.append(buf)
+        if freeUploads.count > 3 {
+            freeUploads.sort { $0.length > $1.length }
+            freeUploads.removeLast(freeUploads.count - 3)
+        }
+        poolLock.unlock()
+    }
+
+    /// 把一个校验过的裸块帧编排进 `cmd`：CPU memcpy 把各块 16384 字节连续
+    /// 写入 staging（本路径唯一一次 CPU 拷贝），然后逐块 blit 进 `base`。
+    /// 必须在视频 pass 的渲染编码器 `endEncoding()` 之后、呈屏编码器之前
+    /// 调用——编码顺序即 GPU 执行顺序。每块的拷贝范围由
+    /// `RawTileCodec.clampedTileSize`（按 base 纹理实际宽高）裁剪，边缘块
+    /// 只拷有效区域，绝不越界写。返回 false 表示本帧无法编排（staging
+    /// 分配或 blit 编码器创建失败），调用方按丢帧处理。
+    func apply(frame: RawTileFrameView, to base: MTLTexture, cmd: MTLCommandBuffer) -> Bool {
+        guard frame.tileCount > 0 else { return true }
+        guard let upload = acquire(frame.tileCount * RawTileLayout.tileByteCount) else { return false }
+        // 整块照抄（含边缘块的 0 填充）：blit 的 sourceBytesPerImage 固定
+        // 16384、sourceSize 用 clamped 尺寸，越界区根本不会被拷进纹理。
+        let staging = upload.contents()
+        for i in 0..<frame.tileCount {
+            frame.withTilePixels(i) { raw in
+                guard let src = raw.baseAddress else { return }
+                memcpy(staging.advanced(by: i * RawTileLayout.tileByteCount), src, raw.count)
+            }
+        }
+        guard let blit = cmd.makeBlitCommandEncoder() else {
+            recycle(upload)   // 尚无 GPU 工作引用它，立即可复用
+            return false
+        }
+        for (i, coord) in frame.coords.enumerated() {
+            // validate 已按流尺寸拒过越界坐标；这里以纹理尺寸再裁一次是
+            // 纵深防御（纹理与流尺寸不一致时也不越界）。
+            let clamp = RawTileCodec.clampedTileSize(tx: coord.tx, ty: coord.ty,
+                                                     width: base.width, height: base.height)
+            guard clamp.width > 0, clamp.height > 0 else { continue }
+            blit.copy(from: upload,
+                      sourceOffset: i * RawTileLayout.tileByteCount,
+                      sourceBytesPerRow: RawTileLayout.tileRowBytes,
+                      sourceBytesPerImage: RawTileLayout.tileByteCount,
+                      sourceSize: MTLSize(width: clamp.width, height: clamp.height, depth: 1),
+                      to: base,
+                      destinationSlice: 0,
+                      destinationLevel: 0,
+                      destinationOrigin: MTLOrigin(x: coord.tx * RawTileLayout.tileSize,
+                                                   y: coord.ty * RawTileLayout.tileSize,
+                                                   z: 0))
+        }
+        blit.endEncoding()
+        // 归还挂在完成回调上：GPU 还在读它的时候（最多 inFlight=2 个在飞
+        // command buffer），下一个 draw 绝不能复写同一块 staging。
+        cmd.addCompletedHandler { [weak self, upload] _ in
+            self?.recycle(upload)
+        }
+        return true
+    }
+}
+
 final class Renderer: NSObject, MTKViewDelegate {
     let view: MTKView
     private let device: MTLDevice
@@ -88,6 +206,13 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var baseHeight = 0
     private var pendingTiles: [TilePatch] = []
     private var pendingTileMicros: Int64 = 0
+    /// T3 gpu-raw：与 `pendingTiles` 完全隔离的裸块队列（协商 codec 互斥，
+    /// 两条队列不会同时非空；hybrid444/hybridProRes 路径不读不写这里）。
+    /// 元素是零拷贝载荷视图，draw() 时才 memcpy 进 staging buffer。
+    private var pendingRawTiles: [RawTileFrameView] = []
+    private var pendingRawTileMicros: Int64 = 0
+    /// T3 gpu-raw：GPU blit 上传器（staging 池 + 逐块 blit）。
+    private let rawUploader: RawTileBlitUploader
 
     /// Creates (or recreates) the persistent texture for a hybrid444 session.
     /// Wired by VideoDecoder.configure when the format packet says hybrid.
@@ -95,6 +220,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard width > 0, height > 0, width <= 16384, height <= 16384 else { return }
         lock.lock()
         if baseTexture != nil, baseWidth == width, baseHeight == height {
+            // Same size: the existing texture (and anything queued for it) is
+            // still valid; a repeated format packet must not disrupt it.
             lock.unlock()
             return
         }
@@ -115,6 +242,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         baseTextureManaged = desc.storageMode == .managed
         pendingTiles.removeAll(keepingCapacity: true)
         pendingTileMicros = 0
+        // 新纹理内容未知：旧裸块不得落屏（gpu-raw 与 hybrid 共用本入口）。
+        pendingRawTiles.removeAll(keepingCapacity: true)
+        pendingRawTileMicros = 0
         lock.unlock()
         log("render: hybrid persistent texture \(width)x\(height) bgra8Unorm storage=\(desc.storageMode == .managed ? "managed" : "shared")")
     }
@@ -129,6 +259,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         baseTextureManaged = false
         pendingTiles.removeAll(keepingCapacity: true)
         pendingTileMicros = 0
+        // 纹理没了：gpu-raw 裸块也无处可落，一并清掉。
+        pendingRawTiles.removeAll(keepingCapacity: true)
+        pendingRawTileMicros = 0
         lock.unlock()
     }
 
@@ -145,6 +278,22 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard schedule else { return }
         scheduleDraw()
     }
+
+    /// T3 gpu-raw：把一个校验过的 rawTileFrame 视图排队并泵一次 draw。跑在
+    /// 包循环线程；像素在 draw() 的主线程里 memcpy 进 staging 再 blit。与
+    /// `submitTiles`（hybrid444/hybridProRes 的 LZ4 路径）完全隔离：协商
+    /// codec 互斥，两条队列不会同时非空，排序判定也互不读取对方的采集戳。
+    func submitRawTiles(_ frame: RawTileFrameView, captureLocalMicros: Int64) {
+        lock.lock()
+        pendingRawTiles.append(frame)
+        if captureLocalMicros > pendingRawTileMicros { pendingRawTileMicros = captureLocalMicros }
+        let schedule = !useDisplayLink && !drawScheduled
+        if schedule { drawScheduled = true }
+        lock.unlock()
+        guard schedule else { return }
+        scheduleDraw()
+    }
+
     /// GPU time per presented frame (submit → command buffer completion), in ms.
     private var drawTimes: [Double] = []
     private let useDisplayLink: Bool
@@ -180,6 +329,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         winStart = DispatchTime.now().uptimeNanoseconds
         guard let q = device.makeCommandQueue() else { throw NSError(domain: "render", code: 1) }
         queue = q
+        rawUploader = RawTileBlitUploader(device: device, queue: q)
         view = MTKView(frame: .zero, device: device)
         view.colorPixelFormat = .bgra8Unorm
         view.framebufferOnly = true
@@ -363,6 +513,21 @@ final class Renderer: NSObject, MTKViewDelegate {
         lock.unlock()
     }
 
+    /// Puts a popped raw-tile batch back at the head of `pendingRawTiles`
+    /// under the lock (same contract as `requeueTiles`): the draw() early
+    /// exits for a busy permit or a missing drawable must not lose blocks —
+    /// a dropped raw batch leaves that region stale until the same tile is
+    /// sent again. Never called for the stale-batch drop (`.videoOnly`),
+    /// which is deliberate: a newer full frame has already replaced the
+    /// picture.
+    private func requeueRawTiles(_ frames: [RawTileFrameView], rawMicros: Int64) {
+        guard !frames.isEmpty else { return }
+        lock.lock()
+        pendingRawTiles = frames + pendingRawTiles
+        pendingRawTileMicros = max(pendingRawTileMicros, rawMicros)
+        lock.unlock()
+    }
+
     /// Completion-handler hook: pumps the redraw that a busy-`inFlight` draw
     /// deferred. Runs on the command buffer's completion thread; scheduleDraw
     /// hops to main from there.
@@ -381,11 +546,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         pendingTiles = []
         let tileMicros = pendingTileMicros
         pendingTileMicros = 0
-        guard pb != nil || !tiles.isEmpty else { lock.unlock(); return }
+        let rawFrames = pendingRawTiles
+        pendingRawTiles = []
+        let rawMicros = pendingRawTileMicros
+        pendingRawTileMicros = 0
+        guard pb != nil || !tiles.isEmpty || !rawFrames.isEmpty else { lock.unlock(); return }
         // A video frame and tile patches can be pending together; the video
         // frame is the later picture, so it wins the latency accounting (the
         // hybrid pass order below makes the same call for the pixels).
-        let captureMicros = pb != nil ? latestCaptureMicros : tileMicros
+        let captureMicros = pb != nil ? latestCaptureMicros : (tiles.isEmpty ? rawMicros : tileMicros)
         // Clear on read: a tiles-only draw must not charge the previous video
         // frame's decode time to this batch's presentGap/submitWait metrics.
         let decodedMicros = pendingDecodedMicros
@@ -403,6 +572,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             // dropped patch batch would leave that region of `baseTexture`
             // stale until the same tile is decoded again.
             requeueTiles(tiles, tileMicros: tileMicros)
+            requeueRawTiles(rawFrames, rawMicros: rawMicros)
             lock.lock(); redrawOnComplete = true; lock.unlock()
             return
         }
@@ -413,17 +583,21 @@ final class Renderer: NSObject, MTKViewDelegate {
             inFlight.signal()
             // The permit is back on the table, so a direct reschedule is safe
             // here (draw() re-runs only after this call returns to main).
-            if !tiles.isEmpty {
+            if !tiles.isEmpty || !rawFrames.isEmpty {
                 requeueTiles(tiles, tileMicros: tileMicros)
+                requeueRawTiles(rawFrames, rawMicros: rawMicros)
                 scheduleDraw()
             }
             return
         }
 
         // T9 hybrid: patches + video frames land in the persistent texture,
-        // then it is presented. The pre-T9 path below is untouched.
+        // then it is presented. The pre-T9 path below is untouched. T3
+        // gpu-raw rides the same texture through GPU blit (see drawHybrid).
         if let base {
-            drawHybrid(base: base, tiles: tiles, pb: pb, view: view, cmd: cmd,
+            drawHybrid(base: base, tiles: tiles, pb: pb,
+                       rawFrames: rawFrames, rawMicros: rawMicros,
+                       view: view, cmd: cmd,
                        drawable: drawable, captureMicros: captureMicros,
                        tileMicros: tileMicros, decodedMicros: decodedMicros,
                        drawStartedMicros: drawStartedMicros)
@@ -549,12 +723,53 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
     }
 
-    /// T9 hybrid draw, passes selected by `hybridPassOrder`: 1) lossless tile
-    /// patches CPU-replace into the persistent texture (patches-only draws),
-    /// 2) the latest decoded video frame is rendered into the same texture
-    /// (YCbCr→BGRA offscreen pass), 3) the texture is presented. Both
-    /// sub-modes feed one target, so a state-machine switch is seamless.
+    /// Which passes a gpu-raw draw runs — the GPU-blit sibling of
+    /// `hybridPassOrder`, decided from the same pair of capture timestamps
+    /// (server wall clock at capture; `nil` = that path has no frame in this
+    /// draw). Pure; pinned by RawTileRendererTests.
+    enum HybridRawPassOrder: Equatable {
+        /// A ProRes fallback frame and raw tiles are both pending and the
+        /// tiles are not older than the frame: ONE command buffer runs the
+        /// video pass (YCbCr→BGRA into baseTexture), then — after that
+        /// encoder ends — the raw-tile blit, then the present pass. GPU
+        /// executes a command buffer's encoders in encoding order, so the
+        /// blit lands on top of the frame and reaches the screen in the same
+        /// present. This is the whole point of the GPU blit: the CPU replace
+        /// used by `hybridPassOrder` cannot order against an encoded pass and
+        /// has to split over two frames (`.videoThenPatches`).
+        case videoThenRawBlit
+        /// The ProRes frame is strictly newer than every pending raw tile (the
+        /// dirty area blew the tile budget and the server fell back to a full
+        /// frame): the full-screen pass semantically replaces the picture, so
+        /// the stale tiles are dropped, not requeued.
+        case videoOnly
+        /// Raw tiles only this draw: blit + present.
+        case rawBlitOnly
+    }
+
+    static func hybridRawPassOrder(captureMicros: Int64?, rawMicros: Int64?) -> HybridRawPassOrder {
+        switch (captureMicros, rawMicros) {
+        case (let c?, let t?):
+            // Equal timestamps still count the tiles as "not older": the blit
+            // is encoded after the video pass, so applying both in one buffer
+            // is exactly right (no requeue dance needed).
+            return t >= c ? .videoThenRawBlit : .videoOnly
+        case (_?, nil):
+            return .videoOnly
+        case (nil, _):
+            return .rawBlitOnly
+        }
+    }
+
+    /// T9 hybrid draw, passes selected by `hybridPassOrder` / `hybridRawPassOrder`:
+    /// 1) lossless tile patches CPU-replace into the persistent texture
+    /// (patches-only draws), 2) the latest decoded video frame is rendered into
+    /// the same texture (YCbCr→BGRA offscreen pass), 2.5) pending gpu-raw frames
+    /// are GPU-blitted on top of it (T3; same command buffer, after the video
+    /// encoder ends, before the present encoder), 3) the texture is presented.
+    /// Both sub-modes feed one target, so a state-machine switch is seamless.
     private func drawHybrid(base: MTLTexture, tiles: [TilePatch], pb: CVPixelBuffer?,
+                            rawFrames: [RawTileFrameView], rawMicros: Int64,
                             view: MTKView, cmd: MTLCommandBuffer, drawable: any MTLDrawable,
                             captureMicros: Int64, tileMicros: Int64,
                             decodedMicros: Int64, drawStartedMicros: Int64) {
@@ -633,6 +848,32 @@ final class Renderer: NSObject, MTKViewDelegate {
                 }
             } else {
                 log("render: hybrid non-planar pixel buffer \(CVPixelBufferGetPixelFormatType(pb)) skipped")
+            }
+        }
+        // 2.5 gpu-raw 裸块（T3）：GPU blit 排在视频 pass 编码器之后、呈屏
+        // 编码器之前。同一 command buffer 的编码器按编码顺序在 GPU 上执行，
+        // 裸块因此严格叠在同一帧的 ProRes 整帧之上、compositor 采样之前——
+        // 单帧完成。这就是 GPU blit 相对 CPU replace 的关键优势：CPU replace
+        // 立即落进纹理、会被后执行的整帧 pass 整张盖掉，只能像
+        // `videoThenPatches` 那样拆两帧串行。
+        if !rawFrames.isEmpty {
+            switch Self.hybridRawPassOrder(captureMicros: pb != nil ? captureMicros : nil,
+                                           rawMicros: rawMicros) {
+            case .videoOnly:
+                break   // 回退整帧严格更新：旧裸块语义上已被覆盖，直接丢弃
+            case .videoThenRawBlit, .rawBlitOnly:
+                for (idx, frame) in rawFrames.enumerated() {
+                    guard rawUploader.apply(frame: frame, to: base, cmd: cmd) else {
+                        // T5(P1)：staging 分配/编码器创建失败时绝不静默丢块。
+                        // rawFrames 已从 pendingRawTiles 弹出，不还回去就是
+                        // baseTexture 对应区域的永久残影；把本帧及后续未应用
+                        // 帧放回队列头（已应用帧已编进本 command buffer，不受
+                        // 影响），置 redrawOnComplete 让完成回调泵一次重试。
+                        requeueRawTiles(Array(rawFrames[idx...]), rawMicros: rawMicros)
+                        lock.lock(); redrawOnComplete = true; lock.unlock()
+                        break
+                    }
+                }
             }
         }
         // 3. Present the persistent texture at the stream's aspect ratio.

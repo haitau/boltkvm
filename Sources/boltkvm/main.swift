@@ -24,6 +24,8 @@ struct BoltKVM {
             await CLI.runInputProbe(args)
         case "cryptotest":
             CLI.runCryptoTest()
+        case "gputest":
+            CLI.runGpuTest(args)
         case "displays":
             CLI.runDisplays()
         case "pattern":

@@ -323,6 +323,252 @@ extension CLI {
         exit(failures == 0 ? 0 : 1)
     }
 
+    /// `boltkvm gputest`：在真实 Metal 设备上实测 `GpuDirtyTileDiffer`（4K
+    /// IOSurface BGRA8 像素 buffer；不创建 MTKView/NSWindow）。覆盖基线
+    /// noChange、1%/10%/35% 脏区耗时与逐字节往返、45% overflow、4 槽占满后
+    /// ringBusy 非阻塞、commitBaseline 语义。全过打印 `gputest PASS` 并 exit(0)。
+    public static func runGpuTest(_ args: [String]) {
+        _ = args
+        let width = 3840
+        let height = 2160
+        let rounds = 20
+        let warmups = 3
+        var failures = 0
+        var packedBytes = 0
+        func check(_ ok: Bool, _ name: String) {
+            print("\(ok ? "PASS" : "FAIL") \(name)")
+            if !ok { failures += 1 }
+        }
+        func medianMs(_ samples: [UInt64]) -> Double {
+            let sorted = samples.sorted()
+            return Double(sorted[sorted.count / 2]) / 1e6
+        }
+        func meanMs(_ samples: [UInt64]) -> Double {
+            Double(samples.reduce(0, +)) / Double(samples.count) / 1e6
+        }
+
+        let totalTiles = RawTileLayout.maxTiles(forWidth: width, height: height)
+        let maxRawTiles = GpuRawBudget.maxRawTiles(width: width, height: height, pct: GpuRawBudget.pct())
+        print("gputest device=\(GpuDirtyTileDiffer.metalDeviceName) stream=\(width)x\(height)"
+              + " totalTiles=\(totalTiles) maxRawTiles=\(maxRawTiles) pct=\(GpuRawBudget.pct())"
+              + " threads=\(GpuDiffThreadgroupShape.t16x16.label)"
+              + " timing=diff+makeChunkPayloads wall-clock incl. waitUntilCompleted, mean/median of \(rounds)")
+
+        guard let differ = GpuDirtyTileDiffer(width: width, height: height),
+              let base = GpuRawTileTestSupport.makeBGRAByteBuffer(width: width, height: height),
+              let frame = GpuRawTileTestSupport.makeBGRAByteBuffer(width: width, height: height) else {
+            print("FAIL Metal differ / IOSurface BGRA CVPixelBuffer init")
+            print("gputest FAILED (1)")
+            exit(1)
+        }
+        GpuRawTileTestSupport.fillPattern(base, seed: 1)
+        GpuRawTileTestSupport.copyPixels(from: base, to: frame)
+
+        // 1) 基线 seed + 全同帧 → .noChange。
+        let seedT0 = DispatchTime.now().uptimeNanoseconds
+        let seeded = differ.seedBaseline(pixelBuffer: base)
+        let seedMs = Double(DispatchTime.now().uptimeNanoseconds - seedT0) / 1e6
+        check(seeded, String(format: "seedBaseline 4K IOSurface BGRA (%.3fms)", seedMs))
+        var sameSamples: [UInt64] = []
+        var sameOK = true
+        for _ in 0..<rounds {
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            let r = differ.diff(pixelBuffer: base)
+            let dt = DispatchTime.now().uptimeNanoseconds - t0
+            if case .noChange = r {
+                sameSamples.append(dt)
+            } else {
+                sameOK = false
+                break
+            }
+        }
+        check(sameOK && sameSamples.count == rounds,
+              String(format: "identical frame -> .noChange (%.3fms mean / %.3fms median)",
+                     meanMs(sameSamples), medianMs(sameSamples)))
+
+        // 2) 1% / 10% / 35% 脏区：逐字节往返 + 耗时。
+        struct Tier { let pct: Int; let tiles: Int }
+        let tiers = [Tier(pct: 1, tiles: totalTiles / 100),
+                     Tier(pct: 10, tiles: totalTiles / 10),
+                     Tier(pct: 35, tiles: maxRawTiles)]
+        for (i, tier) in tiers.enumerated() {
+            GpuRawTileTestSupport.copyPixels(from: base, to: frame)
+            let coords = GpuRawTileTestSupport.selectTiles(width: width, height: height,
+                                                           count: tier.tiles, seed: UInt32(100 + i))
+            GpuRawTileTestSupport.dirtyTiles(frame, tiles: coords, seed: UInt32(200 + i))
+
+            var verifyError: String?
+            var chunkSummary = ""
+            let verifyT0 = DispatchTime.now().uptimeNanoseconds
+            if case .tiles(let lease, let count, let w, let h) = differ.diff(pixelBuffer: frame) {
+                let payloads = lease.makeChunkPayloads()
+                verifyError = GpuRawTileTestSupport.verifyPayloads(payloads, expectedCoords: Set(coords),
+                                                                   source: frame, width: w, height: h)
+                if count != tier.tiles {
+                    verifyError = "tileCount \(count) != \(tier.tiles)"
+                }
+                for p in payloads where p.count > RawTileLayout.maxChunkBytes {
+                    verifyError = "chunk \(p.count) bytes > maxChunkBytes \(RawTileLayout.maxChunkBytes)"
+                }
+                packedBytes += payloads.reduce(0) { $0 + $1.count }
+                chunkSummary = "chunks=[" + payloads.map { "\($0.count)" }.joined(separator: ",") + "]"
+            } else {
+                verifyError = "expected .tiles"
+            }
+            let verifyMs = Double(DispatchTime.now().uptimeNanoseconds - verifyT0) / 1e6
+            check(verifyError == nil,
+                  "4K \(tier.pct)% dirty (\(tier.tiles) tiles) roundtrip exact, \(chunkSummary)"
+                  + String(format: " verify=%.1fms", verifyMs))
+            if let err = verifyError { print("gputest detail: \(err)") }
+
+            var samples: [UInt64] = []
+            var timedOK = true
+            for iter in 0..<(warmups + rounds) {
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                let r = differ.diff(pixelBuffer: frame)
+                let sink: Int
+                switch r {
+                case .tiles(let lease, let count, _, _):
+                    let sizes = lease.makeChunkPayloads().map { $0.count }
+                    sink = sizes.reduce(0, +) + count
+                default:
+                    sink = 0
+                    timedOK = false
+                }
+                let dt = DispatchTime.now().uptimeNanoseconds - t0
+                packedBytes &+= sink
+                if iter >= warmups { samples.append(dt) }
+            }
+            if samples.isEmpty { samples = [0] }
+            check(timedOK, "4K \(tier.pct)% dirty timed loop stayed in .tiles")
+            print(String(format: "gputest: 4K %d%% dirty diff+pack %.3fms mean / %.3fms median (n=%d)",
+                         tier.pct, meanMs(samples), medianMs(samples), samples.count))
+        }
+
+        // 3) 45% 脏区 → .overflow，dirtyCount 必须精确。
+        let overflowTiles = Int(Double(totalTiles) * 0.45)
+        GpuRawTileTestSupport.copyPixels(from: base, to: frame)
+        let overCoords = GpuRawTileTestSupport.selectTiles(width: width, height: height,
+                                                           count: overflowTiles, seed: 300)
+        GpuRawTileTestSupport.dirtyTiles(frame, tiles: overCoords, seed: 301)
+        let overflowT0 = DispatchTime.now().uptimeNanoseconds
+        let overResult = differ.diff(pixelBuffer: frame)
+        let overflowMs = Double(DispatchTime.now().uptimeNanoseconds - overflowT0) / 1e6
+        if case .overflow(let dirtyCount) = overResult {
+            check(dirtyCount == overflowTiles,
+                  String(format: "45%% dirty (%d tiles) -> .overflow dirtyCount=%d (%.3fms)",
+                         overflowTiles, dirtyCount, overflowMs))
+        } else {
+            check(false, "45% dirty -> .overflow (got \(overResult))")
+        }
+
+        // 4) 4 槽占满 → 第 5 次 .ringBusy 且非阻塞；释放后恢复。
+        GpuRawTileTestSupport.copyPixels(from: base, to: frame)
+        let busyCoords = GpuRawTileTestSupport.selectTiles(width: width, height: height, count: 20, seed: 400)
+        GpuRawTileTestSupport.dirtyTiles(frame, tiles: busyCoords, seed: 401)
+        var held: [GpuRingLease] = []
+        for _ in 0..<GpuRawRingLayout.slotCount {
+            if case .tiles(let lease, _, _, _) = differ.diff(pixelBuffer: frame) {
+                held.append(lease)
+            }
+        }
+        check(held.count == GpuRawRingLayout.slotCount,
+              "occupied all \(GpuRawRingLayout.slotCount) ring slots with live leases")
+        let busyT0 = DispatchTime.now().uptimeNanoseconds
+        let busyResult = differ.diff(pixelBuffer: frame)
+        let busyMs = Double(DispatchTime.now().uptimeNanoseconds - busyT0) / 1e6
+        var busyOK = false
+        if case .ringBusy = busyResult { busyOK = true }
+        check(busyOK, "5th diff with 4 slots held -> .ringBusy")
+        check(busyMs < 10, String(format: "ringBusy non-blocking: %.4fms (<10ms)", busyMs))
+        held.removeAll()
+        var recovered = false
+        if case .tiles(_, let count, _, _) = differ.diff(pixelBuffer: frame) { recovered = count == 20 }
+        check(recovered, "diff recovers after all leases released (20 tiles again)")
+
+        // 5) commitBaseline 语义：不 commit 同内容仍脏；commit 后 noChange。
+        var firstCount = -1
+        var secondCount = -1
+        if case .tiles(_, let count, _, _) = differ.diff(pixelBuffer: frame) { firstCount = count }
+        if case .tiles(_, let count, _, _) = differ.diff(pixelBuffer: frame) { secondCount = count }
+        check(firstCount == 20 && secondCount == 20,
+              "without commitBaseline same frame still reports 20 dirty tiles each diff")
+        differ.commitBaseline()
+        var committedClean = false
+        if case .noChange = differ.diff(pixelBuffer: frame) { committedClean = true }
+        check(committedClean, "commitBaseline -> identical frame .noChange")
+        let postCoords = GpuRawTileTestSupport.selectTiles(width: width, height: height, count: 30, seed: 500)
+        GpuRawTileTestSupport.dirtyTiles(frame, tiles: postCoords, seed: 501)
+        var postError: String?
+        if case .tiles(let lease, let count, let w, let h) = differ.diff(pixelBuffer: frame) {
+            if count != 30 { postError = "tileCount \(count) != 30" }
+            postError = postError ?? GpuRawTileTestSupport.verifyPayloads(
+                lease.makeChunkPayloads(), expectedCoords: Set(postCoords), source: frame, width: w, height: h)
+        } else {
+            postError = "expected .tiles after commit"
+        }
+        check(postError == nil, "post-commit new changes -> exactly 30 dirty tiles, pixels exact")
+        if let err = postError { print("gputest detail: \(err)") }
+
+        // 6) 线程组形状实测（8×8×8px vs 16×16×4px），并交叉验证结果一致。
+        // 形状实测取"接近预算上限的全脏帧"（714 块）：像素拷贝工作量最大，
+        // 线程组形状差异最明显；10% 档耗时几乎全由整帧判脏扫描决定。
+        let shapeCoords = GpuRawTileTestSupport.selectTiles(width: width, height: height,
+                                                            count: maxRawTiles, seed: 600)
+        var shapeTiming: [String: Double] = [:]
+        var shapeSignature: [String: String] = [:]
+        var shapeError: String?
+        for shape in [GpuDiffThreadgroupShape.t8x8, GpuDiffThreadgroupShape.t16x16] {
+            guard let d = GpuDirtyTileDiffer(width: width, height: height,
+                                             maxDirtyPct: GpuRawBudget.pct(), threadgroupShape: shape) else {
+                shapeError = "\(shape.label) init failed"
+                break
+            }
+            GpuRawTileTestSupport.copyPixels(from: base, to: frame)
+            GpuRawTileTestSupport.dirtyTiles(frame, tiles: shapeCoords, seed: 601)
+            guard d.seedBaseline(pixelBuffer: base) else { shapeError = "\(shape.label) seed failed"; break }
+            var samples: [UInt64] = []
+            var signature = ""
+            for iter in 0..<(warmups + rounds) {
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                let r = d.diff(pixelBuffer: frame)
+                let dt = DispatchTime.now().uptimeNanoseconds - t0
+                if case .tiles(let lease, let count, _, _) = r {
+                    if iter == 0 {
+                        let payloads = lease.makeChunkPayloads()
+                        signature = "\(count):" + payloads.map { "\($0.count)" }.joined(separator: ",")
+                    }
+                } else {
+                    shapeError = "\(shape.label) unexpected \(r)"
+                    break
+                }
+                if iter >= warmups { samples.append(dt) }
+            }
+            if samples.isEmpty { samples = [0] }
+            shapeTiming[shape.label] = medianMs(samples)
+            shapeSignature[shape.label] = signature
+        }
+        if let err = shapeError {
+            check(false, "threadgroup shape benchmark: \(err)")
+        } else {
+            let a = GpuDiffThreadgroupShape.t8x8.label
+            let b = GpuDiffThreadgroupShape.t16x16.label
+            check(shapeSignature[a] == shapeSignature[b],
+                  "threadgroup shapes produce identical payload layout (\(shapeSignature[a] ?? "-"))")
+            let shapePct = maxRawTiles * 100 / totalTiles
+            print(String(format: "gputest: 4K %d%% dirty (%d tiles) threadgroup %@ %.3fms median / %@ %.3fms median",
+                         shapePct, maxRawTiles, a, shapeTiming[a] ?? 0, b, shapeTiming[b] ?? 0))
+        }
+
+        print("gputest: pack throughput check bytes=\(packedBytes)")
+        if failures == 0 {
+            print("gputest PASS")
+            exit(0)
+        }
+        print("gputest FAILED (\(failures))")
+        exit(1)
+    }
+
     public static func runSelftest() {
         var failures = 0
         func check(_ ok: Bool, _ name: String) {
@@ -346,6 +592,46 @@ extension CLI {
         if let f = StreamFormat.decode(hybrid.encode()) {
             check(f.codec == .hybrid444 && f.parameterSets == sets, "hybrid444 format decode (T9 negotiation)")
         } else { check(false, "hybrid444 format decode") }
+
+        let hybridProRes = StreamFormat(width: 3008, height: 1692, codec: .hybridProRes, parameterSets: [])
+        if let f = StreamFormat.decode(hybridProRes.encode()) {
+            check(f.codec == .hybridProRes && f.parameterSets.isEmpty, "hybridProRes format decode (tiles + ProRes)")
+        } else { check(false, "hybridProRes format decode") }
+
+        let gpuRawFmt = StreamFormat(width: 3840, height: 2160, codec: .gpuRawTile, parameterSets: [])
+        if let f = StreamFormat.decode(gpuRawFmt.encode()) {
+            check(f.codec == .gpuRawTile && f.parameterSets.isEmpty, "gpuRawTile format decode (rawTileFrame negotiation)")
+        } else { check(false, "gpuRawTile format decode") }
+
+        do {
+            // gpu-raw: fail-closed checks on the fixed 64x64 BGRA tile payload.
+            let tileBytes = [UInt8](repeating: 0x5A, count: RawTileLayout.tileByteCount)
+            let good = RawTileCodec.pack([(tx: 0, ty: 0, bgra: tileBytes), (tx: 59, ty: 33, bgra: tileBytes)])
+            check(RawTileCodec.validate(good, expectedWidth: 3840, expectedHeight: 2160)?.tileCount == 2,
+                  "rawTileFrame well-formed payload accepted")
+            var truncated = good
+            truncated.removeLast(3)
+            check(RawTileCodec.validate(truncated, expectedWidth: 3840, expectedHeight: 2160) == nil,
+                  "rawTileFrame truncated payload rejected")
+            var trailing = good
+            trailing.append(0xFF)
+            check(RawTileCodec.validate(trailing, expectedWidth: 3840, expectedHeight: 2160) == nil,
+                  "rawTileFrame trailing garbage rejected")
+            var badTileSize = good
+            badTileSize[badTileSize.startIndex] = 0
+            badTileSize[badTileSize.startIndex + 1] = 32   // tileSize 32
+            check(RawTileCodec.validate(badTileSize, expectedWidth: 3840, expectedHeight: 2160) == nil,
+                  "rawTileFrame wrong tileSize rejected")
+            var outOfBounds = good
+            // Second tile's tx sits at header + coordBytes; 60 is off the grid
+            // (3840/64 = 60 valid columns, indices 0..<60).
+            outOfBounds[outOfBounds.startIndex + RawTileLayout.headerBytes + RawTileLayout.coordBytes] = 0
+            outOfBounds[outOfBounds.startIndex + RawTileLayout.headerBytes + RawTileLayout.coordBytes + 1] = 60
+            check(RawTileCodec.validate(outOfBounds, expectedWidth: 3840, expectedHeight: 2160) == nil,
+                  "rawTileFrame out-of-bounds tile rejected")
+            check(RawTileCodec.validate(Data([0, 64, 0, 0]), expectedWidth: 3840, expectedHeight: 2160) == nil,
+                  "rawTileFrame zero tileCount rejected")
+        }
 
         let payload = Data(repeating: 0xAB, count: 1000)
         let pkt = packet(type: .frame, flags: 1, ptsMicros: 1_234_567_890, payload: payload)
