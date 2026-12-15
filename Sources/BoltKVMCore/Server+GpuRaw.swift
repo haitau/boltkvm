@@ -150,9 +150,16 @@ extension Server {
                 // 分片发完释放时归还环形槽。
                 differ.commitBaseline()
             } else {
-                // 拥塞丢弃：基线不动，下一帧 diff 重发同一批脏块。
-                lock.lock(); rawTilesDropped += tileCount; lock.unlock()
-                log("gpu-raw: send queue congested, tile chunks dropped; baseline held for re-diff")
+                // 拥塞丢弃：不再保留旧基线让后续帧重发累积脏块——6K 真机实测
+                // 这条路径会在拥塞下把流量放大到数 Gbps（4.5M 块 dropped /
+                // 6.3Gbps attempted，脏块集合逐帧累积）。任务书允许的替代：
+                // 置 gpuRawHasBaseline=false，下一帧走整帧 ProRes 锚定（经
+                // T6 投递门禁，被丢弃则不推进）以最小代价重同步。
+                lock.lock()
+                rawTilesDropped += tileCount
+                gpuRawHasBaseline = false
+                lock.unlock()
+                log("gpu-raw: send queue congested, tile chunks dropped; re-anchoring on next frame")
             }
         }
     }

@@ -466,8 +466,14 @@ final class VideoDecoder {
         if firstPacketAt == 0 { firstPacketAt = DispatchTime.now().uptimeNanoseconds }
         let flags = VTDecodeFrameFlags(rawValue: 1) // EnableAsynchronousDecompression
         lock.lock(); inFlight += 1; lock.unlock()
+        // T7：登记在途整帧，直到 handleDecoded 回调 submit 或失败才注销。
+        // 渲染器据此暂缓比该整帧更新的裸块——否则先落的裸块会被迟到整帧
+        // 整幅盖掉且服务端基线已推进不再补发（6K 真机永久残影）。
+        renderer?.videoFrameDecodeStarted(serverPtsMicros: ptsMicros,
+                                          captureLocalMicros: Self.applyClockOffset(ptsMicros, offset: offset))
         let dst = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sbuf, flags: flags, frameRefcon: nil, infoFlagsOut: nil)
         if dst != noErr {
+            renderer?.videoFrameDecodeFinished(serverPtsMicros: ptsMicros)
             lock.lock(); inFlight = max(0, inFlight - 1); dropped += 1; lock.unlock()
             noteFrameLost()
         }
@@ -503,7 +509,12 @@ final class VideoDecoder {
             dropped += 1
             lost = true
         }
+        let serverPtsExact = Int64(CMTimeConvertScale(pts, timescale: 1_000_000,
+                                                      method: .roundHalfAwayFromZero).value)
         lock.unlock()
+        // T7：无论成功还是失败，整帧解码的回调都已到，注销在途登记并放行
+        // 等待中的裸块（成功路径 submit 已把整帧排进本轮 draw）。
+        renderer?.videoFrameDecodeFinished(serverPtsMicros: serverPtsExact)
         if lost { noteFrameLost() }
     }
 

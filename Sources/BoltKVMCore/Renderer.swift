@@ -209,8 +209,14 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// T3 gpu-raw：与 `pendingTiles` 完全隔离的裸块队列（协商 codec 互斥，
     /// 两条队列不会同时非空；hybrid444/hybridProRes 路径不读不写这里）。
     /// 元素是零拷贝载荷视图，draw() 时才 memcpy 进 staging buffer。
-    private var pendingRawTiles: [RawTileFrameView] = []
+    private var pendingRawTiles: [(frame: RawTileFrameView, micros: Int64)] = []
     private var pendingRawTileMicros: Int64 = 0
+    /// T7（2026-12-15 6K 真机残影）：已送进 VideoToolbox、尚未回调落屏的整帧
+    /// 采集时间。迟到的 ProRes 整帧会整幅覆盖 baseTexture——如果更晚的裸块
+    /// 先到了并落屏，就会永久丢失（服务端基线已推进，不会再发）。裸块只有
+    /// 在没有任何更早的整帧还在解码时才允许落屏；落网后由完成回调/失败路径
+    /// 清掉并泵一次 draw。
+    private var pendingVideoDecodes: [(serverPtsMicros: Int64, captureLocalMicros: Int64)] = []
     /// T3 gpu-raw：GPU blit 上传器（staging 池 + 逐块 blit）。
     private let rawUploader: RawTileBlitUploader
 
@@ -245,6 +251,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         // 新纹理内容未知：旧裸块不得落屏（gpu-raw 与 hybrid 共用本入口）。
         pendingRawTiles.removeAll(keepingCapacity: true)
         pendingRawTileMicros = 0
+        pendingVideoDecodes.removeAll(keepingCapacity: true)
         lock.unlock()
         log("render: hybrid persistent texture \(width)x\(height) bgra8Unorm storage=\(desc.storageMode == .managed ? "managed" : "shared")")
     }
@@ -262,7 +269,28 @@ final class Renderer: NSObject, MTKViewDelegate {
         // 纹理没了：gpu-raw 裸块也无处可落，一并清掉。
         pendingRawTiles.removeAll(keepingCapacity: true)
         pendingRawTileMicros = 0
+        pendingVideoDecodes.removeAll(keepingCapacity: true)
         lock.unlock()
+    }
+
+    /// T7：整帧进入 VT 解码队列时登记（VideoDecoder.decode 调用）。键用
+    /// 服务端 pts（与 VT 回调同一值），排序用换算后的本地采集戳。
+    func videoFrameDecodeStarted(serverPtsMicros: Int64, captureLocalMicros: Int64) {
+        lock.lock()
+        pendingVideoDecodes.append((serverPtsMicros: serverPtsMicros,
+                                    captureLocalMicros: captureLocalMicros))
+        lock.unlock()
+    }
+
+    /// T7：整帧解码失败/被丢弃时撤销登记（成功路径由 submit 撤销），并泵
+    /// 一次 draw 把等待中的裸块放行。
+    func videoFrameDecodeFinished(serverPtsMicros: Int64) {
+        lock.lock()
+        pendingVideoDecodes.removeAll { $0.serverPtsMicros == serverPtsMicros }
+        let schedule = !useDisplayLink && !drawScheduled && !pendingRawTiles.isEmpty
+        if schedule { drawScheduled = true }
+        lock.unlock()
+        if schedule { scheduleDraw() }
     }
 
     /// Queue decoded tile patches and pump a draw. Runs on the packet loop
@@ -285,7 +313,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// codec 互斥，两条队列不会同时非空，排序判定也互不读取对方的采集戳。
     func submitRawTiles(_ frame: RawTileFrameView, captureLocalMicros: Int64) {
         lock.lock()
-        pendingRawTiles.append(frame)
+        pendingRawTiles.append((frame: frame, micros: captureLocalMicros))
         if captureLocalMicros > pendingRawTileMicros { pendingRawTileMicros = captureLocalMicros }
         let schedule = !useDisplayLink && !drawScheduled
         if schedule { drawScheduled = true }
@@ -478,6 +506,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     func submit(_ pb: CVPixelBuffer, captureLocalMicros: Int64,
                 decodedLocalMicros: Int64 = 0) {
         lock.lock()
+        pendingVideoDecodes.removeAll { $0.captureLocalMicros == captureLocalMicros }
         latest = pb
         latestCaptureMicros = captureLocalMicros
         pendingDecodedMicros = decodedLocalMicros
@@ -520,11 +549,11 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// sent again. Never called for the stale-batch drop (`.videoOnly`),
     /// which is deliberate: a newer full frame has already replaced the
     /// picture.
-    private func requeueRawTiles(_ frames: [RawTileFrameView], rawMicros: Int64) {
-        guard !frames.isEmpty else { return }
+    private func requeueRawTiles(_ entries: [(frame: RawTileFrameView, micros: Int64)]) {
+        guard !entries.isEmpty else { return }
         lock.lock()
-        pendingRawTiles = frames + pendingRawTiles
-        pendingRawTileMicros = max(pendingRawTileMicros, rawMicros)
+        pendingRawTiles = entries + pendingRawTiles
+        pendingRawTileMicros = max(pendingRawTileMicros, entries.map(\.micros).max() ?? 0)
         lock.unlock()
     }
 
@@ -546,10 +575,21 @@ final class Renderer: NSObject, MTKViewDelegate {
         pendingTiles = []
         let tileMicros = pendingTileMicros
         pendingTileMicros = 0
-        let rawFrames = pendingRawTiles
-        pendingRawTiles = []
-        let rawMicros = pendingRawTileMicros
-        pendingRawTileMicros = 0
+        // T7（2026-12-15 6K 真机残影）：整帧 ProRes 会整幅覆盖 baseTexture。
+        // 若整帧还在 VT 解码途中，比它新的裸块已先落屏，迟到的整帧就把裸块
+        // 盖掉，而服务端基线已推进不会再补发——永久残影/混帧。因此：
+        //  - 存在比裸块更新的在途整帧（frame.micros > raw.micros）→ 裸块已
+        //    过时，整帧将覆盖，直接丢弃（与 videoOnly 同义）；
+        //  - 否则若存在更旧的/同帧在途整帧（<= raw.micros）→ 裸块需等该整帧
+        //    落屏后随同一 buffer 的 videoThenRawBlit 落屏，留在队列；
+        //  - 无在途整帧 → 立即落屏。
+        let pendingVideo = pendingVideoDecodes.map(\.captureLocalMicros)
+        let partition = Self.partitionRawTiles(pendingRawTiles, pendingVideoMicros: pendingVideo)
+        pendingRawTiles = partition.held
+        let rawEntries = partition.ready
+        let rawFrames = rawEntries.map(\.frame)
+        let rawMicros = rawEntries.map(\.micros).max() ?? 0
+        pendingRawTileMicros = pendingRawTiles.map(\.micros).max() ?? 0
         guard pb != nil || !tiles.isEmpty || !rawFrames.isEmpty else { lock.unlock(); return }
         // A video frame and tile patches can be pending together; the video
         // frame is the later picture, so it wins the latency accounting (the
@@ -572,7 +612,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             // dropped patch batch would leave that region of `baseTexture`
             // stale until the same tile is decoded again.
             requeueTiles(tiles, tileMicros: tileMicros)
-            requeueRawTiles(rawFrames, rawMicros: rawMicros)
+            requeueRawTiles(rawEntries)
             lock.lock(); redrawOnComplete = true; lock.unlock()
             return
         }
@@ -585,7 +625,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             // here (draw() re-runs only after this call returns to main).
             if !tiles.isEmpty || !rawFrames.isEmpty {
                 requeueTiles(tiles, tileMicros: tileMicros)
-                requeueRawTiles(rawFrames, rawMicros: rawMicros)
+                requeueRawTiles(rawEntries)
                 scheduleDraw()
             }
             return
@@ -596,7 +636,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         // gpu-raw rides the same texture through GPU blit (see drawHybrid).
         if let base {
             drawHybrid(base: base, tiles: tiles, pb: pb,
-                       rawFrames: rawFrames, rawMicros: rawMicros,
+                       rawEntries: rawEntries, rawMicros: rawMicros,
                        view: view, cmd: cmd,
                        drawable: drawable, captureMicros: captureMicros,
                        tileMicros: tileMicros, decodedMicros: decodedMicros,
@@ -747,6 +787,28 @@ final class Renderer: NSObject, MTKViewDelegate {
         case rawBlitOnly
     }
 
+    /// T7（2026-12-15 6K 真机残影）纯函数：按在途整帧（VT 解码中，尚未落屏）
+    /// 的采集时间划分待落屏裸块批次：
+    ///  - 存在比裸块更新的在途整帧（v > raw）→ 裸块已被更新整帧覆盖，丢弃；
+    ///  - 存在更旧或同刻的在途整帧（v <= raw）→ 裸块等待该整帧落屏后按
+    ///    videoThenRawBlit 顺序叠加，留在 held；
+    ///  - 无在途整帧 → 立即可落屏（ready）。
+    static func partitionRawTiles(
+        _ entries: [(frame: RawTileFrameView, micros: Int64)],
+        pendingVideoMicros: [Int64]
+    ) -> (ready: [(frame: RawTileFrameView, micros: Int64)],
+          held: [(frame: RawTileFrameView, micros: Int64)]) {
+        guard !pendingVideoMicros.isEmpty else { return (entries, []) }
+        var ready: [(frame: RawTileFrameView, micros: Int64)] = []
+        var held: [(frame: RawTileFrameView, micros: Int64)] = []
+        for e in entries {
+            if pendingVideoMicros.contains(where: { $0 > e.micros }) { continue }
+            if pendingVideoMicros.contains(where: { $0 <= e.micros }) { held.append(e) }
+            else { ready.append(e) }
+        }
+        return (ready, held)
+    }
+
     static func hybridRawPassOrder(captureMicros: Int64?, rawMicros: Int64?) -> HybridRawPassOrder {
         switch (captureMicros, rawMicros) {
         case (let c?, let t?):
@@ -769,7 +831,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// encoder ends, before the present encoder), 3) the texture is presented.
     /// Both sub-modes feed one target, so a state-machine switch is seamless.
     private func drawHybrid(base: MTLTexture, tiles: [TilePatch], pb: CVPixelBuffer?,
-                            rawFrames: [RawTileFrameView], rawMicros: Int64,
+                            rawEntries: [(frame: RawTileFrameView, micros: Int64)], rawMicros: Int64,
                             view: MTKView, cmd: MTLCommandBuffer, drawable: any MTLDrawable,
                             captureMicros: Int64, tileMicros: Int64,
                             decodedMicros: Int64, drawStartedMicros: Int64) {
@@ -856,20 +918,20 @@ final class Renderer: NSObject, MTKViewDelegate {
         // 单帧完成。这就是 GPU blit 相对 CPU replace 的关键优势：CPU replace
         // 立即落进纹理、会被后执行的整帧 pass 整张盖掉，只能像
         // `videoThenPatches` 那样拆两帧串行。
-        if !rawFrames.isEmpty {
-            switch Self.hybridRawPassOrder(captureMicros: pb != nil ? captureMicros : nil,
-                                           rawMicros: rawMicros) {
+        if !rawEntries.isEmpty {
+            let rawOrder = Self.hybridRawPassOrder(captureMicros: pb != nil ? captureMicros : nil,
+                                                   rawMicros: rawEntries.map(\.micros).max() ?? rawMicros)
+            switch rawOrder {
             case .videoOnly:
                 break   // 回退整帧严格更新：旧裸块语义上已被覆盖，直接丢弃
             case .videoThenRawBlit, .rawBlitOnly:
-                for (idx, frame) in rawFrames.enumerated() {
-                    guard rawUploader.apply(frame: frame, to: base, cmd: cmd) else {
+                for (idx, entry) in rawEntries.enumerated() {
+                    guard rawUploader.apply(frame: entry.frame, to: base, cmd: cmd) else {
                         // T5(P1)：staging 分配/编码器创建失败时绝不静默丢块。
-                        // rawFrames 已从 pendingRawTiles 弹出，不还回去就是
-                        // baseTexture 对应区域的永久残影；把本帧及后续未应用
-                        // 帧放回队列头（已应用帧已编进本 command buffer，不受
-                        // 影响），置 redrawOnComplete 让完成回调泵一次重试。
-                        requeueRawTiles(Array(rawFrames[idx...]), rawMicros: rawMicros)
+                        // 把本帧及后续未应用帧放回队列头（已应用帧已编进本
+                        // command buffer，不受影响），置 redrawOnComplete 让
+                        // 完成回调泵一次重试。
+                        requeueRawTiles(Array(rawEntries[idx...]))
                         lock.lock(); redrawOnComplete = true; lock.unlock()
                         break
                     }

@@ -206,6 +206,46 @@ final class RawTileRendererTests: XCTestCase {
                        .videoOnly)
     }
 
+    /// T7（2026-12-15 6K 真机残影）：在途整帧（VT 解码中）对裸块批次的划分。
+    /// 更新整帧在途 → 过期裸块丢弃；更旧/同帧在途 → 裸块等待随整帧一起落屏；
+    /// 没有在途整帧 → 立即可落屏。
+    func testPartitionRawTilesBehindPendingVideo() throws {
+        func view(_ seed: UInt8) throws -> RawTileFrameView {
+            try XCTUnwrap(RawTileCodec.validate(
+                RawTileCodec.pack([(tx: 0, ty: 0,
+                                    bgra: tilePixels(tx: 0, ty: 0, width: 1920, height: 1080,
+                                                     seed: seed))]),
+                expectedWidth: 1920, expectedHeight: 1080))
+        }
+        let v50 = try view(0x50), v100 = try view(0x60), v150 = try view(0x70)
+        let entries: [(frame: RawTileFrameView, micros: Int64)] = [
+            (frame: v50, micros: 50), (frame: v100, micros: 100), (frame: v150, micros: 150),
+        ]
+
+        // 无在途整帧：全部立即可落屏。
+        let none = Renderer.partitionRawTiles(entries, pendingVideoMicros: [])
+        XCTAssertEqual(none.ready.map(\.micros), [50, 100, 150])
+        XCTAssertTrue(none.held.isEmpty)
+
+        // 在途整帧 100：50 过期丢弃；100 同帧与 150 更新裸块都要等整帧落屏。
+        let p1 = Renderer.partitionRawTiles(entries, pendingVideoMicros: [100])
+        XCTAssertTrue(p1.ready.isEmpty)
+        XCTAssertEqual(p1.held.map(\.micros), [100, 150])
+
+        // 在途整帧 200（比所有裸块都新）：全批过期丢弃。
+        let p2 = Renderer.partitionRawTiles(entries, pendingVideoMicros: [200])
+        XCTAssertTrue(p2.ready.isEmpty && p2.held.isEmpty)
+
+        // 多帧在途：最晚的在途整帧 200 把 50/100/150 全部判过期。
+        let p3 = Renderer.partitionRawTiles(entries, pendingVideoMicros: [100, 200])
+        XCTAssertTrue(p3.ready.isEmpty && p3.held.isEmpty)
+
+        // 更旧整帧 50 在途：50 同帧与 100/150 更新裸块等待随整帧落屏。
+        let p4 = Renderer.partitionRawTiles(entries, pendingVideoMicros: [50])
+        XCTAssertTrue(p4.ready.isEmpty)
+        XCTAssertEqual(p4.held.map(\.micros), [50, 100, 150])
+    }
+
     // MARK: - 真实 Metal 设备上的 blit 往返
 
     private func makeBaseTexture(_ device: MTLDevice, width: Int, height: Int) throws -> MTLTexture {

@@ -76,3 +76,14 @@
 验证：`swift build -c release` 0 错误；`./scripts/test.sh` **384 tests 0 failures**（1 skip 既有环境开关）；selftest/cryptotest/gputest 全 PASS（4K 1%/10%/35% diff+pack 0.92/0.82/0.73 ms 均值）。
 
 使用期结论（供后续决策）：6K 桌面持续动画（Chrome/WorkBuddy 等）时 raw 裸块无压缩，即使脏区仅 ~10% 也会产生 ~数百 MB/s 流量，远超可用带宽；gpu-raw 适合打字/小更新等低动态场景，高动态应回退 ProRes（`BOLTKVM_GPU_RAW_MAX_PCT` 调低可更早回退，或直接用 `--codec hybrid`）。上述修复只解决永久混帧，不改变裸块带宽性质。
+
+## 6. 第二轮真机残影修复（T7，2026-12-15 晚）
+
+T6 部署后 6K 真机复测仍见整屏白色块/旧内容残留（用户截图）。日志显示新会话 `rawTiles=2.88M sent / 4.50M dropped`、`dropped=0`、`proresFallback=7`、尝试流量 ~6.3 Gbps：整帧不再被丢，但裸块在持续拥塞下被整批丢弃，同时暴露两个新根因：
+
+1. **客户端解码时序竞态（永久残影）**：ProRes 回退整帧经 VT 异步解码；期间到达的更新裸块先落进 baseTexture，迟到的整帧随后整幅覆盖它们。服务端基线已推进，这些裸块不会再补发 → 永久白块。修复：`Renderer` 增加在途整帧登记（`videoFrameDecodeStarted/Finished`，Client.decode 在 VT 提交前登记、handleDecoded 注销）；draw 用纯函数 `partitionRawTiles` 划分裸块：比在途整帧更新的整帧在途 → 裸块等待随整帧同 buffer `videoThenRawBlit` 落屏；被更新整帧覆盖 → 丢弃；无在途整帧 → 立即落屏。
+2. **拥塞下基线保留导致流量放大**：丢分片后保留旧基线让下一帧重发累积脏块，在 6K 高动态下脏块集合逐帧累积 → 数 Gbps 尝试流量。按任务书允许的替代改为：分片被丢弃时置 `gpuRawHasBaseline=false`，下一帧整帧 ProRes 锚定重同步（经 T6 投递门禁；丢弃则继续重试），不再重发累积脏块。
+
+验证：`swift build -c release` 0 错误；`./scripts/test.sh` **385 tests 0 failures**（1 skip 既有环境开关）；selftest/cryptotest/gputest 全 PASS；新增 `testPartitionRawTilesBehindPendingVideo` 与 `testCongestionDropReanchorsNextFrame`。部署 build 428 到 mini/pro（签名未变，TCC 保留）。
+
+使用期结论不变：6K 桌面持续动画（本机桌面背景/应用渲染）下 raw 裸块无压缩，即使 1% 脏区、60fps 也是数百 Mbps；gpu-raw 适合低动态场景。高动态建议 `--codec hybrid`（LZ4 压缩脏块 + HEVC）或调低 `BOLTKVM_GPU_RAW_MAX_PCT` 使大动态更早回退 ProRes。

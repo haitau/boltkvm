@@ -247,19 +247,21 @@ final class GpuRawServerTests: XCTestCase {
         XCTAssertFalse(feedLeft, "noChange 帧的 feedTimes 条目必须被清理")
     }
 
-    /// 防漏块不变量：拥塞把分片全数拒之门外时基线绝不推进——下一帧同内容
-    /// diff 会对旧基线重新检出同一批脏块并重发成功。
-    func testCongestionDropHoldsBaselineForReDiff() throws {
+    /// 防漏块不变量（T7 调整）：拥塞丢分片后不再保留旧基线重发累积脏块
+    /// （会在拥塞下放大流量），而是清基线 → 下一帧整帧 ProRes 锚定重同步；
+    /// 锚定经投递门禁成功后，再恢复正常裸块路径。
+    func testCongestionDropReanchorsNextFrame() throws {
         guard MTLCreateSystemDefaultDevice() != nil else {
             return XCTFail("本用例需要真实 Metal 设备")
         }
         let stub = StubCollectTransport()
-        let server = Server(width: 3840, height: 2160, codec: .gpuRawTile,
+        let server = Server(width: 1920, height: 1080, codec: .gpuRawTile,
                             connection: stub, dumpPath: nil)
         let session = try installProResEncoder(on: server)
         defer { VTCompressionSessionInvalidate(session) }
-        let f1 = try XCTUnwrap(makeFrame(width: 3840, height: 2160, fill: 0x33))
+        let f1 = try XCTUnwrap(makeFrame(width: 1920, height: 1080, fill: 0x33))
         try anchor(server: server, frame: f1, pts: 1)
+        XCTAssertTrue(waitForFrameCount(stub, count: 1), "锚定帧上线")
 
         let f2 = try XCTUnwrap(copyFrame(f1))
         paintTile(f2, tx: 5, ty: 7, value: 0xBB)
@@ -272,20 +274,31 @@ final class GpuRawServerTests: XCTestCase {
         XCTAssertGreaterThan(server.rawTilesDropped, 0, "拥塞下分片必须计入 dropped")
         XCTAssertEqual(stub.rawTileFrameCount(), 0, "拥塞帧不得发出任何 rawTileFrame")
         XCTAssertEqual(server.rawTilesSent, 0)
+        XCTAssertFalse(server.gpuRawHasBaseline, "拥塞丢分片后必须清基线以触发下一帧锚定")
 
-        // 释放拥塞后，同内容下一帧：基线没推进 → 必须再次检出并成功发出。
+        // 释放拥塞后，同内容下一帧：走整帧 ProRes 锚定（不是重发脏块）。
         server.lock.lock()
         server.queuedBytes = 0
         server.lock.unlock()
         let f3 = try XCTUnwrap(copyFrame(f2))
         server.handleGpuRawFrame(pb: f3, pts: CMTime(value: 3, timescale: 600))
-        XCTAssertTrue(waitFor(rawTileFrames: stub, count: 1),
-                      "基线未推进时同一批脏块必须被重新检出并发送")
+        XCTAssertTrue(server.gpuRawHasBaseline, "锚定投递成功后才置回基线就绪")
+        XCTAssertTrue(waitForFrameCount(stub, count: 2), "下一帧必须发出 ProRes 整帧锚定")
+        XCTAssertEqual(stub.rawTileFrameCount(), 0, "锚定帧不发裸块")
+
+        // 锚定后同内容下一帧 noChange；再变一块仍有裸块恢复。
+        let f4 = try XCTUnwrap(copyFrame(f3))
+        server.handleGpuRawFrame(pb: f4, pts: CMTime(value: 4, timescale: 600))
+        XCTAssertEqual(stub.rawTileFrameCount(), 0, "同内容帧 noChange")
+        let f5 = try XCTUnwrap(copyFrame(f3))
+        paintTile(f5, tx: 7, ty: 8, value: 0xCC)
+        server.handleGpuRawFrame(pb: f5, pts: CMTime(value: 5, timescale: 600))
+        XCTAssertTrue(waitFor(rawTileFrames: stub, count: 1), "锚定后裸块路径恢复")
         guard let (header, payload) = stub.rawTileFrames().first else {
             return XCTFail("没有收到 rawTileFrame")
         }
         XCTAssertEqual(header.type, .rawTileFrame)
-        XCTAssertNotNil(RawTileCodec.validate(payload, expectedWidth: 3840, expectedHeight: 2160),
+        XCTAssertNotNil(RawTileCodec.validate(payload, expectedWidth: 1920, expectedHeight: 1080),
                         "发出的分片必须能过 RawTileCodec.validate")
     }
 
