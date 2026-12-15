@@ -634,8 +634,15 @@ final class Server: NSObject, SCStreamOutput {
         }
         let shouldDump = dumpPath != nil && !dumped && captured == 30
         if shouldDump { dumped = true }
+        // gpu-raw: the periodic stats line rides the ProRes encode callback
+        // (`encoded % 120`), which a quiet gpu-raw session barely reaches —
+        // `encoded` only counts anchor/fallback frames. Pump it off the
+        // capture cadence too, or the rawTiles counters stay invisible
+        // until session end (observed 2026-12-15 dual-machine run).
+        let shouldReport = codec.usesGpuRawTiles && captured % 240 == 0
         lock.unlock()
         if shouldDump { dumpFrame(pb) }
+        if shouldReport { reportLine() }
 
         // gpu-raw: GPU diff against the acknowledged baseline decides raw
         // tiles vs ProRes fallback (Server+GpuRaw.swift). Hybrid sessions
