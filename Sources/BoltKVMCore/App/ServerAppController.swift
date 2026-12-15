@@ -492,8 +492,13 @@ final class ServerAppController: NSObject, NSMenuDelegate {
                     "--port", String(port),
                     "--virtual-display", "builtin",
                     "--virtual-display-size", displaySize]
-        if codec == "hevc" { args += ["--codec", "hevc"] }
-        if codec == "hybrid" { args += ["--codec", "hybrid"] }
+        // Codec pass-through. "prores" stays flagless (the CLI default — argv
+        // compatible with every pre-hybrid build); every explicitly selected
+        // codec must reach the helper, including the opt-in T9/T-gpu-raw modes
+        // (`server.codec` has no panel picker; UserDefaults is the switch).
+        if codec == "hevc" || codec == "hybrid" || codec == "hybrid-prores" || codec == "gpu-raw" {
+            args += ["--codec", codec]
+        }
         if audio { args += ["--audio"] }
         if !clipboard { args += ["--no-clipboard"] }
         if clipboardMaxMB != 512 {

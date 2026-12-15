@@ -861,7 +861,7 @@ final class QUICTransportTests: XCTestCase {
         XCTAssertFalse(base.contains("--audio"))
         XCTAssertFalse(base.contains("--no-clipboard"))
 
-        for codec in ["hevc", "hybrid"] {
+        for codec in ["hevc", "hybrid", "hybrid-prores", "gpu-raw"] {
             let args = ServerAppController.helperArguments(
                 streamWidth: 3840, streamHeight: 2160, port: 7474,
                 codec: codec, audio: true, clipboard: false,
