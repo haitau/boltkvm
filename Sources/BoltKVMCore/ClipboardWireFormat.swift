@@ -25,10 +25,29 @@ enum PromiseFrame {
         let totalBytes: Int64
         let utis: [AdvertisedUTI]
         let inline: [ClipboardBundle.Entry]
+        /// 完整 bundle 的 SHA-256。旧端忽略 Offer 尾部新增字段；旧 Offer 没有该字段时
+        /// 仍回退到元数据指纹。懒拉取内容不能只靠 UTI 去重，否则不同的大条目会碰撞。
+        let contentSHA256: Data?
 
-        /// 防回环指纹：表示与 UTI，不含易变 transferID。
+        init(transferID: UInt32, name: String, totalBytes: Int64,
+             utis: [AdvertisedUTI], inline: [ClipboardBundle.Entry], contentSHA256: Data? = nil) {
+            self.transferID = transferID
+            self.name = name
+            self.totalBytes = totalBytes
+            self.utis = utis
+            self.inline = inline
+            self.contentSHA256 = contentSHA256
+        }
+
+        /// 防回环指纹：优先使用完整内容哈希，不含易变 transferID。
         func contentFingerprint() -> Data {
+            if let contentSHA256, contentSHA256.count == 32 {
+                return Data("BKVM-SHA256".utf8) + contentSHA256
+            }
             var d = Data()
+            // 旧 Offer 没有内容哈希。总字节数至少能区分大多数不同内容；
+            // 新发送端一律携带 SHA-256，不再依赖这种有损回退。
+            d.appendInt64BE(totalBytes)
             d.appendUInt32BE(UInt32(utis.count))
             for uti in utis {
                 d.append(Data(uti.uti.utf8)); d.append(uti.promised ? 1 : 0)
@@ -58,6 +77,9 @@ enum PromiseFrame {
                 d.appendUInt16BE(UInt16(clamping: bytes.count)); d.append(bytes)
                 d.appendUInt32BE(UInt32(clamping: entry.data.count)); d.append(entry.data)
             }
+            // 追加在末尾：旧接收端按原字段解码后忽略尾随字节，新接收端据此
+            // 区分两个「UTI 相同但内容不同」的懒拉取条目。
+            if let contentSHA256, contentSHA256.count == 32 { d.append(contentSHA256) }
             return d
         }
 
@@ -80,7 +102,9 @@ enum PromiseFrame {
                       len <= ClipboardSync.promiseInlineBytes, let payload = r.bytes(Int(len)) else { return nil }
                 inline.append(.init(uti: uti, data: payload))
             }
-            return Offer(transferID: id, name: name, totalBytes: total, utis: utis, inline: inline)
+            let digest = r.bytes(32)
+            return Offer(transferID: id, name: name, totalBytes: total, utis: utis, inline: inline,
+                         contentSHA256: digest)
         }
     }
 

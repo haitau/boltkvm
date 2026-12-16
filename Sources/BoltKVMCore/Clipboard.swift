@@ -70,6 +70,9 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
     }
     private var activeSendID: UInt32?
     var pendingDataPromises: [UInt32: IncomingPromise] = [:]
+    /// 已完成 bundle 的本地缓存：同一剪贴板条目可以反复粘贴，也可逐个物化
+    /// 不同 UTI，不必也无法向只承诺一次的发送端重复拉取。
+    var completedDataPromises: [UInt32: Data] = [:]
     var incomingStreams: [UInt32: IncomingStreamTransfer] = [:]
     /// 对端可能仍来拉取的条目；新复制取代全部旧承诺（粘贴板项已被替换）。
     var promisedItems: [UInt32: PromisedItem] = [:]
@@ -126,6 +129,7 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
                 self.deliver(id: id, &self.dataWaiters, nil as Data?)
             }
             self.promisedItems = [:]
+            self.completedDataPromises = [:]
             self.dataWaiters.values.flatMap { $0 }.forEach { $0.resolve(nil) }; self.dataWaiters = [:]
             self.streamWaiters.values.flatMap { $0 }.forEach { $0.resolve(nil) }; self.streamWaiters = [:]
             self.activeSendID = nil
@@ -312,7 +316,8 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
             transferID: id, name: entries[0].uti,
             totalBytes: Int64(promisedBundle?.count ?? 0),
             utis: entries.map { .init(uti: $0.uti, promised: $0.data.count > Self.promiseInlineBytes) },
-            inline: entries.filter { $0.data.count <= Self.promiseInlineBytes })
+            inline: entries.filter { $0.data.count <= Self.promiseInlineBytes },
+            contentSHA256: Self.contentDigest(bundleBytes))
         do { try conn.send(packet(type: .clipboard, payload: offer.encode())) }
         catch { log("clipboard: offer send failed: \(error)"); return }
         lastSentHash = contentHash
@@ -410,6 +415,7 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
         }
         guard promise.isComplete else { return }
         pendingDataPromises[frame.id] = nil
+        completedDataPromises[frame.id] = promise.buffer
         deliver(id: frame.id, &dataWaiters, promise.buffer)
     }
 

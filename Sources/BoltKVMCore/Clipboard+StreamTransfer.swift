@@ -123,8 +123,12 @@ extension ClipboardSync {
 
     // MARK: - 助手
 
+    static func contentDigest(_ data: Data) -> Data {
+        Data(SHA256.hash(data: data))
+    }
+
     static func hash(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        contentDigest(data).map { String(format: "%02x", $0) }.joined()
     }
 
     static func fileHash(_ url: URL) -> String? {

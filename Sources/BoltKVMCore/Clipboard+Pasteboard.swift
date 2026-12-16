@@ -17,33 +17,46 @@ extension ClipboardSync {
     }
 
     /// 主线程粘贴等待的公共体：注册 waiter、首次发 request（每传输一次），等结果或无进度超时。
-    private func waitFetch<T>(id: UInt32, stallSeconds: Double, request: @escaping (ClipboardSync) -> Void,
+    private func waitFetch<T>(id: UInt32, stallSeconds: Double, request: @escaping (ClipboardSync) -> Bool,
                               register: @escaping (ClipboardSync, Waiter<T>) -> Void) -> T? {
         let waiter = Waiter<T>(stallSeconds: stallSeconds)
         queue.async { [weak self] in
             guard let self, !self.stopped else { waiter.resolve(nil); return }
             if !self.requestedPromises.contains(id) {
                 self.requestedPromises.insert(id)
-                request(self)
-                log("clipboard: requesting transfer \(id) on paste")
+                if request(self) { log("clipboard: requesting transfer \(id) on paste") }
             }
             register(self, waiter)
         }
         let result = waiter.wait()
-        if result == nil { queue.async { [weak self] in self?.requestedPromises.remove(id) } }
+        // 成功与失败都要释放请求闸：失败允许用户重试，成功后的重复粘贴则
+        // 优先命中 completedDataPromises，不再发网络请求。
+        queue.async { [weak self] in self?.requestedPromises.remove(id) }
         return result
     }
 
     /// provider 取 promised 内存条目：10 s 封顶。
     func waitPromiseData(id: UInt32) -> Data? {
         waitFetch(id: id, stallSeconds: Self.dataPasteTimeoutSeconds,
-            request: { s in try? s.conn.send(packet(type: .clipboardRequest,
-                                                    payload: PromiseFrame.encodeRequest(id: id))) },
+            request: { s in
+                // 已成功物化过的条目直接走本地缓存，不向一次性发送端重复请求。
+                guard s.completedDataPromises[id] == nil else { return false }
+                do {
+                    try s.conn.send(packet(type: .clipboardRequest,
+                                           payload: PromiseFrame.encodeRequest(id: id)))
+                    return true
+                } catch { return false }
+            },
             register: { sync, waiter in
                 sync.dataWaiters[id, default: []].append(waiter)
+                if let cached = sync.completedDataPromises[id] {
+                    sync.deliver(id: id, &sync.dataWaiters, cached)
+                    return
+                }
                 // 快链路：结果可能先于本次注册到达，不能滞留 waiter 到超时。
                 if let promise = sync.pendingDataPromises[id], promise.isComplete {
                     sync.pendingDataPromises[id] = nil
+                    sync.completedDataPromises[id] = promise.buffer
                     sync.deliver(id: id, &sync.dataWaiters, promise.buffer)
                 }
             })
@@ -56,7 +69,10 @@ extension ClipboardSync {
                 var request = Data()
                 request.append(FilePhase.request.rawValue)
                 request.appendUInt32BE(id)
-                try? s.conn.send(packet(type: .fileTransfer, payload: request))
+                do {
+                    try s.conn.send(packet(type: .fileTransfer, payload: request))
+                    return true
+                } catch { return false }
             },
             register: { sync, waiter in sync.streamWaiters[id, default: []].append(waiter) })
     }
@@ -138,6 +154,8 @@ extension ClipboardSync {
         pb.writeObjects([item])
         if promised { noteItems(&dataProviderItems, [(ObjectIdentifier(item), offer.transferID)]) }
         finishPeerWrite(pb, hash: hash)
+        // 新复制替换旧粘贴板项，旧缓存不再对外可见，也避免长期累积大 Data。
+        completedDataPromises.removeAll()
         pendingDataPromises[offer.transferID] = IncomingPromise(id: offer.transferID, totalBytes: offer.totalBytes)
         // 同时最多两份待拉取：更旧的粘贴板项已消失，永不会再被请求。
         while pendingDataPromises.count > 2 {

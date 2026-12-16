@@ -788,6 +788,71 @@ final class ClipboardTests: XCTestCase {
         }
     }
 
+    /// 不同的大条目没有 inline 字节可辅助去重，必须凭完整内容哈希依次上线，
+    /// 不能因 UTI 相同而被误删成「重复剪贴板」。
+    func testDistinctOversizedItemsBothReplacePasteboard() throws {
+        let (a, b) = try makeSocketPair()
+        defer { a.close(); b.close() }
+        let sender = ClipboardSync(transport: a, enabled: false)
+        let receiver = ClipboardSync(transport: b, enabled: false)
+        let firstPayload = Data(repeating: 0x41, count: 400 * 1024)
+        let secondPayload = Data(repeating: 0x42, count: 400 * 1024)
+
+        sender.sendItemPromise(entries: [.init(uti: ClipboardSync.pngType, data: firstPayload)], label: "first")
+        let firstFrame = try XCTUnwrap(readFrame(b), "first offer missing")
+        let firstOffer = try XCTUnwrap(PromiseFrame.Offer.decode(firstFrame.1))
+        receiver.handleClipboard(firstFrame.1)
+        receiver.queue.sync {}
+        let firstChangeCount = NSPasteboard.general.changeCount
+
+        sender.sendItemPromise(entries: [.init(uti: ClipboardSync.pngType, data: secondPayload)], label: "second")
+        let secondFrame = try XCTUnwrap(readFrame(b), "second offer missing")
+        let secondOffer = try XCTUnwrap(PromiseFrame.Offer.decode(secondFrame.1))
+        XCTAssertNotEqual(firstOffer.contentSHA256, secondOffer.contentSHA256,
+                          "same-size, same-UTI content must still have distinct digests")
+        XCTAssertNotEqual(firstOffer.contentFingerprint(), secondOffer.contentFingerprint())
+        receiver.handleClipboard(secondFrame.1)
+        receiver.queue.sync {}
+        XCTAssertGreaterThan(NSPasteboard.general.changeCount, firstChangeCount,
+                             "the second, different large item must replace the first one")
+    }
+
+    /// 已完成 Promise 必须保留本地缓存：同一条目反复粘贴、或逐项物化不同 UTI，
+    /// 都不能卡在一次性 requestedPromises / fulfilled 状态上。
+    func testCompletedPromiseCanBePastedRepeatedlyWithoutAnotherRequest() throws {
+        let (a, b) = try makeSocketPair()
+        defer { a.close(); b.close() }
+        let receiver = ClipboardSync(transport: a, enabled: false)
+        let payload = Data(repeating: 0x5A, count: 400 * 1024)
+        let bundleBytes = ClipboardBundle(entries: [
+            .init(uti: ClipboardSync.pngType, data: payload),
+        ]).encode()
+        let offer = PromiseFrame.Offer(
+            transferID: 91, name: ClipboardSync.pngType,
+            totalBytes: Int64(bundleBytes.count),
+            utis: [.init(uti: ClipboardSync.pngType, promised: true)], inline: [],
+            contentSHA256: ClipboardSync.contentDigest(bundleBytes))
+        receiver.handleClipboard(offer.encode())
+        receiver.queue.sync {}
+
+        let box = ResultBox()
+        let firstDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            box.data = receiver.waitPromiseData(id: offer.transferID)
+            firstDone.signal()
+        }
+        _ = try XCTUnwrap(readFrame(b, timeoutSeconds: 2), "initial lazy request missing")
+        receiver.handleClipboard(PromiseFrame.encodeData(
+            id: offer.transferID, total: Int64(bundleBytes.count), offset: 0, chunk: bundleBytes))
+        receiver.queue.sync {}
+        XCTAssertEqual(firstDone.wait(timeout: .now() + 3), .success)
+        XCTAssertEqual(box.data, bundleBytes, "first paste must receive the complete bundle")
+
+        let second = receiver.waitPromiseData(id: offer.transferID)
+        XCTAssertEqual(second, bundleBytes, "second paste must hit the completed local cache")
+        XCTAssertNil(readFrame(b, timeoutSeconds: 1), "cached repeat paste must not hit the network again")
+    }
+
     // MARK: - Capability negotiation
 
     /// `start()` announces the capability as the session's first frame.
