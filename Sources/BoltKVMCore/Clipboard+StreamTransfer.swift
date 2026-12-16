@@ -336,8 +336,10 @@ final class IncomingStreamTransfer {
     }
 
     /// 校验全部条目（size + 流式哈希），把根移入收件箱并返回 URL。nil = 校验失败；两种结
-    /// 果 staging 都销毁。
+    /// 果 staging 都销毁。多根按整批提交：任一目标落位失败则回滚已落位根，收件箱绝不
+    /// 留下半批文件。
     func finish() -> [URL]? {
+        defer { try? FileManager.default.removeItem(at: staging) }
         guard !failed else { return nil }
         closeHandles()
         let fm = FileManager.default
@@ -354,21 +356,43 @@ final class IncomingStreamTransfer {
                 return nil
             }
         }
-        var result: [URL] = []
+        // 先确认所有根都在 staging 内，再动收件箱。
         for root in manifest.rootNames {
             let source = staging.appendingPathComponent(root)
             guard fm.fileExists(atPath: source.path) else {
                 log("clipboard: missing root \(root) in staged transfer")
                 return nil
             }
-            let target = Self.unique(root, in: destination)
-            guard (try? fm.moveItem(at: source, to: target)) != nil else {
-                log("clipboard: could not place \(root)")
+        }
+        // 两阶段提交：先把每个根挪到收件箱内的隐藏临时名（与目标同卷，rename 原子），
+        // 全部成功后再统一改成最终唯一名；任一阶段失败都回滚已落位根。
+        let batch = UUID().uuidString
+        var staged: [(temporary: URL, target: URL)] = []
+        for (index, root) in manifest.rootNames.enumerated() {
+            let source = staging.appendingPathComponent(root)
+            let temporary = destination.appendingPathComponent(".placing-\(batch)-\(index)")
+            do {
+                try fm.moveItem(at: source, to: temporary)
+            } catch {
+                log("clipboard: could not stage \(root) in inbox: \(error)")
+                for item in staged { try? fm.removeItem(at: item.temporary) }
                 return nil
             }
-            result.append(target)
+            staged.append((temporary, Self.unique(root, in: destination)))
         }
-        try? fm.removeItem(at: staging)
+        var result: [URL] = []
+        for (index, item) in staged.enumerated() {
+            do {
+                try fm.moveItem(at: item.temporary, to: item.target)
+            } catch {
+                log("clipboard: could not place \(manifest.rootNames[index]): \(error)")
+                try? fm.removeItem(at: item.temporary)
+                for placed in result { try? fm.removeItem(at: placed) }
+                for pending in staged[(index + 1)...] { try? fm.removeItem(at: pending.temporary) }
+                return nil
+            }
+            result.append(item.target)
+        }
         return result
     }
 

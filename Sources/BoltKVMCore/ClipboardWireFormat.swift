@@ -289,7 +289,8 @@ struct StreamManifest: Codable {
         guard manifest.version == currentVersion, !manifest.rootNames.isEmpty,
               manifest.rootNames.count <= maxRoots, manifest.entries.count <= maxEntries else { return false }
         let roots = Set(manifest.rootNames)
-        guard manifest.rootNames.allSatisfy({ isValidComponent($0) }) else { return false }
+        guard roots.count == manifest.rootNames.count,
+              manifest.rootNames.allSatisfy({ isValidComponent($0) }) else { return false }
         var seen = Set<String>()
         var total: Int64 = 0
         for entry in manifest.entries {

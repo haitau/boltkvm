@@ -102,6 +102,10 @@ final class ClipboardTests: XCTestCase {
         XCTAssertFalse(StreamManifest.isSafe(manifest(rootNames: ["f"], entries: [
             .init(path: "f//a", isDirectory: false, size: 0, sha256: zero),
         ])))
+        // Duplicate root names would stage/commit the same directory twice
+        XCTAssertFalse(StreamManifest.isSafe(manifest(rootNames: ["f", "f"], entries: [
+            .init(path: "f/a", isDirectory: false, size: 0, sha256: zero),
+        ])))
     }
 
     // MARK: - Streaming tree receiver (staging + streaming SHA-256 + cleanup)
@@ -223,6 +227,41 @@ final class ClipboardTests: XCTestCase {
                           "nested empty subdirectory must survive the transfer")
             XCTAssertEqual(try Data(contentsOf: placed.appendingPathComponent("a.txt")), text)
             XCTAssertEqual(incomingStagingDirs(in: inbox), [])
+        }
+    }
+
+    /// 多根整批提交：后一个根缺失时，前一个根也不能落进收件箱（不能留半批）。
+    func testMultiRootMissingRootLeavesInboxUntouched() throws {
+        try withClipboardInbox { inbox in
+            let base = FileManager.default.temporaryDirectory
+                .appendingPathComponent("boltkvm-atomic-\(UUID().uuidString)", isDirectory: true)
+            let rootA = base.appendingPathComponent("RootA", isDirectory: true)
+            let rootB = base.appendingPathComponent("RootB", isDirectory: true)
+            try FileManager.default.createDirectory(at: rootA, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: rootB, withIntermediateDirectories: true)
+            try Data("alpha".utf8).write(to: rootA.appendingPathComponent("a.txt"))
+            try Data("beta".utf8).write(to: rootB.appendingPathComponent("b.txt"))
+            defer { try? FileManager.default.removeItem(at: base) }
+
+            let built = try XCTUnwrap(ClipboardSync.buildStreamManifest(urls: [rootA, rootB]))
+            let transfer = IncomingStreamTransfer(id: 24, manifest: built.manifest)
+            defer { transfer.abort() }
+            transfer.activate()
+            XCTAssertFalse(transfer.didFail)
+            for (index, entry) in built.manifest.entries.enumerated()
+            where !entry.isDirectory && entry.path.hasPrefix("RootA/") {
+                let url = try XCTUnwrap(ClipboardSync.localURL(for: entry.path, roots: built.roots))
+                transfer.append(index: index, data: try Data(contentsOf: url))
+            }
+            XCTAssertFalse(transfer.didFail)
+            try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+            let stagingName = try XCTUnwrap(incomingStagingDirs(in: inbox).first)
+            try FileManager.default.removeItem(
+                at: inbox.appendingPathComponent(stagingName).appendingPathComponent("RootB"))
+
+            XCTAssertNil(transfer.finish(), "missing later root must fail the whole batch")
+            let leftovers = try FileManager.default.contentsOfDirectory(atPath: inbox.path)
+            XCTAssertEqual(leftovers, [], "no root or temporary directory may stay in the inbox")
         }
     }
 
