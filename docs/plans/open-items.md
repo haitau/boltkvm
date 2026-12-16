@@ -13,7 +13,7 @@
 | Unicode committed-text 输入注入 | 已落地（待双机验证） | `RemoteAction.unicodeText`(13) + `CGEventKeyboardSetUnicodeString`，UTF-16 分块避开代理对；主控菜单「粘贴为 Unicode 文本」。单测覆盖 wire 往返/分块/服务端分派，未做真实被控端注入的端到端验证 |
 | GUI 编码器/配置收敛 | 已落地 | 被控端面板「会话档位」Auto/Quality/Latency 映射 codec+质量并写回偏好；实验性 codec（hevc/gpu-raw/auto-hybrid-prores）保留 `defaults write` 高级入口 |
 | 剪贴板旧端兼容边界 | 文档已同步 | 内存条目仅发向宣告 Promise 能力的对端，旧 zip/flat 清单路径已删除；双端需 v0.19+ 互传（[user-guide](../user-guide.md) 兼容矩阵）；旧固定盐候选默认拒绝（`BOLTKVM_ALLOW_LEGACY_SALT=1` 显式开启） |
-| 本轮审计修复边界 | 待双机/全量补验 | 2026-12-16 6 个本地提交覆盖剪贴板多根流整批提交、Promise 指纹/重复粘贴、密钥保存失败、`Server.stop()` 先停采集再拆资源、裸块溢出重锚定、FPS 口径、QUIC readyQueue 清理；单测验证通过，双机长跑与全量 `./scripts/test.sh` 结果见收尾报告 |
+| 本轮审计修复边界 | 三轮审核完成，P1×2 + P2×8 待修 | 2026-12-16 6 个本地提交覆盖剪贴板多根流整批提交、Promise 指纹/重复粘贴、密钥保存失败、`Server.stop()` 先停采集再拆资源、裸块溢出重锚定、FPS 口径、QUIC readyQueue 清理；全量 `./scripts/test.sh` 423/0/1 与三轮审核结论（含待修清单与双机长验边界）见 [2026-12-16 审核报告](../reports/2026-12-16-audit-fixes-review.md) |
 | T12 双端实跑收益复测 | 待实机窗口 | 验证 0.20.2 双端升级后 6K 高内存压力下的客户端 RSS 曲线与新旧混连互操作（[T12 报告](../reports/2026-12-10-chunked-aead.md)） |
 | QUIC 视频面高码率丢帧归因与调优 | 待实机窗口 | 6K ProRes 洪峰（0.6–2 Gbps）下 QUIC 丢帧率 17.6% vs TCP 8.6%，19h 长会话 render P50 62.7 ms / 1009 次 SLO 告警；同负载 TCP 仅 ~2% 丢帧（[归因报告](../reports/2026-12-11-quic-video-lag-triage.md) §1） |
 | hybrid video 子模式编码成本 | 待查 | 6K HEVC encLat 32–43 ms（高于 ProRes 的 16.4 ms，疑似 BGRA 输入转换）且 `inFlight=1` 下动态期丢帧率偏高；tiles 路径 ~3 ms 已达标（同上报告 §5） |
