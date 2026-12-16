@@ -74,7 +74,10 @@ final class LocalizationTests: XCTestCase {
     func testMenuKeysAreTranslated() throws {
         // Built from a variable, so the scan above cannot see them.
         let zh = try table("zh-Hans")
-        for key in ["menu.remote", "menu.remote.missionControl", "menu.remote.showDesktop"] {
+        // pasteUnicode 同样由变量拼 key（AppMain.buildRemoteMenu），扫描看不到；
+        // 它曾缺失导致主控菜单显示裸键名。
+        for key in ["menu.remote", "menu.remote.missionControl", "menu.remote.showDesktop",
+                    "menu.remote.pasteUnicode"] {
             XCTAssertNotNil(zh[key], "\(key) missing")
             XCTAssertNotEqual(zh[key], key, "\(key) not translated")
         }

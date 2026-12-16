@@ -150,6 +150,7 @@
 "server.panel.openAccessibility" = "Accessibility…";
 
 "menu.remote.hotkeys" = "Keyboard Shortcuts…";
+"menu.remote.pasteUnicode" = "Paste as Unicode Text";
 "client.toolbar.hotkeys" = "Shortcuts";
 "client.toolbar.hotkeys.tip" = "List of remote-session keyboard shortcuts";
 "client.hotkeys.title" = "Remote Keyboard Shortcuts";

@@ -51,6 +51,15 @@ extension ClientController {
     /// 与剪贴板同步 + ⌘V 不同：不覆盖远端剪贴板、不触发中文输入法 composition；
     /// 用于中文/emoji/验证码等需要「一次成字」的场景。
     @objc func pasteUnicodeText() {
+        // Same gate as showMissionControl: with input forwarding off there is
+        // no keyboard channel to inject into — say so instead of silently
+        // doing nothing, and do not silently switch forwarding on for a host
+        // configured without input.
+        if session?.isForwardingInput != true {
+            stateText = L.t("client.remote.needInput")
+            refreshToolbarStatus()
+            return
+        }
         guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else {
             log("input: unicode paste skipped — clipboard has no plain text")
             return

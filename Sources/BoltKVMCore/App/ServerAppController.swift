@@ -309,8 +309,22 @@ final class ServerAppController: NSObject, NSMenuDelegate {
     @objc private func pickQuality(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String, key != Prefs.serverQuality else { return }
         Prefs.serverQuality = key
+        syncSessionProfileAfterQualityChange(key)
         refreshMenus()
         applyDisplayHotUpdateOrRestart()
+    }
+
+    /// 档位面板 reload 以 serverSessionProfile 优先显示；质量菜单直改
+    /// standard/pixel 后必须同步重算，否则面板显示的档位与真实配置脱节。
+    /// 映射不进三档（gpu-raw 等高级 codec）就清除显式档位，让面板回退到
+    /// 推断，而不是把高级模式悄悄包装成某个档位。
+    private func syncSessionProfileAfterQualityChange(_ quality: String) {
+        if let profile = SessionProfileResolver.profileAfterQualityChange(
+            codec: Prefs.serverCodec, quality: quality) {
+            Prefs.serverSessionProfile = profile
+        } else {
+            Prefs.serverSessionProfile = nil
+        }
     }
 
     @objc private func customResolution() {

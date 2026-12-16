@@ -83,4 +83,38 @@ final class SessionProfileTests: XCTestCase {
         XCTAssertNil(SessionProfileResolver.profile(codec: "gpu-raw", quality: "pixel"),
                      "非常规组合不冒充已有档位")
     }
+
+    /// 质量菜单直改后重算档位：三档各自的 (codec, quality) 组合都能映射回
+    /// 档位 rawValue，供 pickQuality 写入 serverSessionProfile。
+    func testProfileAfterQualityChangeMapsRegularCombos() {
+        XCTAssertEqual(SessionProfileResolver.profileAfterQualityChange(codec: "prores", quality: "pixel"), "auto")
+        XCTAssertEqual(SessionProfileResolver.profileAfterQualityChange(codec: "hybrid-prores", quality: "pixel"), "quality")
+        XCTAssertEqual(SessionProfileResolver.profileAfterQualityChange(codec: "hybrid", quality: "standard"), "latency")
+    }
+
+    /// 非常规组合（高级 codec / 混搭 quality）返回 nil：调用方必须清除
+    /// 显式档位，面板才能回退到推断，而不是显示一个名不副实的档位。
+    func testProfileAfterQualityChangeNilForUnmappedCombos() {
+        XCTAssertNil(SessionProfileResolver.profileAfterQualityChange(codec: "gpu-raw", quality: "pixel"),
+                     "高级 codec 不冒充档位")
+        XCTAssertNil(SessionProfileResolver.profileAfterQualityChange(codec: "prores", quality: "standard"),
+                     "prores 配 standard 不属于任何档位")
+    }
+
+    /// pickQuality 依赖「写 nil 会移除键」：面板 reload 走
+    /// profile(codec:quality:) 推断的前提是这个键真的不存在。
+    func testSettingSessionProfileNilRemovesStoredKey() {
+        let d = UserDefaults.standard
+        let saved = d.object(forKey: "server.sessionProfile")
+        defer {
+            if let saved { d.set(saved, forKey: "server.sessionProfile") }
+            else { d.removeObject(forKey: "server.sessionProfile") }
+        }
+
+        Prefs.serverSessionProfile = "latency"
+        XCTAssertEqual(d.string(forKey: "server.sessionProfile"), "latency")
+        Prefs.serverSessionProfile = nil
+        XCTAssertNil(d.object(forKey: "server.sessionProfile"),
+                     "写 nil 必须移除键，面板才能回退到 codec/quality 推断")
+    }
 }

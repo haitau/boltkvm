@@ -151,6 +151,7 @@
 "server.panel.openAccessibility" = "辅助功能权限…";
 
 "menu.remote.hotkeys" = "快捷键…";
+"menu.remote.pasteUnicode" = "粘贴为 Unicode 文本";
 "client.toolbar.hotkeys" = "快捷键";
 "client.toolbar.hotkeys.tip" = "远控会话的键盘快捷键列表";
 "client.hotkeys.title" = "远控快捷键";

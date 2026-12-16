@@ -197,7 +197,12 @@ enum Prefs {
     /// 推断；老部署没有这个键，面板用 profile(codec:quality:) 反推。
     static var serverSessionProfile: String? {
         get { d.string(forKey: "server.sessionProfile") }
-        set { d.set(newValue, forKey: "server.sessionProfile") }
+        set {
+            // nil 必须真的移除键，面板才会回退到 codec/quality 推断；
+            // UserDefaults 对 Optional 的桥接不承诺这一点，显式 removeObject。
+            if let newValue { d.set(newValue, forKey: "server.sessionProfile") }
+            else { d.removeObject(forKey: "server.sessionProfile") }
+        }
     }
 }
 
