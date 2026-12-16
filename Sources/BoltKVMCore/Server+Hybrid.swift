@@ -196,6 +196,15 @@ extension Server {
     /// dirty rects losslessly and ships them as tileFrame packets; a frame
     /// with no dirty rects sends nothing. Falls back to HEVC if the buffer is
     /// not BGRA8 (can only happen outside the pinned pipeline).
+    /// Drain the single encoder permit before emitting tiles. A timed-out wait did
+    /// not acquire anything and therefore must not be paired with signal().
+    /// Extracted so the timeout branch can be regression-tested without SCK.
+    func drainEncoderBeforeTileSend() -> Bool {
+        guard inFlight.wait(timeout: .now() + 0.05) == .success else { return false }
+        inFlight.signal()
+        return true
+    }
+
     private func sendDirtyRectTiles(rawRects: [DirtyRect], merged: [DirtyRect],
                                     pb: CVPixelBuffer, pts: CMTime) {
         // Wire-order guard: an HEVC frame encoded just before the state
@@ -204,8 +213,7 @@ extension Server {
         // wire AFTER it (stale lossy content over fresh lossless content).
         // Capped at one low-latency encode; if it never surfaces, the next
         // exit keyframe/refine repairs.
-        _ = inFlight.wait(timeout: .now() + 0.05)
-        inFlight.signal()
+        _ = drainEncoderBeforeTileSend()
         // Same latency bookkeeping as the frame path (feedTimes stamped at
         // capture; the entry is ours to consume — no VT output will look it
         // up). The capture wall stamp becomes the packet's ptsMicros so the

@@ -639,4 +639,20 @@ final class DirtyRectCodecTests: XCTestCase {
         // decode() is the only recvLatencies writer and this test drove none.
         XCTAssertTrue(dec.recvLatencies.isEmpty)
     }
+
+    /// 编码器被占住时，50 ms 排空超时并未取得许可证；后续正常归还后只能
+    /// 再取一次。超时路径若也 signal，会把 inFlight=1 放大成 2 并破坏帧顺序。
+    func testHybridDrainTimeoutDoesNotCreateExtraEncoderPermit() {
+        let server = Server(width: 64, height: 48, codec: .hybridProRes,
+                            connection: LegacyTCPTransport(TCPConnection(fd: -1)), dumpPath: nil)
+        XCTAssertEqual(server.inFlight.wait(timeout: .now()), .success,
+                       "test fixture holds the only permit")
+        XCTAssertFalse(server.drainEncoderBeforeTileSend(), "occupied encoder must time out")
+        server.inFlight.signal()   // encoder's normal completion, not the timed-out drain
+        XCTAssertEqual(server.inFlight.wait(timeout: .now()), .success,
+                       "normal completion must return exactly one permit")
+        XCTAssertEqual(server.inFlight.wait(timeout: .now()), .timedOut,
+                       "no second permit may be manufactured by the timed-out drain")
+        server.inFlight.signal()
+    }
 }

@@ -410,6 +410,10 @@ final class TCPListener: @unchecked Sendable {
         bindBaudBps = target.baudBps
         fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw POSIXError(.EIO) }
+        // bind/listen failures are retried by the server for potentially days.
+        // Never leak one descriptor per failed attempt.
+        var initialized = false
+        defer { if !initialized { Darwin.close(fd) } }
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in()
@@ -424,6 +428,7 @@ final class TCPListener: @unchecked Sendable {
         }
         guard bindResult == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         guard listen(fd, 1) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        initialized = true
     }
 
     func accept() throws -> TCPConnection {
