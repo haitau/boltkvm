@@ -84,17 +84,25 @@ final class ServerSettingsModel: ObservableObject {
 
     // MARK: - Actions
 
-    func settingsChanged() {
-        if resolutionKeys.contains(resolutionSelection) {
-            Prefs.serverDisplaySize = resolutionSelection
-        }
+    /// 用户主动切换会话档位：写档位及由它决定的 codec/quality。
+    /// 只有这条路径能改 codec —— 与分辨率/端口改动分开，避免把通过
+    /// `defaults write` 选的 gpu-raw / auto-hybrid-prores 等高级模式抹回 prores。
+    func profileChanged() {
         let profile = SessionProfileResolver.config(for: sessionProfile)
         Prefs.serverSessionProfile = sessionProfile.rawValue
         Prefs.serverCodec = profile.codecName
         Prefs.serverQuality = profile.quality
+        server?.restartForSettings()
+    }
+
+    /// 分辨率/端口改动：只写这两个字段，绝不覆写 sessionProfile/codec/quality。
+    /// 所有设置都要在全新 helper 进程上生效。
+    func settingsChanged() {
+        if resolutionKeys.contains(resolutionSelection) {
+            Prefs.serverDisplaySize = resolutionSelection
+        }
         let port = Int(portText) ?? Prefs.serverPort
         Prefs.serverPort = max(1, min(65535, port))
-        // Resolution/quality/port only take effect on a fresh helper process.
         server?.restartForSettings()
     }
 
@@ -265,7 +273,7 @@ struct ServerSettingsView: View {
                 }
                 .labelsHidden()
                 .frame(width: 240)
-                .onChange(of: model.sessionProfile) { model.settingsChanged() }
+                .onChange(of: model.sessionProfile) { model.profileChanged() }
             }
             Text(L.t(model.sessionProfile.detailKey))
                 .font(.system(size: 11))

@@ -92,11 +92,13 @@ extension Server {
         // T5(P1)+T6：只有整帧**真的进了 sendQueue** 才 seed 基线——VT 接受
         // 还不够，onEncoded 里的拥塞丢弃同样意味着客户端没收到；失败则下
         // 一帧重试。
-        if !gpuRawHasBaseline {
+        // 与 handleCommand(.requestKeyframe) 的清零写统一受 lock 保护。
+        lock.lock(); let hasBaseline = gpuRawHasBaseline; lock.unlock()
+        if !hasBaseline {
             if encodeGpuRawProResFrameAndWait(pb, pts: pts) {
                 lock.lock(); gpuRawProResFrames += 1; lock.unlock()
                 if differ.seedBaseline(pixelBuffer: pb) {
-                    gpuRawHasBaseline = true
+                    lock.lock(); gpuRawHasBaseline = true; lock.unlock()
                 }
             }
             return

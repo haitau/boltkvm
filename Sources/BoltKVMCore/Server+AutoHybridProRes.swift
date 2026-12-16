@@ -121,7 +121,10 @@ extension Server {
         }
         guard let differ = autoHybridDiffer else { return }
 
-        if !autoHybridHasBaseline {
+        // 与 Server+Session 里 requestKeyframe 的清零写在同一把锁下读取，
+        // 避免采集线程与命令线程的数据竞争。
+        lock.lock(); let hasBaseline = autoHybridHasBaseline; lock.unlock()
+        if !hasBaseline {
             if encodeGpuRawProResFrameAndWait(pb, pts: pts) {
                 lock.lock(); autoHybridProResFrames += 1; autoHybridAnchorFrames += 1; lock.unlock()
                 if differ.seedBaseline(pixelBuffer: pb) {
@@ -180,11 +183,6 @@ extension Server {
 
             var micros = Int64(Date().timeIntervalSince1970 * 1_000_000)
             lock.lock()
-            if let feed = feedTimes.removeValue(forKey: Int64(pts.value)) {
-                latencySum += Double(DispatchTime.now().uptimeNanoseconds - feed.host) / 1e6
-                latencyCount += 1
-                micros = feed.wall
-            }
             let queued = queuedBytes
             let cap = sendByteCap
             let maxBytes = autoHybridMaxCompressedBytes
@@ -197,6 +195,15 @@ extension Server {
                 maxCompressedBytes: maxBytes, maxLZ4Micros: maxLZ4)
             switch decision {
             case .tiles:
+                // 只有确定走脏块路才消费 feedTimes：回退 ProRes 时该帧的
+                // 延迟采样必须由 onEncoded 取走，否则 encLat 永久丢失。
+                lock.lock()
+                if let feed = feedTimes.removeValue(forKey: Int64(pts.value)) {
+                    latencySum += Double(DispatchTime.now().uptimeNanoseconds - feed.host) / 1e6
+                    latencyCount += 1
+                    micros = feed.wall
+                }
+                lock.unlock()
                 if enqueueAutoTileChunks(payloads, tileCount: tileCount, ptsMicros: micros) {
                     lock.lock()
                     displayUpdates += 1

@@ -1486,10 +1486,14 @@ final class QUICListener: QUICListenerHandle, @unchecked Sendable {
             for engine in dead { engine.close() }
             if let next { return QUICTransport(engine: next) }
             if failed { return nil }
-            // 丢弃了 dead.count 条引擎后会多出同样数量的陈旧信号计数：
-            // 非阻塞排空，保证信号量与队列长度一致。
+            // 每条死引擎入队时各 signal 过一次，只回收 dead.count 个陈旧信号。
+            // 不能无条件抽干：从释放 acceptLock 到这里之间到达的新有效连接
+            // 也会 signal 一次，抽干会把它的唤醒一起吞掉，让 readyQueue 里
+            // 明明已有可交付连接却阻塞到超时。
             if !dead.isEmpty {
-                while acceptSignal.wait(timeout: .now()) == .success {}
+                for _ in 0..<dead.count { _ = acceptSignal.wait(timeout: .now()) }
+                // 回到循环头重查 readyQueue：新连接可能就在上述窗口内入队。
+                continue
             }
             let now = DispatchTime.now().uptimeNanoseconds
             if now >= deadline { return nil }

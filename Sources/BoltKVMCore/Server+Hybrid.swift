@@ -81,16 +81,16 @@ extension Server {
     /// Sends pre-encoded tileFrame payloads through the shared send queue with
     /// the same closed/queue-byte guards the frame path uses. Callers must
     /// NOT hold `lock` (the queue admission below takes it).
-    private func sendTileChunks(_ chunks: [(payload: Data, bytes: Int)], ptsMicros: Int64) {
+    func sendTileChunks(_ chunks: [(payload: Data, bytes: Int)], ptsMicros: Int64) {
         guard !chunks.isEmpty else { return }
-        lock.lock(); displayUpdates += 1; lock.unlock()
+        var enqueued = 0
         for chunk in chunks {
             let length = chunk.payload.count
             lock.lock()
             if closed {
                 tilesDropped += 1
                 lock.unlock()
-                return
+                break
             }
             if queuedBytes + length > sendByteCap {
                 tilesDropped += 1
@@ -98,6 +98,7 @@ extension Server {
                 continue
             }
             queuedBytes += length
+            enqueued += 1
             lock.unlock()
             let header = PacketHeader(type: .tileFrame, flags: 0, ptsMicros: ptsMicros,
                                       payloadLength: UInt32(length))
@@ -120,6 +121,10 @@ extension Server {
                     self.signalDisconnect()
                 }
             }
+        }
+        // 队列满时所有分片都被丢弃，客户端没有收到任何画面，不能虚增 FPS。
+        if enqueued > 0 {
+            lock.lock(); displayUpdates += 1; lock.unlock()
         }
     }
 

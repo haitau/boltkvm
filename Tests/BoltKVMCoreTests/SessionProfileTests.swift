@@ -29,6 +29,53 @@ final class SessionProfileTests: XCTestCase {
         }
     }
 
+    /// 改端口/分辨率不得覆写通过 defaults write 选的高级 codec。
+    /// 这条不变量靠 ServerSettingsModel 的两条独立写回路径保证。
+    func testPortChangeNeverOverwritesAdvancedCodec() {
+        let d = UserDefaults.standard
+        let keys = ["server.codec", "server.quality", "server.sessionProfile",
+                    "server.port", "server.displaySize"]
+        var saved: [String: Any?] = [:]
+        for key in keys { saved[key] = d.object(forKey: key) }
+        defer {
+            for (key, value) in saved {
+                if let value { d.set(value, forKey: key) } else { d.removeObject(forKey: key) }
+            }
+        }
+
+        d.set("gpu-raw", forKey: "server.codec")
+        d.set("pixel", forKey: "server.quality")
+        d.removeObject(forKey: "server.sessionProfile")
+        let model = ServerSettingsModel(server: nil)
+        model.reload()
+        model.portText = "7777"
+        model.settingsChanged()
+
+        XCTAssertEqual(Prefs.serverCodec, "gpu-raw", "改端口不得抹掉高级 codec")
+        XCTAssertEqual(Prefs.serverQuality, "pixel")
+        XCTAssertNil(Prefs.serverSessionProfile, "未主动选档位时不应写入档位偏好")
+        XCTAssertEqual(Prefs.serverPort, 7777)
+    }
+
+    func testProfileChangeWritesCodecAndQuality() {
+        let d = UserDefaults.standard
+        let keys = ["server.codec", "server.quality", "server.sessionProfile"]
+        var saved: [String: Any?] = [:]
+        for key in keys { saved[key] = d.object(forKey: key) }
+        defer {
+            for (key, value) in saved {
+                if let value { d.set(value, forKey: key) } else { d.removeObject(forKey: key) }
+            }
+        }
+
+        let model = ServerSettingsModel(server: nil)
+        model.sessionProfile = .latency
+        model.profileChanged()
+        XCTAssertEqual(Prefs.serverSessionProfile, "latency")
+        XCTAssertEqual(Prefs.serverCodec, "hybrid")
+        XCTAssertEqual(Prefs.serverQuality, "standard")
+    }
+
     func testDetectProfileFromLegacyPrefs() {
         XCTAssertEqual(SessionProfileResolver.profile(codec: "prores", quality: "pixel"), .auto)
         XCTAssertEqual(SessionProfileResolver.profile(codec: "hybrid-prores", quality: "pixel"), .quality)

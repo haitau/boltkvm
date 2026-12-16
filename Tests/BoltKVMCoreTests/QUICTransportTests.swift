@@ -485,6 +485,52 @@ final class QUICTransportTests: XCTestCase {
         serverTransport?.close()
     }
 
+    /// P1-1 回归：死引擎清理与新连接到达并发时，waitConnection 必须立即交付
+    /// 新连接，不得阻塞到超时。旧实现在锁外无条件抽干 acceptSignal，会连同
+    /// 「释放 acceptLock → 抽干」窗口内新连接的 signal 一起吞掉。多轮 + 短超时
+    /// 放大该窗口，任何一轮等满超时即判失败。
+    func testQUICListenerDoesNotStarveConnectionArrivingDuringStaleCleanup() throws {
+        guard quicTransportAvailable else {
+            throw XCTSkip("QUIC transport needs macOS 26+ (this host reports otherwise)")
+        }
+        let handle = try QUICTransport.prepareListener(port: 0, bindSpec: "127.0.0.1", txtRecord: nil)
+        defer { handle.close() }
+        let port = try XCTUnwrap(handle.boundPort)
+
+        for round in 1...5 {
+            // 制造一条已入队但对端已断开的死引擎（陈旧 signal 计数 = 1）。
+            let stale = try QUICTransport.connect(host: "127.0.0.1", port: port)
+            if #available(macOS 26.0, *) {
+                let deadline = Date().addingTimeInterval(5)
+                while Date() < deadline, (handle as? QUICListener)?.pendingReadyCount == 0 {
+                    Thread.sleep(forTimeInterval: 0.01)
+                }
+            }
+            stale.close()
+            Thread.sleep(forTimeInterval: 0.1)
+
+            let started = DispatchTime.now()
+            let sem = DispatchSemaphore(value: 0)
+            nonisolated(unsafe) var accepted: QUICTransport?
+            nonisolated(unsafe) var acceptError: Error?
+            DispatchQueue.global().async {
+                do { accepted = try handle.waitConnection(timeoutSeconds: 2) }
+                catch { acceptError = error }
+                sem.signal()
+            }
+            // 与 waitConnection 的清理窗口并发到达的新有效连接。
+            let fresh = try QUICTransport.connect(host: "127.0.0.1", port: port)
+            defer { fresh.close() }
+            XCTAssertEqual(sem.wait(timeout: .now() + 4), .success,
+                           "round \(round): waitConnection 未返回")
+            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e9
+            XCTAssertNil(acceptError, "round \(round): \(String(describing: acceptError))")
+            XCTAssertNotNil(accepted, "round \(round): 新连接必须被交付（耗时 \(elapsed)s）")
+            XCTAssertLessThan(elapsed, 2, "round \(round): 不得等满超时（耗时 \(elapsed)s）")
+            accepted?.close()
+        }
+    }
+
     /// 测试 B（T2 任务单）：多并发线程同时向已加密 QUIC 传输的 .control 流
     /// 发帧——「取 nonce → seal → 发出」必须原子串行（T2 后 seal 在本流
     /// queue.sync 内），对端全部解密成功、零 EPROTO、零重复载荷。对标

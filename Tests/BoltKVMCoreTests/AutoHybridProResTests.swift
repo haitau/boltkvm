@@ -284,6 +284,54 @@ final class AutoHybridProResTests: XCTestCase {
         XCTAssertEqual(server.frameLedger.records.last?.kind, .proresFrame)
     }
 
+    /// P2-1：回退 ProRes 时不能提前消费 feedTimes，否则 onEncoded 拿不到
+    /// 该帧的 encLat 采样（延迟指标会静默少一帧）。
+    func testFallbackKeepsLatencySampleForProRes() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { return XCTFail("需要真实 Metal 设备") }
+        let stub = CollectTransport()
+        let (server, session) = try makeServer(stub)
+        defer { VTCompressionSessionInvalidate(session) }
+        guard let f1 = makeFrame(width: 256, height: 128, fill: 0),
+              let f2 = copyFrame(f1) else { return XCTFail("f1/f2") }
+        server.handleAutoHybridProResFrame(pb: f1, pts: CMTime(value: 1, timescale: 600))
+        XCTAssertTrue(waitUntilEncoded(server, atLeast: 1))
+
+        server.lock.lock()
+        let before = server.latencyCount
+        server.feedTimes[2] = Server.FeedStamp(host: DispatchTime.now().uptimeNanoseconds, wall: 123)
+        server.lock.unlock()
+
+        for tx in 0..<4 { paintTile(f2, tx: tx, ty: 0, value: 1) }
+        paintTile(f2, tx: 0, ty: 1, value: 1)
+        paintTile(f2, tx: 1, ty: 1, value: 1)
+        server.handleAutoHybridProResFrame(pb: f2, pts: CMTime(value: 2, timescale: 600))
+        XCTAssertTrue(waitFor(stub, .frame, count: 2))
+
+        server.lock.lock()
+        let after = server.latencyCount
+        let stale = server.feedTimes[2] != nil
+        server.lock.unlock()
+        XCTAssertEqual(after, before + 1, "回退帧的 feedTimes 必须由 onEncoded 消费")
+        XCTAssertFalse(stale, "feedTimes 条目必须被取走，不能泄漏")
+    }
+
+    /// P2-2：一帧脏块被队列上限全部拒绝时，客户端一帧都没收到，
+    /// displayUpdates 不得增加（否则 FPS 虚高）。
+    func testSendTileChunksDoesNotInflateFPSWhenAllDropped() {
+        let server = Server(width: 256, height: 128, codec: .hybridProRes,
+                            connection: CollectTransport(), dumpPath: nil)
+        server.lock.lock()
+        server.queuedBytes = server.sendByteCap
+        server.lock.unlock()
+        server.sendTileChunks([(Data(repeating: 0xA5, count: 100), 100)], ptsMicros: 1)
+        server.lock.lock()
+        let updates = server.displayUpdates
+        let dropped = server.tilesDropped
+        server.lock.unlock()
+        XCTAssertEqual(updates, 0, "全丢帧不得计入画面更新")
+        XCTAssertEqual(dropped, 1)
+    }
+
     /// 脏区超预算（differ overflow）→ ProRes 整帧回退且基线 seed 到本帧。
     func testOverflowFallsBackToProRes() throws {
         guard MTLCreateSystemDefaultDevice() != nil else { return XCTFail("需要真实 Metal 设备") }

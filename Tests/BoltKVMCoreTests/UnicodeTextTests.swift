@@ -39,6 +39,17 @@ final class UnicodeTextTests: XCTestCase {
             Data([RemoteAction.unicodeText.rawValue] + [UInt8](repeating: 0, count: 8))))
     }
 
+    func testWireRejectsOversizedAndWrongAction() {
+        var oversized = UnicodeTextWire.makePayload(String(repeating: "a", count: UnicodeTextWire.maxTextBytes),
+                                                    flags: 0)!
+        oversized.append(0x61)
+        XCTAssertNil(UnicodeTextWire.parse(oversized), "超过 maxTextBytes 的载荷必须拒收")
+
+        var wrongAction = UnicodeTextWire.makePayload("abc", flags: 0)!
+        wrongAction[wrongAction.startIndex] = RemoteAction.requestKeyframe.rawValue
+        XCTAssertNil(UnicodeTextWire.parse(wrongAction), "非 unicodeText action 必须拒收")
+    }
+
     // MARK: 分块
 
     func testChunkerEmptyAndPlainASCII() {

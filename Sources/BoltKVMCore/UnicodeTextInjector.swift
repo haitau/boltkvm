@@ -18,7 +18,10 @@ enum UnicodeTextWire {
     }
 
     static func parse(_ payload: Data) -> (text: String, flags: UInt64)? {
-        guard payload.count > 9 else { return nil }
+        // fail-closed：command 包里别的 action 绝不能被误当成文本注入，
+        // 载荷上限也要与发送侧一致（防畸形大包占用解码线程）。
+        guard payload.count > 9, payload.count <= 9 + maxTextBytes,
+              payload[payload.startIndex] == RemoteAction.unicodeText.rawValue else { return nil }
         let flags = payload.readUInt64BE(payload.startIndex + 1)
         let text = String(decoding: payload.dropFirst(9), as: UTF8.self)
         guard !text.isEmpty else { return nil }
@@ -58,8 +61,10 @@ enum UnicodeTextChunker {
     private static func isLowSurrogate(_ u: UInt16) -> Bool { u >= 0xDC00 && u <= 0xDFFF }
 }
 
-/// 在被控端把文本作为 Unicode 键盘事件投递到 HID 流（无需辅助功能授权，
-/// 不碰剪贴板）。每块发一对 keyDown/keyUp，flags 沿用主控端当时持有的修饰键。
+/// 在被控端把文本作为 Unicode 键盘事件投递到 HID 流（不碰剪贴板）。
+/// `.cghidEventTap` 的 post 需要系统辅助功能 / PostEvent 授权：未授权时事件
+/// 会被静默丢弃，因此调用方应确保被控端已授予对应权限（doctor 可预检）。
+/// 每块发一对 keyDown/keyUp，flags 沿用主控端当时持有的修饰键。
 func postUnicodeText(_ text: String, flags: UInt64) {
     let blocks = UnicodeTextChunker.chunks(text)
     guard !blocks.isEmpty else { return }
