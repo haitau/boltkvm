@@ -77,3 +77,18 @@
 - `Server.stop()` 真机 SCK 停止竞态、裸块溢出→重锚定的真机表现、SCK 对重复 `stopCapture` 的行为。
 - `completedDataPromises` 内存上界依赖「NSPasteboard 只保留最后一批内容」的系统行为，长会话反复粘贴后需 VM tracker 实测（理论上界 ≈ maxItemBytes×2）。
 - QUIC 并发到达测试依赖时序放大窗口（5 轮 elapsed<2s），属概率性回归测试，保留但知悉其性质。
+
+## 6. 修复记录（同日收口）
+
+§3 的全部待修项（P1×2 + P2×8 + P2 存疑 1）已落地为四个提交：
+
+| 审核项 | 提交 | 定向验证 |
+|---|---|---|
+| P1-1 菜单裸键名 / P2-1 粘贴门禁 / P2-2 档位同步 | `3b090d8` | LocalizationTests 4、SessionProfileTests 9 全绿 |
+| P1-2 inFlight 排空 / P2-3 震荡治理 | `afced45` | AutoHybridProResTests 15/15（真实 Metal+VT，新增 5 例） |
+| P2-5 贴片队列上限 / P2-9 信箱兜底限定 pts==0 | `5a4fc35` | RawTileRendererTests 13/13、GpuRawServerTests 13/13 |
+| P2-6 存储错误上浮 / P2-7 旧 Offer fixture / P2-8 缺密钥测试 | `48de181` | HostListDedupTests 16/16、ClipboardTests 34/34、ClientSessionActivityTests 2/2 |
+
+- 全量 `./scripts/test.sh`：**439 tests / 0 failures**（基线 423 + 新增 16）；9 skipped 中 1 个为既有音频环境门控，8 个为 InputChromeRouting 需 GUI key window（后台运行环境无法满足，该文件未触碰、非本轮引入）。
+- 取舍记录：auto-hybrid differ 硬顶放宽为 2× 软预算（默认 20%→40%），环形槽内存上限随之翻倍，opt-in 原型可接受（`afced45` 正文）；贴片 32MiB 上限对 6K 全帧 Refine 不足（约 79MiB，停顿期按序丢最旧 Refine 带，`5a4fc35` 正文）。
+- P3 项未在本轮处理，留待后续 AUDIT；P2-9 的兜底行为变化已由方法级双分支用例钉住。
