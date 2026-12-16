@@ -9,15 +9,15 @@
 | gpu-raw 双机 10 分钟冒烟与夜间长验 | 待实机窗口 | 目前仅 M5 Pro 单机 4K/6K 实测与离屏/单测覆盖；需雷雳桥双机 60 fps 冒烟 + 夜间窗口，重点观察拥塞丢分片后的 ProRes 重锚定频率与客户端裸块队列溢出（[gpu-raw 报告](../reports/2026-12-15-gpu-raw-tile.md) §4） |
 | gpu-raw GUI `--render` 窗口级渲染验证 | 未验证 | 测试红线禁止 MTKView/NSWindow，仅离屏纹理逐像素往返 + Metal 编码顺序契约覆盖；需实机 GUI 会话目视确认 `submitRawTiles` 与 ProRes 回退帧同 buffer 排序 |
 | `auto-hybrid-prores` / 统一帧模型 | 代码已落地（opt-in，未验证双机） | `FramePipeline.swift` 统一 frameID/baselineID/kind/capturePTS/admission 账本；`Server+AutoHybridProRes.swift` 用 GPU 精确 diff + LZ4 脏块走 tileFrame，脏区占比/压缩字节/LZ4 耗时/队列压力超预算回退 ProRes 422 整帧，沿用 T6/T7 投递门禁与重锚定不变量；8 个本机单测（真实 Metal + 收集型传输替身）已通过。待补：双机 10 分钟 / 夜间长验、`--render` 窗口级验证、默认参数调优；在拿到证据前不设默认 |
-| Unicode committed-text 输入注入 | 缺口 | 远端输入目前仅 HID 键码事件；Unicode/emoji 文本需独立 committed-text 通道（不得用剪贴板+⌘V 代替） |
-| GUI 编码器/配置收敛 | 待排期 | `server.codec` 面板仍无入口（需 `defaults write`），后续收敛为 Auto / Quality / Latency 三档会话配置；面板需覆盖 `prores / hevc / hybrid / hybrid-prores / gpu-raw` |
+| Unicode committed-text 输入注入 | 已落地（待双机验证） | `RemoteAction.unicodeText`(13) + `CGEventKeyboardSetUnicodeString`，UTF-16 分块避开代理对；主控菜单「粘贴为 Unicode 文本」。单测覆盖 wire 往返/分块/服务端分派，未做真实被控端注入的端到端验证 |
+| GUI 编码器/配置收敛 | 已落地 | 被控端面板「会话档位」Auto/Quality/Latency 映射 codec+质量并写回偏好；实验性 codec（hevc/gpu-raw/auto-hybrid-prores）保留 `defaults write` 高级入口 |
 | 剪贴板旧端兼容边界 | 文档已同步 | 内存条目仅发向宣告 Promise 能力的对端，旧 zip/flat 清单路径已删除；双端需 v0.19+ 互传（[user-guide](../user-guide.md) 兼容矩阵）；旧固定盐候选默认拒绝（`BOLTKVM_ALLOW_LEGACY_SALT=1` 显式开启） |
 | 本轮审计修复边界 | 待双机/全量补验 | 2026-12-16 6 个本地提交覆盖剪贴板多根流整批提交、Promise 指纹/重复粘贴、密钥保存失败、`Server.stop()` 先停采集再拆资源、裸块溢出重锚定、FPS 口径、QUIC readyQueue 清理；单测验证通过，双机长跑与全量 `./scripts/test.sh` 结果见收尾报告 |
 | T12 双端实跑收益复测 | 待实机窗口 | 验证 0.20.2 双端升级后 6K 高内存压力下的客户端 RSS 曲线与新旧混连互操作（[T12 报告](../reports/2026-12-10-chunked-aead.md)） |
 | QUIC 视频面高码率丢帧归因与调优 | 待实机窗口 | 6K ProRes 洪峰（0.6–2 Gbps）下 QUIC 丢帧率 17.6% vs TCP 8.6%，19h 长会话 render P50 62.7 ms / 1009 次 SLO 告警；同负载 TCP 仅 ~2% 丢帧（[归因报告](../reports/2026-12-11-quic-video-lag-triage.md) §1） |
 | hybrid video 子模式编码成本 | 待查 | 6K HEVC encLat 32–43 ms（高于 ProRes 的 16.4 ms，疑似 BGRA 输入转换）且 `inFlight=1` 下动态期丢帧率偏高；tiles 路径 ~3 ms 已达标（同上报告 §5） |
 | `sendByteCap` 6K 适配评估 | 待排期 | 8 MiB 上限对均帧 ~5 MB 的 6K ProRes 仅容 1–2 帧在途，拥塞丢帧触发过早（同上报告 §2） |
-| GUI 编码器选项 | 待排期 | `server.codec` 偏好已支持 prores/hevc/hybrid/hybrid-prores/gpu-raw 但面板无入口，当前需 `defaults write io.github.boltkvm server.codec <值>` + 重启被控端 helper（见上「GUI 编码器/配置收敛」） |
+| GUI 编码器选项 | 三档已覆盖 / 实验项保留高级入口 | 常用组合走面板档位；gpu-raw/auto-hybrid-prores 仍需 `defaults write io.github.boltkvm server.codec <值>` + 重启 helper |
 | 实验 C（6K 原生 Hybrid444 vs ProRes 422） | 部分完成 | 2026-12-11 用户实机切 hybrid：打字 tiles P50 ~3 ms、码率降 ~20 倍，主观"好不少"；动态 video 路径见上项。三场景系统对比仍待窗口（[门禁报告](../reports/2026-12-08-perf-slimming-gate.md) §3–§4） |
 | 夜间长跑窗口（0.20.x） | 待排期 | 0.20.1 已完成 65s 6K 压测（410.9 MB / 0 Swap）；完整 8 小时夜间长跑待排期 |
 | CI 时敏用例 `--skip` 恢复 | 观察中 | 2026-12-11 对 `macos-26` runner 高负载抖动的 **9 个时敏用例按家族临时 `--skip`**（QUIC 真实回环 8 个 + helper 真 socket 帧化 1 个；本地 `./scripts/test.sh` 仍全量 344/1/0）；待 runner 平稳或迁 `macos-26-large`/nightly 后移除 |

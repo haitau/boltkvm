@@ -1,0 +1,61 @@
+import Foundation
+
+/// 被控端会话档位。把过去只能 `defaults write` 的 codec/quality 组合收敛成
+/// 三个可见选项；Auto 保持项目当前默认（ProRes 422 + 真像素），不悄悄改
+/// 协议默认值。档位只决定传给 helper 的 codec 与虚拟流质量，传输仍由既有
+/// 连接逻辑选择。
+enum SessionProfile: String, CaseIterable, Identifiable, Hashable {
+    case auto
+    case quality
+    case latency
+
+    var id: String { rawValue }
+
+    var localizationKey: String {
+        switch self {
+        case .auto: return "server.panel.profile.auto"
+        case .quality: return "server.panel.profile.quality"
+        case .latency: return "server.panel.profile.latency"
+        }
+    }
+
+    var detailKey: String {
+        switch self {
+        case .auto: return "server.panel.profile.auto.detail"
+        case .quality: return "server.panel.profile.quality.detail"
+        case .latency: return "server.panel.profile.latency.detail"
+        }
+    }
+}
+
+struct SessionProfileConfig: Equatable {
+    let codec: VideoCodec
+    let codecName: String
+    let quality: String
+}
+
+enum SessionProfileResolver {
+    /// Auto = 当前稳妥默认；Quality = 无损脏块 + ProRes 回退（4:4:4）；
+    /// Latency = 脏矩形 LZ4 + HEVC 回退 + 限宽流。
+    static func config(for profile: SessionProfile) -> SessionProfileConfig {
+        switch profile {
+        case .auto:
+            return SessionProfileConfig(codec: .prores422, codecName: "prores", quality: "pixel")
+        case .quality:
+            return SessionProfileConfig(codec: .hybridProRes, codecName: "hybrid-prores", quality: "pixel")
+        case .latency:
+            return SessionProfileConfig(codec: .hybrid444, codecName: "hybrid", quality: "standard")
+        }
+    }
+
+    /// 从既有偏好反推档位，保证升级后旧配置在面板里显示成它实际所在的档；
+    /// 非常规组合落回 Auto（但不会被自动改写，直到用户主动选档）。
+    static func profile(codec: String, quality: String) -> SessionProfile? {
+        switch (codec, quality) {
+        case ("prores", "pixel"): return .auto
+        case ("hybrid-prores", "pixel"): return .quality
+        case ("hybrid", "standard"): return .latency
+        default: return nil
+        }
+    }
+}

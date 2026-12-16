@@ -160,3 +160,10 @@
 "client.hotkeys.spotlight" = "被控端聚焦搜索（Spotlight）";
 "client.hotkeys.quit" = "退出远控（仅 CLI 全屏模式）";
 "client.hotkeys.local" = "主控本机切桌面 / 调度中心 / 应用窗口（原样保留，不转发）";
+"server.panel.profile" = "会话档位";
+"server.panel.profile.auto" = "自动";
+"server.panel.profile.quality" = "画质";
+"server.panel.profile.latency" = "低延迟";
+"server.panel.profile.auto.detail" = "ProRes 422 + 原生像素，稳妥默认。";
+"server.panel.profile.quality.detail" = "无损脏矩形贴片 + ProRes 422 回退（4:4:4）。";
+"server.panel.profile.latency.detail" = "LZ4 脏矩形贴片 + HEVC 回退，并限制流宽度。";

@@ -314,10 +314,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "menu.remote.missionControl",
             "menu.remote.showDesktop",
             "menu.remote.hotkeys",
+            "menu.remote.pasteUnicode",
         ]
         let actions: [Selector] = [#selector(remoteMissionControl),
                                    #selector(remoteShowDesktop),
-                                   #selector(remoteHotkeyHelp)]
+                                   #selector(remoteHotkeyHelp),
+                                   #selector(remotePasteUnicode)]
         for (key, action) in zip(entries, actions) {
             let item = NSMenuItem(title: L.t(key), action: action, keyEquivalent: "")
             item.target = self
@@ -339,6 +341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func remoteMissionControl() { clientController?.showMissionControl() }
     @objc private func remoteShowDesktop() { clientController?.showDesktop() }
     @objc private func remoteHotkeyHelp() { clientController?.showHotkeyHelp() }
+    @objc private func remotePasteUnicode() { clientController?.pasteUnicodeText() }
 
     private func updateRoleMenu() {
         guard let roleMenu else { return }

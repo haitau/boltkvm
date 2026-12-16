@@ -265,6 +265,12 @@ enum RemoteAction: UInt8 {
     /// independent — and an old server ignores the unknown byte.
     /// Appended, never renumbered — see `lockScreen`.
     case requestKeyframe = 12
+
+    /// Unicode committed text：payload = [12+1=13, flags UInt64 BE, UTF-8 bytes]。
+    /// 主控端「粘贴为 Unicode 文本」用 CGEventKeyboardSetUnicodeString 在被控端
+    /// 直接注入已提交文本，不经过远端剪贴板 + ⌘V（那条路会覆盖用户剪贴板、
+    /// 在非 ASCII/中文输入法下会触发 composition）。
+    case unicodeText = 13
 }
 
 /// Whether ending the remote session now must ask the controlled Mac to lock

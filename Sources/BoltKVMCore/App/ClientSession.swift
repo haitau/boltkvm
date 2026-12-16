@@ -524,6 +524,24 @@ final class ClientSession: @unchecked Sendable {
         }
     }
 
+    /// 把已提交的文本作为 Unicode 键盘事件注入远端（不碰远端剪贴板）。
+    /// payload：[action, flags(8B BE), UTF-8 text]；command 走 critical 队列，
+    /// 文本很短却丢了就会变成「粘贴没反应」，不能排在视频积压后面。
+    func sendUnicodeText(_ text: String, flags: UInt64) {
+        guard let conn, isActive, !text.isEmpty else { return }
+        let bytes = text.utf8.count
+        guard let payload = UnicodeTextWire.makePayload(text, flags: flags) else {
+            log("input: unicode text rejected (\(bytes) bytes); use clipboard")
+            return
+        }
+        do {
+            try conn.send(packet(type: .command, payload: payload))
+            log("input: sent unicode text (\(bytes) bytes)")
+        } catch {
+            log("input: unicode text send failed: \(error)")
+        }
+    }
+
     /// Closing the controller is an intentional disconnect, not a dropped
     /// network. If this session was playing the remote's audio, pause its Now
     /// Playing app first; otherwise the controlled Mac's output is unmuted on

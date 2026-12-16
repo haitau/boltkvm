@@ -125,6 +125,20 @@ extension Server {
             if codec.usesGpuRawTiles { gpuRawHasBaseline = false }
             if codec.usesGpuDiffTiles { autoHybridHasBaseline = false }
             lock.unlock()
+        case .unicodeText:
+            // payload: [action, flags UInt64 BE, UTF-8 committed text]。不记录
+            // 文本本身（可能是密码/验证码），只记长度与修饰键。
+            guard let parsed = UnicodeTextWire.parse(payload) else { return }
+            let (text, flags) = (parsed.text, parsed.flags)
+            log("input: unicode committed text (\(text.utf8.count) bytes, flags=0x\(String(flags, radix: 16)))")
+            lock.lock()
+            let injector = unicodeTextInjector
+            lock.unlock()
+            if let injector {
+                injector(text, flags)
+            } else {
+                postUnicodeText(text, flags: flags)
+            }
         default:
             performRemote(action)
         }

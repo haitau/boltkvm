@@ -198,6 +198,10 @@ final class Server: NSObject, SCStreamOutput {
     /// 并等 `onEncoded` 回报实际入队结果后才决定是否 seed 基线。
     var gpuRawEncodeBoxes: [Int64: GpuRawEncodeBox] = [:]
 
+    /// Unicode 提交文本注入器（可替换以便单测钉住 chunk/flags，不影响真实
+    /// CGEvent 投递）。默认走 `postUnicodeText`。
+    var unicodeTextInjector: ((String, UInt64) -> Void)?
+
     // MARK: auto-hybrid-prores（GPU diff + LZ4 脏块 + ProRes 422 动态回退，opt-in）
 
     /// GPU 差分引擎（与 gpu-raw 同实现，但脏块经 LZ4 压缩走 tileFrame）。

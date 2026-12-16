@@ -78,11 +78,25 @@ tccutil reset Accessibility io.github.boltkvm
 
 ### 切换编码器（ProRes / HEVC / Hybrid / Hybrid-ProRes / GPU-Raw / Auto-Hybrid-ProRes）
 
-被控端 GUI 面板暂未提供编码器下拉项，默认使用 `prores`。如需切换为 `hybrid`（打字/小改动走无损脏矩形 LZ4 贴片，实测到屏 P50 ~3 ms、码率较 ProRes 降约 20 倍；大幅动态回退 HEVC，当前 6K 动态编码延迟偏高）、`hybrid-prores`（同一脏矩形通路，整帧回退改为 ProRes 422 以避开 6K HEVC 动态编码延迟）、`hevc` 或 `gpu-raw`（Metal GPU 裸块直传，仅适合打字/小更新等低动态场景；裸块无压缩，持续动画时流量可达数百 Mbps 以上，高动态会自动回退 ProRes 整帧），可在被控端执行后在菜单栏重启服务：
+被控端 GUI 面板的「会话档位」覆盖常见组合，改完自动重启 helper；无需再手工 `defaults write`：
+
+| 档位 | codec / 质量 | 适用 |
+|---|---|---|
+| Auto | `prores` / 原生像素 | 稳妥默认，像素完美 |
+| Quality | `hybrid-prores` / 原生像素 | 无损脏矩形贴片 + ProRes 422 回退（4:4:4） |
+| Latency | `hybrid` / 限宽流 | 打字/小改动走 LZ4 脏矩形（到屏 P50 ~3 ms），大幅动态回退 HEVC（6K 动态编码延迟偏高） |
+
+更细粒度的实验性模式（`hevc`、`gpu-raw` 裸块直传仅适合低动态、`auto-hybrid-prores` GPU 精确差分 + LZ4 + ProRes 动态回退）仍可用下面的高级方式设置后重启服务：
 
 ```bash
 defaults write io.github.boltkvm server.codec hybrid   # 可选 prores / hevc / hybrid / hybrid-prores / gpu-raw / auto-hybrid-prores
 ```
+
+### 粘贴为 Unicode 文本
+
+主控菜单栏「管理 → 粘贴为 Unicode 文本」读取主控剪贴板的纯文本，按已提交（committed）文本经 Unicode 键盘事件注入被控端，**不走远端剪贴板 + ⌘V**：不会覆盖远端剪贴板，也不会在中文/emoji 输入法下产生中间 composition 状态。非常适合中文、emoji 与验证码等需要一次成字的内容；大段文本仍建议用剪贴板同步。
+
+诊断：`boltkvm doctor` 输出 Metal 设备、可用 codec、当前会话档位、TCC 权限与 `--bind auto` 候选；`boltkvm selftest` 验证线格式、输入事件与 Unicode 分块边界（无 XCTest 环境也可运行）。
 
 ## 远端系统快捷键
 

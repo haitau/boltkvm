@@ -18,7 +18,7 @@ final class ServerSettingsModel: ObservableObject {
     @Published var canCopyPassword = false
     @Published var resolutionKeys: [String] = []
     @Published var resolutionSelection = ""
-    @Published var qualityStandard = true
+    @Published var sessionProfile: SessionProfile = .auto
     @Published var portText = ""
 
     weak var server: ServerAppController?
@@ -58,7 +58,13 @@ final class ServerSettingsModel: ObservableObject {
         }
         resolutionKeys = options.map { "\($0.0)x\($0.1)" }
         resolutionSelection = current
-        qualityStandard = Prefs.serverQuality == "standard"
+        if let stored = Prefs.serverSessionProfile,
+           let profile = SessionProfile(rawValue: stored) {
+            sessionProfile = profile
+        } else {
+            sessionProfile = SessionProfileResolver.profile(
+                codec: Prefs.serverCodec, quality: Prefs.serverQuality) ?? .auto
+        }
         portText = String(Prefs.serverPort)
         updateStatus(server?.statusText ?? "", connected: server?.clientConnected == true,
                      needsPermission: server?.needsScreenRecording == true)
@@ -82,7 +88,10 @@ final class ServerSettingsModel: ObservableObject {
         if resolutionKeys.contains(resolutionSelection) {
             Prefs.serverDisplaySize = resolutionSelection
         }
-        Prefs.serverQuality = qualityStandard ? "standard" : "pixel"
+        let profile = SessionProfileResolver.config(for: sessionProfile)
+        Prefs.serverSessionProfile = sessionProfile.rawValue
+        Prefs.serverCodec = profile.codecName
+        Prefs.serverQuality = profile.quality
         let port = Int(portText) ?? Prefs.serverPort
         Prefs.serverPort = max(1, min(65535, port))
         // Resolution/quality/port only take effect on a fresh helper process.
@@ -248,15 +257,20 @@ struct ServerSettingsView: View {
                 Button(L.t("server.panel.custom")) { model.addCustomResolution() }
                     .buttonStyle(.bordered)
             }
-            LabeledRow(label: L.t("server.menu.quality")) {
-                Picker("", selection: $model.qualityStandard) {
-                    Text(L.t("server.menu.quality.standard")).tag(true)
-                    Text(L.t("server.menu.quality.pixel")).tag(false)
+            LabeledRow(label: L.t("server.panel.profile")) {
+                Picker("", selection: $model.sessionProfile) {
+                    ForEach(SessionProfile.allCases) { profile in
+                        Text(L.t(profile.localizationKey)).tag(profile)
+                    }
                 }
                 .labelsHidden()
                 .frame(width: 240)
-                .onChange(of: model.qualityStandard) { model.settingsChanged() }
+                .onChange(of: model.sessionProfile) { model.settingsChanged() }
             }
+            Text(L.t(model.sessionProfile.detailKey))
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             LabeledRow(label: L.t("server.panel.port")) {
                 TextField("", text: $model.portText)
                     .frame(width: 100)

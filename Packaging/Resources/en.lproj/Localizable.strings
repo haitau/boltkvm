@@ -159,3 +159,10 @@
 "client.hotkeys.spotlight" = "Remote Spotlight";
 "client.hotkeys.quit" = "Quit remote session (CLI fullscreen only)";
 "client.hotkeys.local" = "Local desktop / Mission Control / App Exposé (kept local, never forwarded)";
+"server.panel.profile" = "Session Profile";
+"server.panel.profile.auto" = "Auto";
+"server.panel.profile.quality" = "Quality";
+"server.panel.profile.latency" = "Latency";
+"server.panel.profile.auto.detail" = "ProRes 422 at native pixel size — the safe default.";
+"server.panel.profile.quality.detail" = "Lossless dirty-rect tiles with ProRes 422 fallback (4:4:4).";
+"server.panel.profile.latency.detail" = "LZ4 dirty-rect tiles with HEVC fallback and a capped stream width.";

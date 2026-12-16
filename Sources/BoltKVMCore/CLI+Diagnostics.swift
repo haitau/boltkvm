@@ -50,6 +50,10 @@ extension CLI {
         print("\(mark(post)) Accessibility / post events (CGPreflightPostEventAccess)")
         print("\(mark(ax)) Accessibility trust (AXIsProcessTrusted)")
         if role == "server" || role == "all" {
+            print("metal device: \(GpuDirtyTileDiffer.metalDeviceName ?? "none")")
+            print("codecs: prores / hevc / hybrid / hybrid-prores / gpu-raw / auto-hybrid-prores")
+            print("session profile: \(Prefs.serverSessionProfile ?? "auto (inferred)")")
+            print("unicode text injection: available (CGEventKeyboardSetUnicodeString)")
             // What `--bind auto` sees right now: the candidates it walks and the
             // one it would choose. Diagnosing "被控端没有监听" without this means
             // guessing whether the bridge or a wired port carries an address.
@@ -602,6 +606,35 @@ extension CLI {
         if let f = StreamFormat.decode(gpuRawFmt.encode()) {
             check(f.codec == .gpuRawTile && f.parameterSets.isEmpty, "gpuRawTile format decode (rawTileFrame negotiation)")
         } else { check(false, "gpuRawTile format decode") }
+
+        let autoFmt = StreamFormat(width: 3840, height: 2160, codec: .autoHybridProRes, parameterSets: [])
+        if let f = StreamFormat.decode(autoFmt.encode()) {
+            check(f.codec == .autoHybridProRes && f.parameterSets.isEmpty, "autoHybridProRes format decode (GPU diff + LZ4)")
+        } else { check(false, "autoHybridProRes format decode") }
+
+        do {
+            // Unicode committed text: wire 往返与代理对安全的分块边界。
+            let sample = "你好😀 Swift"
+            let payload = UnicodeTextWire.makePayload(sample, flags: 0x1234)
+            check(payload.flatMap { UnicodeTextWire.parse($0)?.text } == sample, "unicode text wire roundtrip")
+            check(UnicodeTextWire.parse(Data([RemoteAction.unicodeText.rawValue])) == nil,
+                  "unicode text malformed payload rejected")
+            let emoji = String(repeating: "😀", count: 2)
+            let blocks = UnicodeTextChunker.chunks(emoji, maxUnits: 3)
+            check(blocks.map(\.count) == [2, 2] && blocks.flatMap { $0 } == Array(emoji.utf16),
+                  "unicode text chunker keeps surrogate pairs")
+        }
+
+        do {
+            var ledger = FrameLedger(capacity: 4)
+            let f1 = ledger.beginFrame(), f2 = ledger.beginFrame()
+            _ = ledger.complete(frameID: f1, kind: .proresFrame, capturePTSMicros: 1,
+                                admission: .admitted, advanceBaseline: true)
+            _ = ledger.complete(frameID: f2, kind: .lz4Tiles, capturePTSMicros: 2,
+                                admission: .dropped, advanceBaseline: false)
+            check(ledger.baselineID == 1 && ledger.droppedCount == 1,
+                  "frame ledger advances baseline only on admission")
+        }
 
         do {
             // gpu-raw: fail-closed checks on the fixed 64x64 BGRA tile payload.

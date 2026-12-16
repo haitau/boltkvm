@@ -192,6 +192,13 @@ enum Prefs {
         get { d.string(forKey: "server.codec") ?? "prores" }
         set { d.set(newValue, forKey: "server.codec") }
     }
+
+    /// GUI 会话档位（Auto / Quality / Latency）。显式选择先于 codec/quality
+    /// 推断；老部署没有这个键，面板用 profile(codec:quality:) 反推。
+    static var serverSessionProfile: String? {
+        get { d.string(forKey: "server.sessionProfile") }
+        set { d.set(newValue, forKey: "server.sessionProfile") }
+    }
 }
 
 /// Parses the W×H text used by the custom resolution dialogs. Odd logical sizes

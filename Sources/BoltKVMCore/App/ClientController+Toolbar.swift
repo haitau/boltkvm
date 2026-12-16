@@ -47,6 +47,17 @@ extension ClientController {
     // MARK: - Remote system shortcuts
 
     /// Mission Control (Spaces overview).
+    /// 把主控剪贴板里的已提交文本作为 Unicode 键盘事件注入远端。
+    /// 与剪贴板同步 + ⌘V 不同：不覆盖远端剪贴板、不触发中文输入法 composition；
+    /// 用于中文/emoji/验证码等需要「一次成字」的场景。
+    @objc func pasteUnicodeText() {
+        guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else {
+            log("input: unicode paste skipped — clipboard has no plain text")
+            return
+        }
+        session?.sendUnicodeText(text, flags: 0)
+    }
+
     @objc func showMissionControl() {
         // Mission Control is a mode, not an action: you have to be able to leave
         // it, and with forwarding off there is no Esc. Say so instead of

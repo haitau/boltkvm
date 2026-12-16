@@ -201,6 +201,9 @@ func performRemoteAction(_ action: RemoteAction) {
         // Handled by Server's injected lock closure; this generic dispatcher
         // posts synthetic events, and screen lock is not one of those.
         return
+    case .unicodeText:
+        // 由 handleCommand 直接注入，不经过系统 UI 快捷路径。
+        break
     case .requestKeyframe:
         // Handled by Server's encoder state (force a keyframe on the next
         // captured frame); nothing to synthesise here.
