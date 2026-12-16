@@ -24,7 +24,7 @@ extension Server {
         if flags.contains(.frameDropped) { dropped += 1 }
         let sbuf = sampleBuffer
         let ok = sbuf != nil && status == noErr
-        if ok { encoded += 1 }
+        if ok { encoded += 1; displayUpdates += 1 }
         lock.unlock()
 
         // T4: everything between the two critical sections below reads only
@@ -220,6 +220,7 @@ extension Server {
     func reportLine() {
         lock.lock()
         let c = captured, e = encoded, s = sent, d = dropped, b = bytes, k = keyframes
+        let du = displayUpdates
         let t = tilesSent, td = tilesDropped, tb = tilesBytes
         let rts = rawTilesSent, rtd = rawTilesDropped, rtb = rawTilesBytes, rpf = gpuRawProResFrames
         let lat = latencyCount > 0 ? latencySum / Double(latencyCount) : 0
@@ -233,7 +234,7 @@ extension Server {
             modeLine = ""
         }
         lock.unlock()
-        let fps = elapsed > 0 ? Double(e) / elapsed : 0
+        let fps = elapsed > 0 ? Double(du) / elapsed : 0
         let mbps = elapsed > 0 ? Double(b) * 8 / elapsed / 1e6 : 0
         let audioLine = audioEnabled ? String(format: " audio=%d pkts/%.1fMbps", audioPackets, elapsed > 0 ? Double(audioBytes) * 8 / elapsed / 1e6 : 0) : ""
         let tileLine = codec.usesTiles

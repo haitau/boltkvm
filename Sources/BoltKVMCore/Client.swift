@@ -43,7 +43,11 @@ final class VideoDecoder {
     private var format: CMFormatDescription?
     private let lock = NSLock()
 
-    var renderer: Renderer?
+    var renderer: Renderer? {
+        didSet {
+            renderer?.onRawTileOverflow = { [weak self] in self?.noteRawTileOverflow() }
+        }
+    }
     private var serverToLocalOffsetMicros: Int64 = 0
     private var clockSyncRTTms: Double = .infinity
     private var warnedClock = false
@@ -353,8 +357,21 @@ final class VideoDecoder {
     /// server must force a keyframe or the picture stays corrupted until the
     /// next IDR; rate-limited so a congested stream cannot flood the link.
     private func noteFrameLost() {
+        lock.lock()
         let allowed = keyframeRequests.shouldRequest(
             now: DispatchTime.now().uptimeNanoseconds, needsKeyframes: needsKeyframes)
+        lock.unlock()
+        guard allowed else { return }
+        onRequestKeyframe?()
+    }
+
+    /// gpu-raw 裸块队列溢出：Renderer 丢弃最旧帧会造成缺块，必须请求服务端
+    /// 整帧重锚定。gpu-raw 的子编码是 ProRes，`needsKeyframes == false` 不适用
+    /// 丢帧门控，所以这里显式绕过该标志，只保留同一时间间隔限速。
+    func noteRawTileOverflow(now: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        lock.lock()
+        let allowed = keyframeRequests.shouldRequest(now: now, needsKeyframes: true)
+        lock.unlock()
         guard allowed else { return }
         onRequestKeyframe?()
     }

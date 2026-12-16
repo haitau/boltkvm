@@ -82,6 +82,8 @@ extension Server {
     /// the same closed/queue-byte guards the frame path uses. Callers must
     /// NOT hold `lock` (the queue admission below takes it).
     private func sendTileChunks(_ chunks: [(payload: Data, bytes: Int)], ptsMicros: Int64) {
+        guard !chunks.isEmpty else { return }
+        lock.lock(); displayUpdates += 1; lock.unlock()
         for chunk in chunks {
             let length = chunk.payload.count
             lock.lock()

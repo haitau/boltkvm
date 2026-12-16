@@ -491,6 +491,44 @@ final class GpuRawServerTests: XCTestCase {
         XCTAssertEqual(stub.frameCount(), framesBefore, "收敛后的同内容帧不得再发整帧")
     }
 
+    // MARK: 客户端溢出重锚定（.requestKeyframe）
+
+    /// 客户端裸块队列溢出（Renderer 丢旧帧导致缺块）会发 `.requestKeyframe`；
+    /// gpu-raw 会话必须清基线，下一帧走 ProRes 整帧重锚定，而不是继续发
+    /// 增量裸块；锚定完成后裸块路径恢复。
+    func testClientRequestKeyframeReanchorsGpuRaw() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            return XCTFail("本用例需要真实 Metal 设备")
+        }
+        let stub = StubCollectTransport()
+        let server = Server(width: 1920, height: 1080, codec: .gpuRawTile,
+                            connection: stub, dumpPath: nil)
+        let session = try installProResEncoder(on: server)
+        defer { VTCompressionSessionInvalidate(session) }
+        let f1 = try XCTUnwrap(makeFrame(width: 1920, height: 1080, fill: 0x71))
+        try anchor(server: server, frame: f1, pts: 1)
+        XCTAssertTrue(waitForFrameCount(stub, count: 1), "锚定帧上线")
+
+        // 客户端上报裸块队列溢出。
+        server.handleCommand(Data([RemoteAction.requestKeyframe.rawValue]))
+        XCTAssertFalse(server.gpuRawHasBaseline, "requestKeyframe 必须废除 gpu-raw 基线")
+
+        let f2 = try XCTUnwrap(copyFrame(f1))
+        paintTile(f2, tx: 3, ty: 3, value: 0x99)
+        server.handleGpuRawFrame(pb: f2, pts: CMTime(value: 2, timescale: 600))
+        XCTAssertTrue(server.gpuRawHasBaseline, "重锚定投递成功后恢复基线")
+        XCTAssertTrue(waitForFrameCount(stub, count: 2), "下一帧必须发 ProRes 整帧重锚定")
+        XCTAssertEqual(stub.rawTileFrameCount(), 0, "重锚定帧不发裸块")
+        XCTAssertEqual(server.gpuRawProResFrames, 2)
+
+        // 重锚定后恢复增量裸块。
+        let f3 = try XCTUnwrap(copyFrame(f2))
+        paintTile(f3, tx: 4, ty: 3, value: 0xAA)
+        server.handleGpuRawFrame(pb: f3, pts: CMTime(value: 3, timescale: 600))
+        XCTAssertTrue(waitFor(rawTileFrames: stub, count: 1), "重锚定后裸块路径恢复")
+        XCTAssertEqual(server.gpuRawProResFrames, 2, "正常增量帧不计回退帧")
+    }
+
     // MARK: 替身与轮询
 
     /// 收集型传输：send 只记账不真发网（rawTileFrame 的 payload 引用着环形

@@ -148,6 +148,7 @@ extension Server {
             if enqueued == chunks.count {
                 // 全部分片入队成功：基线推进到本帧。Data 的 deallocator 在
                 // 分片发完释放时归还环形槽。
+                lock.lock(); displayUpdates += 1; lock.unlock()
                 differ.commitBaseline()
             } else {
                 // 拥塞丢弃：不再保留旧基线让后续帧重发累积脏块——6K 真机实测

@@ -211,6 +211,15 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// 元素是零拷贝载荷视图，draw() 时才 memcpy 进 staging buffer。
     private var pendingRawTiles: [(frame: RawTileFrameView, micros: Int64)] = []
     private var pendingRawTileMicros: Int64 = 0
+    private var pendingRawTileBytes = 0
+    /// 裸块队列的帧数/字节上限：GPU blit/呈屏阻塞或整帧解码慢时 delta 会
+    /// 无限堆积。超限丢弃最旧批次时区域会缺块，必须请求服务端整帧重锚定。
+    static let maxPendingRawFrames = 32
+    static let maxPendingRawBytes = 32 << 20
+    /// 队列溢出时回调（包循环线程）。VideoDecoder 接线为限速的
+    /// requestKeyframe 上行；服务端 gpu-raw 收到后废除基线，下一帧发 ProRes
+    /// 整帧重锚定。
+    var onRawTileOverflow: (() -> Void)?
     /// T7（2026-12-15 6K 真机残影）：已送进 VideoToolbox、尚未回调落屏的整帧
     /// 采集时间。迟到的 ProRes 整帧会整幅覆盖 baseTexture——如果更晚的裸块
     /// 先到了并落屏，就会永久丢失（服务端基线已推进，不会再发）。裸块只有
@@ -251,6 +260,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         // 新纹理内容未知：旧裸块不得落屏（gpu-raw 与 hybrid 共用本入口）。
         pendingRawTiles.removeAll(keepingCapacity: true)
         pendingRawTileMicros = 0
+        pendingRawTileBytes = 0
         pendingVideoDecodes.removeAll(keepingCapacity: true)
         lock.unlock()
         log("render: hybrid persistent texture \(width)x\(height) bgra8Unorm storage=\(desc.storageMode == .managed ? "managed" : "shared")")
@@ -269,6 +279,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         // 纹理没了：gpu-raw 裸块也无处可落，一并清掉。
         pendingRawTiles.removeAll(keepingCapacity: true)
         pendingRawTileMicros = 0
+        pendingRawTileBytes = 0
         pendingVideoDecodes.removeAll(keepingCapacity: true)
         lock.unlock()
     }
@@ -314,12 +325,47 @@ final class Renderer: NSObject, MTKViewDelegate {
     func submitRawTiles(_ frame: RawTileFrameView, captureLocalMicros: Int64) {
         lock.lock()
         pendingRawTiles.append((frame: frame, micros: captureLocalMicros))
+        pendingRawTileBytes += frame.payload.count
         if captureLocalMicros > pendingRawTileMicros { pendingRawTileMicros = captureLocalMicros }
+        let overflowed = trimRawTileQueueLocked()
         let schedule = !useDisplayLink && !drawScheduled
         if schedule { drawScheduled = true }
         lock.unlock()
+        if overflowed { notifyRawTileOverflow() }
         guard schedule else { return }
         scheduleDraw()
+    }
+
+    /// 队列裁剪纯函数：按到达顺序丢弃最旧条目，直到同时满足帧数与字节
+    /// 上限。返回应丢弃的条数；供 `trimRawTileQueueLocked` 与单测共用。
+    static func trimRawTileQueue(payloadBytes: [Int], maxFrames: Int, maxBytes: Int) -> Int {
+        var count = payloadBytes.count
+        var bytes = payloadBytes.reduce(0, +)
+        var drop = 0
+        while drop < count, (count - drop > maxFrames || bytes > maxBytes) {
+            bytes -= payloadBytes[drop]
+            drop += 1
+        }
+        return min(drop, count)
+    }
+
+    /// Must hold lock. Drops oldest entries over the frame/byte caps and returns
+    /// true when anything had to be dropped (caller requests a re-anchor).
+    private func trimRawTileQueueLocked() -> Bool {
+        let drop = Self.trimRawTileQueue(payloadBytes: pendingRawTiles.map { $0.frame.payload.count },
+                                         maxFrames: Self.maxPendingRawFrames,
+                                         maxBytes: Self.maxPendingRawBytes)
+        guard drop > 0 else { return false }
+        for entry in pendingRawTiles.prefix(drop) {
+            pendingRawTileBytes -= entry.frame.payload.count
+        }
+        pendingRawTiles.removeFirst(drop)
+        pendingRawTileMicros = pendingRawTiles.map(\.micros).max() ?? 0
+        return true
+    }
+
+    private func notifyRawTileOverflow() {
+        onRawTileOverflow?()
     }
 
     /// GPU time per presented frame (submit → command buffer completion), in ms.
@@ -553,8 +599,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard !entries.isEmpty else { return }
         lock.lock()
         pendingRawTiles = entries + pendingRawTiles
+        pendingRawTileBytes += entries.reduce(0) { $0 + $1.frame.payload.count }
         pendingRawTileMicros = max(pendingRawTileMicros, entries.map(\.micros).max() ?? 0)
+        let overflowed = trimRawTileQueueLocked()
         lock.unlock()
+        if overflowed { notifyRawTileOverflow() }
     }
 
     /// Completion-handler hook: pumps the redraw that a busy-`inFlight` draw
@@ -590,6 +639,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let rawFrames = rawEntries.map(\.frame)
         let rawMicros = rawEntries.map(\.micros).max() ?? 0
         pendingRawTileMicros = pendingRawTiles.map(\.micros).max() ?? 0
+        pendingRawTileBytes = pendingRawTiles.reduce(0) { $0 + $1.frame.payload.count }
         guard pb != nil || !tiles.isEmpty || !rawFrames.isEmpty else { lock.unlock(); return }
         // A video frame and tile patches can be pending together; the video
         // frame is the later picture, so it wins the latency accounting (the

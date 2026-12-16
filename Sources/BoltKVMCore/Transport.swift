@@ -827,6 +827,17 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
         return closedFlag
     }
 
+    /// 监听侧出队判定：已 close() 或入站流已 EOF 的引擎不可再交付给调用方
+    /// （连接在排队期间被对端关掉/自身关闭），否则 waitConnection 会把一条
+    /// 死会话当新连接交出去。
+    internal func isAcceptableForListener() -> Bool {
+        if isClosed() { return false }
+        mergedCondition.lock()
+        let eof = mergedEOF
+        mergedCondition.unlock()
+        return !eof
+    }
+
     private func setConnection(_ conn: NetworkConnection<QUIC>?) {
         stateLock.lock()
         connection = conn
@@ -1445,17 +1456,41 @@ final class QUICListener: QUICListenerHandle, @unchecked Sendable {
         acceptLock.unlock()
     }
 
+    /// 已就位但等待取走的会话数（单测观测）。
+    internal var pendingReadyCount: Int {
+        acceptLock.lock(); defer { acceptLock.unlock() }
+        return readyQueue.count
+    }
+
     /// 等一条连接 + 四条流就位；nil = 超时或监听已失败（监听继续活着，可
     /// 再等）。在信号量上等队首就位连接，无轮询、无固定唤醒间隔。
+    /// 出队时跳过已关闭/已 EOF 的引擎（排队期间对端断开或引擎被 close），
+    /// 并回收它们留下的 acceptSignal 计数，避免把死会话交付出去或让后续
+    /// 等待被陈旧信号空转唤醒。
     func waitConnection(timeoutSeconds: Double) throws -> QUICTransport? {
         let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(max(0.05, timeoutSeconds) * 1e9)
         while true {
             acceptLock.lock()
-            let next = readyQueue.isEmpty ? nil : readyQueue.removeFirst()
+            var next: QUICEngine?
+            var dead: [QUICEngine] = []
+            while !readyQueue.isEmpty {
+                let candidate = readyQueue.removeFirst()
+                if candidate.isAcceptableForListener() {
+                    next = candidate
+                    break
+                }
+                dead.append(candidate)
+            }
             let failed = listenerFailed != nil
             acceptLock.unlock()
+            for engine in dead { engine.close() }
             if let next { return QUICTransport(engine: next) }
             if failed { return nil }
+            // 丢弃了 dead.count 条引擎后会多出同样数量的陈旧信号计数：
+            // 非阻塞排空，保证信号量与队列长度一致。
+            if !dead.isEmpty {
+                while acceptSignal.wait(timeout: .now()) == .success {}
+            }
             let now = DispatchTime.now().uptimeNanoseconds
             if now >= deadline { return nil }
             _ = acceptSignal.wait(timeout: .now() + Double(deadline - now) / 1e9)

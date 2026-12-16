@@ -116,13 +116,13 @@ extension Server {
         case .lockScreen:
             lockScreen()
         case .requestKeyframe:
-            // Client-side HEVC drop (decode queue full / decode failure):
-            // re-anchor the stream with a forced keyframe on the next captured
-            // frame. Harmless for ProRes (every frame is an I-frame) and never
-            // sent by ProRes clients.
-            log("encoder: keyframe requested by client")
+            // Client-side HEVC drop (decode queue full / decode failure) or
+            // gpu-raw 裸块队列溢出：HEVC 强制下一帧 IDR；gpu-raw 废除当前
+            // 基线，下一帧走 ProRes 整帧重锚定（整体覆盖客户端纹理）。
+            log("encoder: keyframe/re-anchor requested by client")
             lock.lock()
             forceKeyframe = true
+            if codec.usesGpuRawTiles { gpuRawHasBaseline = false }
             lock.unlock()
         default:
             performRemote(action)

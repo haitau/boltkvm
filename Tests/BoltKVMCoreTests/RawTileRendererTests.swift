@@ -246,6 +246,47 @@ final class RawTileRendererTests: XCTestCase {
         XCTAssertEqual(p4.held.map(\.micros), [50, 100, 150])
     }
 
+    // MARK: - 裸块队列上限与溢出重锚定
+
+    /// Renderer 裸块队列裁剪纯函数：超帧数/超字节时按到达顺序丢最旧，
+    /// 未超限返回 0；同时超限以两者都满足为准。
+    func testTrimRawTileQueuePureFunction() {
+        XCTAssertEqual(Renderer.trimRawTileQueue(payloadBytes: [10, 10, 10],
+                                                  maxFrames: 32, maxBytes: 1_000), 0,
+                       "未超限不丢弃")
+        XCTAssertEqual(Renderer.trimRawTileQueue(payloadBytes: Array(repeating: 10, count: 40),
+                                                  maxFrames: 32, maxBytes: 1_000), 8,
+                       "40 帧上限 32 → 丢最旧 8 帧")
+        XCTAssertEqual(Renderer.trimRawTileQueue(payloadBytes: [600, 500, 100],
+                                                  maxFrames: 32, maxBytes: 1_000), 1,
+                       "字节 1200 超 1000 → 丢最旧 600 后 600 不超限")
+        XCTAssertEqual(Renderer.trimRawTileQueue(payloadBytes: [600, 600, 600],
+                                                  maxFrames: 32, maxBytes: 1_000), 2,
+                       "三个 600 需丢两个才 ≤ 1000")
+        XCTAssertEqual(Renderer.trimRawTileQueue(payloadBytes: [900, 900],
+                                                  maxFrames: 1, maxBytes: 1_000), 1,
+                       "帧数与字节同时超限")
+        XCTAssertEqual(Renderer.trimRawTileQueue(payloadBytes: [], maxFrames: 32, maxBytes: 1_000), 0)
+        XCTAssertEqual(Renderer.trimRawTileQueue(payloadBytes: [5], maxFrames: 0, maxBytes: 0), 1,
+                       "极端上限 0 时全部丢弃")
+    }
+
+    /// gpu-raw 裸块队列溢出必须绕过 `needsKeyframes=false`（ProRes 子编码）
+    /// 限速请求 `requestKeyframe`，且同一间隔内不重复发。
+    func testRawTileOverflowRequestsReanchorRateLimited() throws {
+        let dec = VideoDecoder()
+        try dec.configure(StreamFormat(width: 3840, height: 2160, codec: .gpuRawTile,
+                                       parameterSets: []))
+        var requests = 0
+        dec.onRequestKeyframe = { requests += 1 }
+        // 600ms 间隔内两次溢出只触发一次；超过间隔后才再次触发。
+        dec.noteRawTileOverflow(now: 1_000_000_000)
+        dec.noteRawTileOverflow(now: 1_100_000_000)
+        XCTAssertEqual(requests, 1, "溢出重锚定请求必须限速")
+        dec.noteRawTileOverflow(now: 1_400_000_000)
+        XCTAssertEqual(requests, 2, "超过 300ms 间隔后可再次请求")
+    }
+
     // MARK: - 真实 Metal 设备上的 blit 往返
 
     private func makeBaseTexture(_ device: MTLDevice, width: Int, height: Int) throws -> MTLTexture {

@@ -73,6 +73,12 @@ final class Server: NSObject, SCStreamOutput {
     var audioConversionErrorLogged = false
 
     private var stream: SCStream?
+    /// SCK 采样回调队列。stop() 先停采集、在这两个队列上做同步屏障等
+    /// 在途回调退出，再释放 hybrid/gpu-raw/VT 资源，避免回调访问已复位状态。
+    private var captureQueue: DispatchQueue?
+    private var audioQueue: DispatchQueue?
+    /// stop() 置位后采样回调直接返回，防止停采集期间的迟到回调继续编码/发送。
+    private var stoppingCapture = false
     /// gpu-raw 单测注入真实 ProRes 编码器用的可写点（生产只由 start() 赋值）。
     var session: VTCompressionSession?
     let sendQueue = DispatchQueue(label: "boltkvm.send")
@@ -93,6 +99,10 @@ final class Server: NSObject, SCStreamOutput {
 
     var captured = 0
     var encoded = 0
+    /// 实际产生画面更新的帧数：VT 整帧编码成功或一帧无损/裸块分片发出各计
+    /// 一次。hybrid/gpu-raw 在 tile 模式下静默期 `encoded` 不增长，fps 统计
+    /// 与 `fps < 10` 采集节流告警必须以此为口径，否则会被误判为无输出。
+    var displayUpdates = 0
     var sent = 0
     var dropped = 0
     var bytes = 0
@@ -510,9 +520,14 @@ final class Server: NSObject, SCStreamOutput {
         }
 
         let stream = SCStream(filter: filter, configuration: config, delegate: nil)
-        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: DispatchQueue(label: "boltkvm.capture", qos: .userInteractive))
+        let captureQ = DispatchQueue(label: "boltkvm.capture", qos: .userInteractive)
+        let audioQ = DispatchQueue(label: "boltkvm.audio", qos: .userInteractive)
+        lock.lock(); stoppingCapture = false; lock.unlock()
+        captureQueue = captureQ
+        audioQueue = audioQ
+        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQ)
         if audioEnabled {
-            try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: DispatchQueue(label: "boltkvm.audio", qos: .userInteractive))
+            try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQ)
         }
         try await stream.startCapture()
         self.stream = stream
@@ -569,6 +584,15 @@ final class Server: NSObject, SCStreamOutput {
 
     func stop() async {
         let audioState = takeClientAudioState()
+        // 生命周期顺序：先停采集并在采样队列上同步等待在途回调退出，再拆
+        // hybrid/gpu-raw/VT 资源。旧顺序先释放 differ/基线再停采集，停采集
+        // 期间的迟到回调仍会进入 handleHybridFrame/handleGpuRawFrame，访问
+        // 已复位的基线或重建 differ。
+        let activeStream = markCaptureStopping()
+        if let activeStream {
+            try? await activeStream.stopCapture()
+        }
+        drainCaptureCallbacks()
         if audioState.active {
             // The client may have closed its window without sending a pause
             // (crash, network loss, or a race with the explicit command). Do
@@ -602,9 +626,6 @@ final class Server: NSObject, SCStreamOutput {
         hybrid.timer?.cancel()
         // gpu-raw（T4）：释放 differ 与 4 槽环形 MTLBuffer 引用（锁外释放）。
         _ = takeGpuRawTeardownState()
-        if let stream {
-            try? await stream.stopCapture()
-        }
         if let session {
             VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
             VTCompressionSessionInvalidate(session)
@@ -619,9 +640,32 @@ final class Server: NSObject, SCStreamOutput {
         }
     }
 
+    /// stop() 入口：置采集停止标志并返回待停的 stream（锁内取用，避开
+    /// Swift 6 对 async 体内直接加锁的限制）。
+    private func markCaptureStopping() -> SCStream? {
+        lock.lock()
+        stoppingCapture = true
+        closed = true
+        lock.unlock()
+        return stream
+    }
+
+    /// 在采样队列上做同步屏障：SCK 停止后可能仍有已入队回调，必须等它们
+    /// 全部返回到达屏障点，随后的资源释放才安全。
+    private func drainCaptureCallbacks() {
+        captureQueue?.sync {}
+        audioQueue?.sync {}
+        captureQueue = nil
+        audioQueue = nil
+    }
+
     // MARK: SCStreamOutput
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        lock.lock()
+        let stopping = stoppingCapture
+        lock.unlock()
+        if stopping { return }
         if type == .audio {
             if audioEnabled, CMSampleBufferIsValid(sampleBuffer) { handleAudio(sampleBuffer) }
             return
@@ -645,7 +689,8 @@ final class Server: NSObject, SCStreamOutput {
         // `encoded` only counts anchor/fallback frames. Pump it off the
         // capture cadence too, or the rawTiles counters stay invisible
         // until session end (observed 2026-12-15 dual-machine run).
-        let shouldReport = codec.usesGpuRawTiles && captured % 240 == 0
+        let shouldReport = (codec.usesGpuRawTiles
+            || (codec.usesTiles && dirtyState.mode == .tiles)) && captured % 240 == 0
         lock.unlock()
         if shouldDump { dumpFrame(pb) }
         if shouldReport { reportLine() }

@@ -11,13 +11,26 @@ import Network
 /// 队头阻塞 control（audio/clipboard 的消费与 T8 探针的多流隔离同构）。
 final class SessionPump {
     /// Traffic since the previous `onWindow` call (roughly one second).
+    /// `frames` counts `.frame` packets only; `updates` also counts each
+    /// distinct tileFrame/rawTileFrame display update (multi-chunk frames share
+    /// one ptsMicros and count once), so hybrid/gpu-raw sessions report a
+    /// truthful fps instead of 0 on quiet video stretches.
     struct Window {
         let packets: Int
         let frames: Int
+        let updates: Int
         let bytes: Int
         let seconds: Double
 
-        var fps: Double { seconds > 0 ? Double(frames) / seconds : 0 }
+        init(packets: Int, frames: Int, updates: Int? = nil, bytes: Int, seconds: Double) {
+            self.packets = packets
+            self.frames = frames
+            self.updates = updates ?? frames
+            self.bytes = bytes
+            self.seconds = seconds
+        }
+
+        var fps: Double { seconds > 0 ? Double(updates) / seconds : 0 }
         var mbps: Double { seconds > 0 ? Double(bytes) * 8 / seconds / 1e6 : 0 }
     }
 
@@ -91,7 +104,7 @@ final class SessionPump {
                 self.keyframeRequestLock.lock()
                 self.keyframeRequestSentAt = DispatchTime.now().uptimeNanoseconds
                 self.keyframeRequestLock.unlock()
-                log("hevc: client dropped frame; requested keyframe from server")
+                log("client requested keyframe/re-anchor from server")
             } catch {
                 log("hevc: keyframe request send failed: \(error)")
             }
@@ -134,7 +147,7 @@ final class SessionPump {
             return try runMultiStream(deadline: deadline)
         }
 
-        var winPackets = 0, winFrames = 0, winBytes = 0
+        var winPackets = 0, winFrames = 0, winUpdates = 0, winBytes = 0
         var last = DispatchTime.now().uptimeNanoseconds
         var lastLong = last
         while true {
@@ -146,13 +159,14 @@ final class SessionPump {
                 // 计数（packets/lastType/窗口总量）统一在 handleFrame 的锁内做，
                 // TCP 与 QUIC 两条路径口径一致。
                 try handleFrame(header, payload,
-                                window: &winPackets, winFrames: &winFrames, winBytes: &winBytes)
+                                window: &winPackets, winFrames: &winFrames,
+                                winUpdates: &winUpdates, winBytes: &winBytes)
             }
             let now = DispatchTime.now().uptimeNanoseconds
             if now - last >= 1_000_000_000 {
-                onWindow?(Window(packets: winPackets, frames: winFrames,
+                onWindow?(Window(packets: winPackets, frames: winFrames, updates: winUpdates,
                                  bytes: winBytes, seconds: Double(now - last) / 1e9))
-                winPackets = 0; winFrames = 0; winBytes = 0
+                winPackets = 0; winFrames = 0; winUpdates = 0; winBytes = 0
                 last = now
             }
             if now - lastLong >= 60_000_000_000 {
@@ -181,8 +195,9 @@ final class SessionPump {
                 if let deadline, DispatchTime.now() >= deadline { return }
                 try autoreleasepool {
                     let (header, payload) = try transport.recvFrame()
-                    var w = 0; var f = 0; var b = 0
-                    try handleFrame(header, payload, window: &w, winFrames: &f, winBytes: &b)
+                    var w = 0; var f = 0; var u = 0; var b = 0
+                    try handleFrame(header, payload, window: &w, winFrames: &f,
+                                    winUpdates: &u, winBytes: &b)
                 }
             }
             // allowKeepAlive 在 onAuthOk 回调里被调用；这里再兜底一次，保证
@@ -210,9 +225,10 @@ final class SessionPump {
                         // （实测 6K ProRes 60fps 64s 泄漏 18.3 GB）。
                         try autoreleasepool {
                             let (header, payload) = try self.transport.recvFrame(from: cls)
-                            var w = 0; var f = 0; var b = 0
+                            var w = 0; var f = 0; var u = 0; var b = 0
                             try self.handleFrame(header, payload,
-                                                 window: &w, winFrames: &f, winBytes: &b)
+                                                 window: &w, winFrames: &f,
+                                                 winUpdates: &u, winBytes: &b)
                         }
                     } catch {
                         if auxiliary, Self.isIdleTimeout(error) { continue }
@@ -244,8 +260,9 @@ final class SessionPump {
             if waitResult == .success { break }
             let now = DispatchTime.now().uptimeNanoseconds
             if now - last >= 1_000_000_000 {
-                let (wp, wf, wb) = takeWindowCounters()
-                onWindow?(Window(packets: wp, frames: wf, bytes: wb, seconds: Double(now - last) / 1e9))
+                let (wp, wf, wu, wb) = takeWindowCounters()
+                onWindow?(Window(packets: wp, frames: wf, updates: wu,
+                                 bytes: wb, seconds: Double(now - last) / 1e9))
                 last = now
             }
             if now - lastLong >= 60_000_000_000 {
@@ -278,26 +295,32 @@ final class SessionPump {
         return false
     }
 
-    private func takeWindowCounters() -> (packets: Int, frames: Int, bytes: Int) {
+    private func takeWindowCounters() -> (packets: Int, frames: Int, updates: Int, bytes: Int) {
         counterLock.lock()
         defer { counterLock.unlock() }
         let p = winPacketsTotal
         let f = winFramesTotal
+        let u = winUpdatesTotal
         let b = winBytesTotal
         winPacketsTotal = 0
         winFramesTotal = 0
+        winUpdatesTotal = 0
         winBytesTotal = 0
-        return (p, f, b)
+        return (p, f, u, b)
     }
     private var winPacketsTotal = 0
     private var winFramesTotal = 0
+    private var winUpdatesTotal = 0
     private var winBytesTotal = 0
+    /// 上一帧 tile/rawTile 更新的 ptsMicros（判重用；多分片共享同一 pts）。
+    private var lastTileUpdatePtsMicros: Int64 = .min
 
     /// 包类型分派：TCP 单循环与 QUIC 多流读者共用。流的等级由发送端路由
     /// 决定（format/frame/tileFrame 同在 video 流上保持 T9 线序），这里不再
     /// 校验等级——等级错了也只是语义错序，帧本身仍被完整校验/解密。
     private func handleFrame(_ header: PacketHeader, _ payload: Data,
-                             window: inout Int, winFrames: inout Int, winBytes: inout Int) throws {
+                             window: inout Int, winFrames: inout Int,
+                             winUpdates: inout Int, winBytes: inout Int) throws {
         counterLock.lock()
         lastType = header.type
         packets += 1
@@ -327,8 +350,10 @@ final class SessionPump {
             counterLock.lock()
             frames += 1
             winFramesTotal += 1
+            winUpdatesTotal += 1
             counterLock.unlock()
             winFrames += 1
+            winUpdates += 1
             noteKeyframeArrival(header)
             decoder.decode(payload, ptsMicros: header.ptsMicros)
         case .tileFrame:
@@ -341,6 +366,7 @@ final class SessionPump {
             // exhaustive — the pump adds no logic of its own beyond the
             // session gate.
             try requireSession()
+            noteTileDisplayUpdate(ptsMicros: header.ptsMicros, winUpdates: &winUpdates)
             decoder.handleTileFrame(payload: payload, ptsMicros: header.ptsMicros)
         case .rawTileFrame:
             // gpu-raw (T3)：与 .tileFrame 同构——会话门禁后原样转交解码器，
@@ -348,6 +374,7 @@ final class SessionPump {
             // handleRawTileFrame 里（RawTileCodec.validate 之前）就被静默
             // 丢弃，type 20 不可能触碰屏幕。
             try requireSession()
+            noteTileDisplayUpdate(ptsMicros: header.ptsMicros, winUpdates: &winUpdates)
             decoder.handleRawTileFrame(payload: payload, ptsMicros: header.ptsMicros)
         case .audio:
             try requireSession()
@@ -386,6 +413,19 @@ final class SessionPump {
         case .timeSync:
             handleTimeSync(header, payload, decoder: decoder)
         }
+    }
+
+    /// 一帧 tile/rawTile 可能被拆成多个分包，共享同一个 capture ptsMicros；
+    /// 有效展示更新按 pts 去重计数，避免大脏区把 fps 成倍放大。
+    private func noteTileDisplayUpdate(ptsMicros: Int64, winUpdates: inout Int) {
+        counterLock.lock()
+        let fresh = ptsMicros != lastTileUpdatePtsMicros
+        if fresh {
+            lastTileUpdatePtsMicros = ptsMicros
+            winUpdatesTotal += 1
+        }
+        counterLock.unlock()
+        if fresh { winUpdates += 1 }
     }
 
     /// Called after the client has installed its session ciphers.

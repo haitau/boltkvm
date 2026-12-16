@@ -68,6 +68,48 @@ final class SessionPumpTests: XCTestCase {
         XCTAssertEqual(pump.lastType, .audio)
     }
 
+    /// tileFrame/rawTileFrame 多分片共享同一 ptsMicros：有效展示更新按 pts
+    /// 去重（Window.fps 反映实际画面更新而不是分片数），frames 仍只计 .frame。
+    func testTileUpdatesCountOncePerFrameForWindowFPS() throws {
+        let (conn, peer) = makePair()
+        let dec = VideoDecoder()
+        let pump = SessionPump(transport: LegacyTCPTransport(conn), decoder: dec)
+        nonisolated(unsafe) var lastWindow: SessionPump.Window?
+        pump.onWindow = { lastWindow = $0 }
+        // 未 configure 时 tile/rawTile 会被 decoder 静默丢弃，但泵的窗计数
+        // 仍应按 pts 去重（统计口径与 decoder 门禁无关）。
+        // 两片同一 pts + 一片新 pts 的 tileFrame，再两片同 pts 的 rawTileFrame，
+        // 最后 1 帧 frame（未 configure 的 decoder 忽略载荷但 frames 计数）。
+        writeAll(peer, packet(type: .tileFrame, flags: 0, ptsMicros: 100, payload: Data([1])))
+        writeAll(peer, packet(type: .tileFrame, flags: 0, ptsMicros: 100, payload: Data([2])))
+        writeAll(peer, packet(type: .tileFrame, flags: 0, ptsMicros: 200, payload: Data([3])))
+        writeAll(peer, packet(type: .rawTileFrame, flags: 0, ptsMicros: 300, payload: Data([4])))
+        writeAll(peer, packet(type: .rawTileFrame, flags: 0, ptsMicros: 300, payload: Data([5])))
+        writeAll(peer, packet(type: .frame, flags: 0, ptsMicros: 400, payload: Data()))
+        // 生产循环只在收到包后检查 1 s 窗口边界：用后台心跳持续喂包直到
+        // 窗口触发，再对端关闭让 run() 收场。
+        DispatchQueue.global().async {
+            let beat = packet(type: .heartbeat, flags: 0, ptsMicros: 0, payload: Data())
+            for _ in 0..<15 {
+                Thread.sleep(forTimeInterval: 0.1)
+                beat.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    _ = Darwin.send(peer, base, raw.count, 0)
+                }
+            }
+            close(peer)
+        }
+        XCTAssertThrowsError(try pump.run())
+
+        XCTAssertEqual(pump.frames, 1, "frames 仍只计 .frame")
+        XCTAssertGreaterThanOrEqual(pump.packets, 6)
+        let window = try XCTUnwrap(lastWindow, "1 s 窗口必须触发 onWindow")
+        XCTAssertEqual(window.frames, 1)
+        XCTAssertEqual(window.updates, 4, "100/200/300 三次去重展示更新 + 1 帧 frame")
+        XCTAssertGreaterThanOrEqual(window.packets, 6)
+        XCTAssertGreaterThan(window.fps, 0, "tile 更新必须反映到 fps")
+    }
+
     func testChallengeAndAuthOkCallbacksFire() throws {
         let (conn, peer) = makePair()
         let pump = SessionPump(transport: LegacyTCPTransport(conn), decoder: VideoDecoder())

@@ -438,6 +438,53 @@ final class QUICTransportTests: XCTestCase {
         }
     }
 
+    /// 监听队列清理：一条已就位但尚未被 waitConnection 取走的会话，在对端
+    /// 断开（入站流 EOF）后必须被跳过并回收，waitConnection 不得把死会话当
+    /// 新连接交付；队列与信号量计数回到干净状态。
+    func testQUICListenerSkipsClosedEngineInReadyQueue() throws {
+        guard quicTransportAvailable else {
+            throw XCTSkip("QUIC transport needs macOS 26+ (this host reports otherwise)")
+        }
+        let handle = try QUICTransport.prepareListener(port: 0, bindSpec: "127.0.0.1", txtRecord: nil)
+        defer { handle.close() }
+        let port = try XCTUnwrap(handle.boundPort)
+
+        let client = try QUICTransport.connect(host: "127.0.0.1", port: port)
+        // 客户端完成握手前先让服务端引擎就位（四流标签登记完即可见，认证
+        // 不是出队前提）。客户端连上后四条流已打开，服务端 adopt 会登记它们。
+        let deadline = Date().addingTimeInterval(5)
+        if #available(macOS 26.0, *) {
+            while Date() < deadline, (handle as? QUICListener)?.pendingReadyCount == 0 {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            if let listener = handle as? QUICListener {
+                XCTAssertGreaterThan(listener.pendingReadyCount, 0, "引擎应已进入 readyQueue")
+            }
+        }
+        // 对端关闭：引擎入站流 EOF → mergedEOF → 不再可交付。
+        client.close()
+        Thread.sleep(forTimeInterval: 0.3)
+
+        let got = try handle.waitConnection(timeoutSeconds: 0.5)
+        XCTAssertNil(got, "已关闭/EOF 的排队引擎不得作为新连接交付")
+        if #available(macOS 26.0, *), let listener = handle as? QUICListener {
+            XCTAssertEqual(listener.pendingReadyCount, 0, "死引擎必须从 readyQueue 清理")
+        }
+
+        // 后续新连接仍可正常接入（信号量残留不会破坏等待/交付）。
+        let serverSem = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var serverTransport: QUICTransport?
+        DispatchQueue.global().async {
+            serverTransport = try? handle.waitConnection(timeoutSeconds: 10)
+            serverSem.signal()
+        }
+        let client2 = try QUICTransport.connect(host: "127.0.0.1", port: port)
+        defer { client2.close() }
+        XCTAssertEqual(serverSem.wait(timeout: .now() + 10), .success)
+        XCTAssertNotNil(serverTransport, "清理后新连接必须能正常被接受")
+        serverTransport?.close()
+    }
+
     /// 测试 B（T2 任务单）：多并发线程同时向已加密 QUIC 传输的 .control 流
     /// 发帧——「取 nonce → seal → 发出」必须原子串行（T2 后 seal 在本流
     /// queue.sync 内），对端全部解密成功、零 EPROTO、零重复载荷。对标
