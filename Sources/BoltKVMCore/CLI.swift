@@ -98,6 +98,7 @@ public enum CLI {
         case "hybrid": return .hybrid444
         case "hybrid-prores": return .hybridProRes
         case "gpu-raw": return .gpuRawTile
+        case "auto-hybrid-prores": return .autoHybridProRes
         default: return .hevc
         }
     }

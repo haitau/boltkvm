@@ -340,10 +340,19 @@ enum VideoCodec: UInt32 {
     /// mode is opt-in only (`--codec gpu-raw`), so existing sessions are
     /// unaffected byte for byte.
     case gpuRawTile = 5
+    /// auto-hybrid-prores（审计原型，opt-in）：服务端用 GPU 精确差分检出 64×64
+    /// 脏块，经 LZ4 编码后走现有 `tileFrame`（type 17）线格式；脏区过大/压缩
+    /// 字节或耗时超预算/队列吃紧时动态回退 ProRes 422 整帧（与 hybridProRes
+    /// 共用客户端混合贴片+ProRes 解码路径）。值 6 为 append-only：旧客户端
+    /// 解不出新 version 会拒收整个 format 包，而该模式只在显式
+    /// `--codec auto-hybrid-prores` 时才协商。
+    case autoHybridProRes = 6
 
-    var usesTiles: Bool { self == .hybrid444 || self == .hybridProRes }
+    var usesTiles: Bool { self == .hybrid444 || self == .hybridProRes || self == .autoHybridProRes }
     var usesGpuRawTiles: Bool { self == .gpuRawTile }
-    var videoSubCodecIsProRes: Bool { self == .prores422 || self == .hybridProRes || self == .gpuRawTile }
+    /// GPU 精确差分驱动的 LZ4 脏块通路（auto-hybrid-prores）。
+    var usesGpuDiffTiles: Bool { self == .autoHybridProRes }
+    var videoSubCodecIsProRes: Bool { self == .prores422 || self == .hybridProRes || self == .gpuRawTile || self == .autoHybridProRes }
     var videoSubCodecIsHEVC: Bool { self == .hevc || self == .hybrid444 }
 }
 

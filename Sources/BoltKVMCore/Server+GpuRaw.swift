@@ -36,7 +36,7 @@ extension Server {
     }
 
     /// 登记信箱并等待 onEncoded 回报。超时按未投递处理（基线不推进）。
-    private func encodeGpuRawProResFrameAndWait(_ pb: CVPixelBuffer, pts: CMTime) -> Bool {
+    func encodeGpuRawProResFrameAndWait(_ pb: CVPixelBuffer, pts: CMTime) -> Bool {
         let key = Int64(pts.value)
         let box = GpuRawEncodeBox()
         lock.lock(); gpuRawEncodeBoxes[key] = box; lock.unlock()

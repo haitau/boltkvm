@@ -496,7 +496,7 @@ final class ServerAppController: NSObject, NSMenuDelegate {
         // compatible with every pre-hybrid build); every explicitly selected
         // codec must reach the helper, including the opt-in T9/T-gpu-raw modes
         // (`server.codec` has no panel picker; UserDefaults is the switch).
-        if codec == "hevc" || codec == "hybrid" || codec == "hybrid-prores" || codec == "gpu-raw" {
+        if codec == "hevc" || codec == "hybrid" || codec == "hybrid-prores" || codec == "gpu-raw" || codec == "auto-hybrid-prores" {
             args += ["--codec", codec]
         }
         if audio { args += ["--audio"] }

@@ -198,6 +198,25 @@ final class Server: NSObject, SCStreamOutput {
     /// 并等 `onEncoded` 回报实际入队结果后才决定是否 seed 基线。
     var gpuRawEncodeBoxes: [Int64: GpuRawEncodeBox] = [:]
 
+    // MARK: auto-hybrid-prores（GPU diff + LZ4 脏块 + ProRes 422 动态回退，opt-in）
+
+    /// GPU 差分引擎（与 gpu-raw 同实现，但脏块经 LZ4 压缩走 tileFrame）。
+    var autoHybridDiffer: GpuDirtyTileDiffer?
+    /// 是否已有已确认送达的 GPU 基线；false 时下一帧走 ProRes 整帧锚定。
+    var autoHybridHasBaseline = false
+    /// Metal 不可用：整场会话留在 ProRes 帧，避免每帧重试创建 differ。
+    var autoHybridDifferUnavailable = false
+    var autoHybridProResFrames = 0
+    var autoHybridAnchorFrames = 0
+    var autoHybridNoChangeFrames = 0
+    /// 上一次回退原因（仅切换时打日志，防 60 fps 动态画面刷屏）。
+    var autoHybridLastFallbackReason: String?
+    let autoHybridMaxDirtyPct = AutoHybridPolicy.maxDirtyPct()
+    let autoHybridMaxCompressedBytes = AutoHybridPolicy.maxCompressedBytes()
+    let autoHybridMaxLZ4Micros = AutoHybridPolicy.maxLZ4Micros()
+    /// 统一帧生命周期账本：frameID/baselineID/kind/capturePTS/admission。
+    var frameLedger = FrameLedger()
+
     /// A single tileFrame payload must fit the wire cap; the Lossless Refine
     /// chunker keeps payloads below this (TCPConnection.maxPayload is 16 MB).
     static let maxTileChunkBytes = 8 << 20
@@ -496,10 +515,13 @@ final class Server: NSObject, SCStreamOutput {
         if colorMode == .wide {
             config.colorSpaceName = CGColorSpace.displayP3
         }
-        if codec.usesTiles {
+        if codec.usesTiles && !codec.usesGpuDiffTiles {
             let p = dirtyState.params
             let sub = codec == .hybridProRes ? "ProRes 422" : "HEVC low-latency"
             log("codec: \(codec == .hybridProRes ? "hybrid-prores" : "hybrid") 4:4:4 (lossless dirty-rect tiles + \(sub); standard 8-bit BGRA); enter <\(String(format: "%.0f", p.enterThreshold * 100))%% hold \(p.enterHoldNanos / 1_000_000)ms, exit >\(String(format: "%.0f", p.exitThreshold * 100))%%, refine quiet \(p.refineQuietNanos / 1_000_000)ms")
+        }
+        if codec.usesGpuDiffTiles {
+            log("codec: auto-hybrid-prores (GPU-diffed 64x64 LZ4 dirty tiles + ProRes 422 fallback; standard 8-bit BGRA); tile budget <=\(autoHybridMaxDirtyPct)%% / \(autoHybridMaxCompressedBytes) bytes / \(autoHybridMaxLZ4Micros)us")
         }
         if codec.usesGpuRawTiles {
             log("codec: gpu-raw (GPU-diffed raw 64x64 BGRA tiles + ProRes 422 fallback; standard 8-bit BGRA)")
@@ -559,7 +581,7 @@ final class Server: NSObject, SCStreamOutput {
         log("cursor: \(CGSCursorSupport.describe())")
         // T9: capture goes quiet when the picture is static, so the Lossless
         // Refine (200 ms quiet after lossy output) needs its own clock.
-        if codec.usesTiles {
+        if codec.usesTiles && !codec.usesGpuDiffTiles {
             startRefineTimer()
         }
     }
@@ -626,6 +648,8 @@ final class Server: NSObject, SCStreamOutput {
         hybrid.timer?.cancel()
         // gpu-raw（T4）：释放 differ 与 4 槽环形 MTLBuffer 引用（锁外释放）。
         _ = takeGpuRawTeardownState()
+        // auto-hybrid-prores：释放差分管线与基线状态（锁外释放）。
+        _ = takeAutoHybridTeardownState()
         if let session {
             VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
             VTCompressionSessionInvalidate(session)
@@ -690,6 +714,7 @@ final class Server: NSObject, SCStreamOutput {
         // capture cadence too, or the rawTiles counters stay invisible
         // until session end (observed 2026-12-15 dual-machine run).
         let shouldReport = (codec.usesGpuRawTiles
+            || codec.usesGpuDiffTiles
             || (codec.usesTiles && dirtyState.mode == .tiles)) && captured % 240 == 0
         lock.unlock()
         if shouldDump { dumpFrame(pb) }
@@ -702,6 +727,10 @@ final class Server: NSObject, SCStreamOutput {
         // byte-identical to before.
         if codec.usesGpuRawTiles {
             handleGpuRawFrame(pb: pb, pts: pts)
+            return
+        }
+        if codec.usesGpuDiffTiles {
+            handleAutoHybridProResFrame(pb: pb, pts: pts)
             return
         }
         if codec.usesTiles {

@@ -136,7 +136,7 @@ extension Server {
             // T9 hybrid: an HEVC frame on the wire means lossy pixels the
             // static-quiet Lossless Refine must later wash away. Same locked
             // section as the admission logic — the state machine is cheap.
-            if codec.usesTiles {
+            if codec.usesTiles && !codec.usesGpuDiffTiles {
                 dirtyState.noteEncodedVideoFrame(nowNanos: now)
             }
             bytes += length
@@ -181,8 +181,8 @@ extension Server {
         }
         lock.unlock()
         inFlight.signal()
-        if codec.usesGpuRawTiles {
-            // gpu-raw：把「整帧到底有没有真的进 sendQueue」回报给锚定/回退
+        if codec.usesGpuRawTiles || codec.usesGpuDiffTiles {
+            // gpu-raw / auto-hybrid-prores：把「整帧到底有没有真的进 sendQueue」回报给锚定/回退
             // 路径（被拥塞丢弃、closed、VT 失败都算没投递）。放在 inFlight
             // 归还之后：等待方醒来时并发许可已空闲，下一帧不会无故撞 wait 超时。
             completeGpuRawEncodeAdmission(ptsValue: Int64(pts.value), admitted: gpuFrameAdmitted)
@@ -225,8 +225,13 @@ extension Server {
         let rts = rawTilesSent, rtd = rawTilesDropped, rtb = rawTilesBytes, rpf = gpuRawProResFrames
         let lat = latencyCount > 0 ? latencySum / Double(latencyCount) : 0
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startTime) / 1e9
+        let aProRes = autoHybridProResFrames, aAnchor = autoHybridAnchorFrames
+        let aNoChange = autoHybridNoChangeFrames
+        let aFrame = frameLedger.nextFrameID &- 1, aBaseline = frameLedger.baselineID
         let modeLine: String
-        if codec.usesTiles {
+        if codec.usesGpuDiffTiles {
+            modeLine = " auto-hybrid-prores"
+        } else if codec.usesTiles {
             modeLine = dirtyState.mode == .tiles ? " tiles" : " video"
         } else if codec.usesGpuRawTiles {
             modeLine = " gpu-raw"
@@ -245,7 +250,10 @@ extension Server {
         let rawLine = codec.usesGpuRawTiles
             ? String(format: " rawTiles=%d sent/%d dropped/%.1fMbps proresFallback=%d", rts, rtd, elapsed > 0 ? Double(rtb) * 8 / elapsed / 1e6 : 0, rpf)
             : ""
-        log(String(format: "stats captured=%d encoded=%d sent=%d dropped=%d key=%d fps=%.1f bitrate=%.1fMbps encLat=%.2fms%@%@%@", c, e, s, d, k, fps, mbps, lat, tileLine, rawLine, modeLine) + audioLine)
+        let autoLine = codec.usesGpuDiffTiles
+            ? String(format: " autoProRes=%d anchor=%d noChange=%d frames=%d baseline=%d", aProRes, aAnchor, aNoChange, aFrame, aBaseline)
+            : ""
+        log(String(format: "stats captured=%d encoded=%d sent=%d dropped=%d key=%d fps=%.1f bitrate=%.1fMbps encLat=%.2fms%@%@%@%@", c, e, s, d, k, fps, mbps, lat, tileLine, rawLine, autoLine, modeLine) + audioLine)
         // T6b: the same numbers onto the control plane, same cadence — no
         // separate timer, so the stream never pays for the control feed.
         onStats?(fps, mbps, lat)

@@ -127,6 +127,27 @@ final class GpuRingLease {
         self.ticket = ticket
     }
 
+    /// 当前槽内所有脏块坐标（按 GPU 写入顺序；auto-hybrid-prores 用它建 LZ4
+    /// 脏矩形）。只在租约持有期间调用；槽内容在 `waitUntilCompleted` 后 CPU
+    /// 可见，坐标是 shader 写的大端 UInt16 对。
+    func tileCoords() -> [RawTileCoord] {
+        var out: [RawTileCoord] = []
+        out.reserveCapacity(tileCount)
+        for (chunk, count) in chunkCounts.enumerated() where count > 0 {
+            let coordBase = slotBase + chunk * GpuRawRingLayout.chunkStrideBytes + RawTileLayout.headerBytes
+            for i in 0..<count {
+                let p = coordBase + i * RawTileLayout.coordBytes
+                let b0 = p.load(fromByteOffset: 0, as: UInt8.self)
+                let b1 = p.load(fromByteOffset: 1, as: UInt8.self)
+                let b2 = p.load(fromByteOffset: 2, as: UInt8.self)
+                let b3 = p.load(fromByteOffset: 3, as: UInt8.self)
+                out.append(RawTileCoord(tx: (Int(b0) << 8) | Int(b1),
+                                        ty: (Int(b2) << 8) | Int(b3)))
+            }
+        }
+        return out
+    }
+
     /// 生成分片载荷。`maxTilesPerChunk == 255`（默认）是零拷贝路径：diff 结束
     /// 时各段已被压紧成合法线格式，这里只做 `Data(bytesNoCopy:)` 切片，幂等
     /// 且可重发。其它值走拷贝路径重新分块（语义正确但每字节过一次 CPU）。

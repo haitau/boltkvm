@@ -77,7 +77,7 @@ func usage() -> Never {
     server:
       boltkvm server [--width 3840] [--height 2160] [--port 7474] [--seconds 0]
                      [--virtual-display builtin|external] [--virtual-display-size WxH]
-                     [--bind auto|<ipv4>] [--codec prores|hevc|hybrid|hybrid-prores|gpu-raw] [--key <psk>|--insecure]
+                     [--bind auto|<ipv4>] [--codec prores|hevc|hybrid|hybrid-prores|gpu-raw|auto-hybrid-prores] [--key <psk>|--insecure]
                      [--transport tcp|quic|auto] [--advertise]
                      #   --bind auto：bridge* 雷雳优先，无桥回退有线以太网 en*（非 Wi-Fi）
                      #   --transport 默认 tcp（与既有部署逐字节一致）；quic 仅 macOS 26+，

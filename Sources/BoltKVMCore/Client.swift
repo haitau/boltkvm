@@ -163,7 +163,7 @@ final class VideoDecoder {
             // is shared. gpuRawTile (T3) additionally arms rawTileFrame and
             // reuses the same persistent baseTexture via setHybridStream, so
             // raw blits and fallback ProRes frames land in one target.
-            let isHybridProRes = f.codec == .hybridProRes
+            let isHybridProRes = f.codec == .hybridProRes || f.codec.usesGpuDiffTiles
             let isGpuRawTile = f.codec.usesGpuRawTiles
             lock.lock()
             hybridActive = isHybridProRes

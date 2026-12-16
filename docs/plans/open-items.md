@@ -8,7 +8,7 @@
 |---|---|---|
 | gpu-raw 双机 10 分钟冒烟与夜间长验 | 待实机窗口 | 目前仅 M5 Pro 单机 4K/6K 实测与离屏/单测覆盖；需雷雳桥双机 60 fps 冒烟 + 夜间窗口，重点观察拥塞丢分片后的 ProRes 重锚定频率与客户端裸块队列溢出（[gpu-raw 报告](../reports/2026-12-15-gpu-raw-tile.md) §4） |
 | gpu-raw GUI `--render` 窗口级渲染验证 | 未验证 | 测试红线禁止 MTKView/NSWindow，仅离屏纹理逐像素往返 + Metal 编码顺序契约覆盖；需实机 GUI 会话目视确认 `submitRawTiles` 与 ProRes 回退帧同 buffer 排序 |
-| `auto-hybrid-prores` / 统一帧模型 | 待实现 | GPU 精确 diff + LZ4 压缩脏块 + ProRes 422 动态回退（opt-in 原型，暂不设默认）；统一 frameID/baselineID/kind/capturePTS/admissionState 与调度指标 |
+| `auto-hybrid-prores` / 统一帧模型 | 代码已落地（opt-in，未验证双机） | `FramePipeline.swift` 统一 frameID/baselineID/kind/capturePTS/admission 账本；`Server+AutoHybridProRes.swift` 用 GPU 精确 diff + LZ4 脏块走 tileFrame，脏区占比/压缩字节/LZ4 耗时/队列压力超预算回退 ProRes 422 整帧，沿用 T6/T7 投递门禁与重锚定不变量；8 个本机单测（真实 Metal + 收集型传输替身）已通过。待补：双机 10 分钟 / 夜间长验、`--render` 窗口级验证、默认参数调优；在拿到证据前不设默认 |
 | Unicode committed-text 输入注入 | 缺口 | 远端输入目前仅 HID 键码事件；Unicode/emoji 文本需独立 committed-text 通道（不得用剪贴板+⌘V 代替） |
 | GUI 编码器/配置收敛 | 待排期 | `server.codec` 面板仍无入口（需 `defaults write`），后续收敛为 Auto / Quality / Latency 三档会话配置；面板需覆盖 `prores / hevc / hybrid / hybrid-prores / gpu-raw` |
 | 剪贴板旧端兼容边界 | 文档已同步 | 内存条目仅发向宣告 Promise 能力的对端，旧 zip/flat 清单路径已删除；双端需 v0.19+ 互传（[user-guide](../user-guide.md) 兼容矩阵）；旧固定盐候选默认拒绝（`BOLTKVM_ALLOW_LEGACY_SALT=1` 显式开启） |

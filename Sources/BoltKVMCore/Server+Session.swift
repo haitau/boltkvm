@@ -123,6 +123,7 @@ extension Server {
             lock.lock()
             forceKeyframe = true
             if codec.usesGpuRawTiles { gpuRawHasBaseline = false }
+            if codec.usesGpuDiffTiles { autoHybridHasBaseline = false }
             lock.unlock()
         default:
             performRemote(action)

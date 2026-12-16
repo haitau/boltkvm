@@ -76,12 +76,12 @@ tccutil reset Accessibility io.github.boltkvm
 
 说明：虚拟屏自身帧缓冲为 sRGB，因此虚拟屏下广色域模式只减少中间量化、不扩大色域；真广色域收益出现在 `--display-id` 直接采集物理 P3 显示器时（客户端工具栏尾部显示 `P3` 标识）。ProRes 422 线上本身是 10-bit 4:2:2，客户端一律按 10-bit 解码；HEVC 路径为 8-bit 4:2:0。
 
-### 切换编码器（ProRes / HEVC / Hybrid / Hybrid-ProRes / GPU-Raw）
+### 切换编码器（ProRes / HEVC / Hybrid / Hybrid-ProRes / GPU-Raw / Auto-Hybrid-ProRes）
 
 被控端 GUI 面板暂未提供编码器下拉项，默认使用 `prores`。如需切换为 `hybrid`（打字/小改动走无损脏矩形 LZ4 贴片，实测到屏 P50 ~3 ms、码率较 ProRes 降约 20 倍；大幅动态回退 HEVC，当前 6K 动态编码延迟偏高）、`hybrid-prores`（同一脏矩形通路，整帧回退改为 ProRes 422 以避开 6K HEVC 动态编码延迟）、`hevc` 或 `gpu-raw`（Metal GPU 裸块直传，仅适合打字/小更新等低动态场景；裸块无压缩，持续动画时流量可达数百 Mbps 以上，高动态会自动回退 ProRes 整帧），可在被控端执行后在菜单栏重启服务：
 
 ```bash
-defaults write io.github.boltkvm server.codec hybrid   # 可选 prores / hevc / hybrid / hybrid-prores / gpu-raw
+defaults write io.github.boltkvm server.codec hybrid   # 可选 prores / hevc / hybrid / hybrid-prores / gpu-raw / auto-hybrid-prores
 ```
 
 ## 远端系统快捷键
