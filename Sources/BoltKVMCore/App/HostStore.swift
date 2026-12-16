@@ -116,21 +116,36 @@ final class HostStore {
     }
 
     var hosts: [SavedHost] { items }
+    /// 最近一次 reload 失败原因（文件损坏/不可读）；nil = 正常。损坏的原件会
+    /// 保留为同目录 `hosts.corrupt.json`，避免下一次 persist 覆盖后无从排查。
+    private(set) var lastLoadError: String?
+    /// 最近一次 persist 失败原因。
+    private(set) var lastPersistError: String?
 
     func reload() {
-        guard let data = try? Data(contentsOf: fileURL) else {
+        lastLoadError = nil
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
             items = []
             return
         }
-        let decoder = JSONDecoder()
-        // Must mirror the encoder below, otherwise every date fails to decode and
-        // the whole list silently reloads as empty.
-        decoder.dateDecodingStrategy = .iso8601
-        guard let decoded = try? decoder.decode([SavedHost].self, from: data) else {
+        do {
+            let data = try Data(contentsOf: fileURL)
+            let decoder = JSONDecoder()
+            // Must mirror the encoder below, otherwise every date fails to decode and
+            // the whole list silently reloads as empty.
+            decoder.dateDecodingStrategy = .iso8601
+            items = try decoder.decode([SavedHost].self, from: data)
+        } catch {
             items = []
-            return
+            lastLoadError = error.localizedDescription
+            let backup = fileURL.deletingLastPathComponent().appendingPathComponent("hosts.corrupt.json")
+            try? FileManager.default.removeItem(at: backup)
+            if (try? FileManager.default.copyItem(at: fileURL, to: backup)) != nil {
+                log("hosts: cannot load list: \(error.localizedDescription); original kept at \(backup.path)")
+            } else {
+                log("hosts: cannot load list: \(error.localizedDescription)")
+            }
         }
-        items = decoded
     }
 
     @discardableResult
@@ -187,7 +202,13 @@ final class HostStore {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(items) else { return }
-        try? data.write(to: fileURL, options: .atomic)
+        do {
+            let data = try encoder.encode(items)
+            try data.write(to: fileURL, options: .atomic)
+            lastPersistError = nil
+        } catch {
+            lastPersistError = error.localizedDescription
+            log("hosts: cannot save list: \(error.localizedDescription)")
+        }
     }
 }

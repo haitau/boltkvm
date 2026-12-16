@@ -219,6 +219,36 @@ func testAddressPickPrefersBridge() {
         XCTAssertNil(transientTCP.transport, "Bonjour d.quic == false 保持默认 nil")
     }
 
+    /// 持久化损坏不得静默覆盖：reload 记录错误并在同目录保留 hosts.corrupt.json。
+    func testCorruptHostsFileIsReportedAndBackedUp() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("boltkvm-corrupt-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Data("{not json}".utf8).write(to: directory.appendingPathComponent("hosts.json"))
+
+        let store = HostStore(directory: directory)
+        XCTAssertTrue(store.hosts.isEmpty)
+        XCTAssertNotNil(store.lastLoadError)
+        let backup = directory.appendingPathComponent("hosts.corrupt.json")
+        XCTAssertEqual(try Data(contentsOf: backup), Data("{not json}".utf8))
+    }
+
+    /// addSelected 保存附近主机必须与 transientHost 一致：支持 QUIC 时默认 auto。
+    func testNearbySavedHostCarriesAutoTransportWhenQuicSupported() {
+        let quicHost = DiscoveredHost(name: "mini-host", host: "192.0.2.20", port: 7474,
+                                      fingerprintPrefix: "A1B2 C3D", link: .thunderboltBridge, quic: true)
+        let saved = HostListModel.nearbySavedHost(for: quicHost, pskAccount: nil)
+        XCTAssertEqual(saved.transport, ServerTransportChoice.auto.rawValue)
+        XCTAssertEqual(saved.lastSeenFingerprint, "A1B2 C3D")
+
+        let tcpHost = DiscoveredHost(name: "old-mini", host: "192.0.2.21", port: 7474,
+                                     fingerprintPrefix: "", link: .thunderboltBridge, quic: false)
+        let savedTCP = HostListModel.nearbySavedHost(for: tcpHost, pskAccount: nil)
+        XCTAssertNil(savedTCP.transport)
+        XCTAssertNil(savedTCP.lastSeenFingerprint)
+    }
+
     /// T1：客户端状态栏必须显式指示当前实际生效的传输层（QUIC / TCP）。
     func testClientControllerStatusLineShowsActiveTransport() {
         let quicLine = ClientController.formatStatusLine(

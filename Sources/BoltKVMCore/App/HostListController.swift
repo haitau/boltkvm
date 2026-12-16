@@ -116,6 +116,14 @@ final class HostListModel: ObservableObject {
                   transport: discovered.quic ? ServerTransportChoice.auto.rawValue : nil)
     }
 
+    /// 「+」保存附近主机用的记录：在 transientHost 基础上补指纹前缀。保存与双击
+    /// 直连共用同一 transport 规则，避免保存后回落 TCP。
+    static func nearbySavedHost(for discovered: DiscoveredHost, pskAccount: String?) -> SavedHost {
+        var host = transientHost(for: discovered, pskAccount: pskAccount)
+        host.lastSeenFingerprint = discovered.fingerprintPrefix.isEmpty ? nil : discovered.fingerprintPrefix
+        return host
+    }
+
     /// 双击/回车连接。附近行双击 = 直连：包成临时 SavedHost 走既有连接流程
     /// （没有存过钥匙的会在认证时被拒，与手动填 IP 一致）。
     func connectSelected() {
@@ -140,9 +148,9 @@ final class HostListModel: ObservableObject {
     func addSelected() {
         if let d = selectedNearby, !d.host.isEmpty {
             let account = "\(d.host):\(d.port)"
-            let added = store.add(SavedHost(name: d.name, host: d.host, port: d.port,
-                                            pskAccount: HostSecrets.get(account: account) != nil ? account : nil,
-                                            lastSeenFingerprint: d.fingerprintPrefix.isEmpty ? nil : d.fingerprintPrefix))
+            let psk = HostSecrets.get(account: account) != nil ? account : nil
+            // 与双击直连共用同一构造：支持 QUIC 的附近主机保存后同样默认 auto。
+            let added = store.add(Self.nearbySavedHost(for: d, pskAccount: psk))
             Prefs.lastSelectedHostID = added.id.uuidString
             reload()
             return
@@ -202,7 +210,12 @@ final class HostListModel: ObservableObject {
         let previousKey = host?.pskAccount.flatMap { HostSecrets.get(account: $0) } ?? ""
         let hasKey = !keyText.isEmpty
         if hasKey {
-            HostSecrets.set(keyText, account: account)
+            // 密钥文件写失败时不能把主机指向不存在的密钥（下一次连接会报
+            // missing key），也不应删掉旧密钥：保持编辑面板打开并提示。
+            guard HostSecrets.set(keyText, account: account) else {
+                presentKeySaveError()
+                return false
+            }
         } else if let old = host?.pskAccount {
             HostSecrets.delete(account: old)
         }
@@ -243,6 +256,13 @@ final class HostListModel: ObservableObject {
         // below highlights it — and a later relaunch does the same.
         reload()
         return true
+    }
+
+    private func presentKeySaveError() {
+        let alert = NSAlert()
+        alert.messageText = L.t("client.hosts.keySaveFailed")
+        alert.addButton(withTitle: L.t("common.ok"))
+        alert.runModal()
     }
 
     /// Asks for an explicit W×H. Returns nil when cancelled or invalid.
