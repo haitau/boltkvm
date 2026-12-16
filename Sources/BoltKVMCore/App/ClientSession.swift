@@ -168,7 +168,11 @@ final class ClientSession: @unchecked Sendable {
         // auth key is derived at challenge time from the raw secret plus the salt
         // the challenge carries, so this holds the secret text, not a stretched key.
         guard let storedSecret = secret ?? resolveAuthSecret([]) else {
+            // 提前 return 前已挂 activity，必须同样收尾：释放防休眠断言，并
+            // 通知窗口停止计时器/恢复连接入口（与 finish(gen:) 收尾路径一致）。
+            endSessionActivity()
             setState(.failed(L.t("client.key.missing")))
+            DispatchQueue.main.async { [weak self] in self?.onEnd?() }
             return
         }
         let resolvedChoice = Self.transportChoice(explicit: transportChoice)
