@@ -98,7 +98,6 @@ extension CLI {
         exit(requiredOK ? 0 : 1)
     }
 
-    nonisolated(unsafe) public static var patternTimer: Timer?
     nonisolated(unsafe) public static var patternActivity: NSObjectProtocol?
 
     /// Round-trips the session cipher: both directions, many packets, and the
@@ -728,19 +727,36 @@ extension CLI {
         let iv = NSImageView(frame: screen)
         iv.imageScaling = .scaleAxesIndependently
         iv.image = NSImage(contentsOfFile: path)
-        // A small moving square keeps ScreenCaptureKit delivering frames even
+        // A large moving square keeps ScreenCaptureKit delivering frames even
         // when the test pattern itself is static.
-        let dot = NSView(frame: NSRect(x: 0, y: 0, width: 64, height: 64))
+        //
+        // 驱动方式是关键（2026-12-16 mini）：① Timer+frame.origin 在长跑里被
+        // 系统 App Nap 整体挂起（进程存活、CPU 归零、Timer 永不再触发）——改用
+        // CA 隐式动画把运动交给渲染服务器，进程挂起合成仍按 60Hz 进行；② 64px
+        // 小红点（0.06% 脏区）在 ~3–4 分钟后被 SCK/WindowServer 的"小脏区
+        // 节流"停掉（阵发 18fps 后归零，同日双机长验实测）——放大到 384px
+        // （~2.5% 脏区）并加纵向分量，保证持续出帧。
+        let dot = NSView(frame: NSRect(x: 0, y: 0, width: 384, height: 384))
         dot.wantsLayer = true
         dot.layer?.backgroundColor = NSColor.red.cgColor
         iv.addSubview(dot)
-        var tick = 0
-        let timer = Timer(timeInterval: 1.0/60.0, repeats: true) { _ in
-            tick = (tick + 11) % Int(screen.width)
-            dot.frame.origin.x = CGFloat(tick)
+        if let layer = dot.layer {
+            layer.position = CGPoint(x: 192, y: 192)
+            let sweepX = CABasicAnimation(keyPath: "position.x")
+            sweepX.fromValue = 192
+            sweepX.toValue = screen.width - 192
+            sweepX.duration = 10
+            sweepX.autoreverses = true
+            sweepX.repeatDuration = .infinity
+            layer.add(sweepX, forKey: "boltkvm-pattern-sweep-x")
+            let sweepY = CABasicAnimation(keyPath: "position.y")
+            sweepY.fromValue = 192
+            sweepY.toValue = screen.height - 192
+            sweepY.duration = 7
+            sweepY.autoreverses = true
+            sweepY.repeatDuration = .infinity
+            layer.add(sweepY, forKey: "boltkvm-pattern-sweep-y")
         }
-        RunLoop.main.add(timer, forMode: .common)
-        self.patternTimer = timer
         w.contentView = iv
         NSApplication.shared.presentationOptions = [.hideDock, .hideMenuBar]
         w.orderFrontRegardless()
