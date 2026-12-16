@@ -43,18 +43,74 @@ final class AutoHybridProResTests: XCTestCase {
 
     func testPolicyDecisionMatrix() {
         typealias P = Server.AutoHybridPolicy
-        func decide(_ tiles: Int, _ bytes: Int, _ us: Int, _ queued: Int, _ cap: Int) -> P.Decision {
-            P.decide(dirtyTiles: tiles, compressedBytes: bytes, lz4EncodeMicros: us,
+        /// 预算：软占比预算 1 块、字节 1024、LZ4 8000us；streak 可注入。
+        func decide(_ tiles: Int, _ bytes: Int, _ us: Int, _ queued: Int, _ cap: Int,
+                    streak: Int = 0, maxTiles: Int = 1) -> P.Decision {
+            P.decide(dirtyTiles: tiles, maxDirtyTiles: maxTiles,
+                     compressedBytes: bytes, lz4EncodeMicros: us,
                      queuedBytes: queued, sendByteCap: cap,
-                     maxCompressedBytes: 1024, maxLZ4Micros: 8_000)
+                     maxCompressedBytes: 1024, maxLZ4Micros: 8_000,
+                     softOvershootStreak: streak)
         }
         XCTAssertEqual(decide(0, 100, 10, 0, 1000), .proResFallback(reason: "empty"))
         XCTAssertEqual(decide(1, 0, 10, 0, 1000), .proResFallback(reason: "encode-failed"))
+        // 硬条件：字节预算放不下 / 队列压力——单帧即回退（P2-3c 保持不变）。
         XCTAssertEqual(decide(1, 1025, 10, 0, 1000), .proResFallback(reason: "byte-budget"))
-        XCTAssertEqual(decide(1, 100, 8001, 0, 1000), .proResFallback(reason: "encode-time"))
         XCTAssertEqual(decide(1, 100, 10, 950, 1000), .proResFallback(reason: "queue-pressure"))
-        XCTAssertEqual(decide(1, 100, 10, 0, 1000), .tiles)
-        XCTAssertEqual(decide(1, 1024, 8_000, 0, 1024), .tiles, "恰好等于预算应走脏块")
+        // 软条件：仅 LZ4 耗时超预算——单帧放行，连续第 2 帧才回退。
+        XCTAssertEqual(decide(1, 100, 8001, 0, 1000), .tiles(newSoftStreak: 1))
+        XCTAssertEqual(decide(1, 100, 8001, 0, 1000, streak: 1),
+                       .proResFallback(reason: "encode-time"))
+        // 软条件：仅脏区占比超预算——同款滞回。
+        XCTAssertEqual(decide(2, 100, 10, 0, 1000), .tiles(newSoftStreak: 1))
+        XCTAssertEqual(decide(2, 100, 10, 0, 1000, streak: 1), .proResFallback(reason: "pct"))
+        // 双软超同帧仍按软条件处理（字节/队列硬条件都不涉及），reason 取 pct。
+        XCTAssertEqual(decide(2, 100, 8001, 0, 1000, streak: 1), .proResFallback(reason: "pct"))
+        // 无软超帧把 streak 清零交回。
+        XCTAssertEqual(decide(1, 100, 10, 0, 1000), .tiles(newSoftStreak: 0))
+        XCTAssertEqual(decide(1, 100, 10, 0, 1000, streak: 1), .tiles(newSoftStreak: 0))
+        XCTAssertEqual(decide(1, 1024, 8_000, 0, 1024, maxTiles: 1024),
+                       .tiles(newSoftStreak: 0), "恰好等于预算应走脏块")
+    }
+
+    // MARK: - P2-3 回退震荡治理
+
+    func testFallbackStatsLineBuckets() {
+        typealias P = Server.AutoHybridPolicy
+        XCTAssertEqual(P.fallbackStatsLine(counts: [:]), "autoFallback=pct:0,bytes:0,lz4:0,queue:0")
+        XCTAssertEqual(
+            P.fallbackStatsLine(counts: ["overflow": 2, "byte-budget": 3,
+                                         "encode-time": 5, "queue-pressure": 1]),
+            "autoFallback=pct:2,bytes:3,lz4:5,queue:1")
+        XCTAssertEqual(P.fallbackStatsLine(counts: ["ring-busy": 4, "empty": 1]),
+                       "autoFallback=pct:0,bytes:0,lz4:0,queue:0,ring:4,empty:1")
+    }
+
+    /// P2-3a/b：同 reason 2s 限频、reason 变化立即打、计数与 suppressed 累加、
+    /// 回退发生即清零软超 streak。
+    func testFallbackLogRateLimitAndCounts() {
+        let server = Server(width: 256, height: 128, codec: .autoHybridProRes,
+                            connection: CollectTransport(), dumpPath: nil)
+        server.noteAutoHybridFallback(key: "pct", detail: "first")  // 首次：打日志
+        server.noteAutoHybridFallback(key: "pct", detail: "second") // 同 reason <2s：压制
+        server.noteAutoHybridFallback(key: "lz4", detail: "switch") // reason 变化：打日志
+        server.lock.lock()
+        XCTAssertEqual(server.autoHybridFallbackCounts, ["pct": 2, "lz4": 1])
+        XCTAssertEqual(server.autoHybridSuppressedFallbackLogs, 1)
+        XCTAssertEqual(server.autoHybridLastFallbackReason, "lz4")
+        server.autoHybridSoftOvershootStreak = 1
+        server.lock.unlock()
+        // 距上次该 reason 日志 ≥2s：再打，不压制。
+        server.lock.lock()
+        server.autoHybridLastFallbackLogTimes["lz4"] =
+            DispatchTime.now().uptimeNanoseconds - 2_100_000_000
+        server.lock.unlock()
+        server.noteAutoHybridFallback(key: "lz4", detail: "after 2s")
+        server.lock.lock()
+        XCTAssertEqual(server.autoHybridFallbackCounts["lz4"], 2)
+        XCTAssertEqual(server.autoHybridSuppressedFallbackLogs, 1, "≥2s 不压制")
+        XCTAssertEqual(server.autoHybridSoftOvershootStreak, 0, "回退发生即清零 streak")
+        server.lock.unlock()
     }
 
     // MARK: - 统一帧账本
@@ -353,5 +409,131 @@ final class AutoHybridProResTests: XCTestCase {
         XCTAssertEqual(server.autoHybridProResFrames, 2)
         XCTAssertEqual(server.frameLedger.baselineID, 2)
         XCTAssertEqual(server.frameLedger.records.last?.kind, .proresFrame)
+    }
+
+    // MARK: - P1-2 在途 ProRes 排空守卫 + P2-3c 软超滞回（真实 Metal+VT）
+
+    /// 占住唯一 inFlight 许可模拟前一帧 ProRes 的 onEncoded 迟迟不归：
+    /// tiles 帧排空超时后必须丢弃脏块、不动基线、不泄漏 feedTimes；
+    /// 许可恢复后下一帧 diff 重发同一批脏块并正常推进基线。
+    func testInFlightDrainTimeoutDropsTilesAndHoldsBaseline() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            return XCTFail("需要真实 Metal 设备")
+        }
+        let stub = CollectTransport()
+        let (server, session) = try makeServer(stub)
+        defer { VTCompressionSessionInvalidate(session) }
+        guard let f1 = makeFrame(width: 256, height: 128, fill: 0),
+              let f2 = copyFrame(f1) else { return XCTFail("f1/f2") }
+        server.handleAutoHybridProResFrame(pb: f1, pts: CMTime(value: 1, timescale: 600))
+        XCTAssertTrue(waitUntilEncoded(server, atLeast: 1))
+        XCTAssertTrue(waitFor(stub, .frame, count: 1))
+        XCTAssertEqual(server.frameLedger.baselineID, 1)
+
+        XCTAssertTrue(server.inFlight.wait(timeout: .now() + 1.0) == .success,
+                      "锚定帧完成后 inFlight 许可应空闲")
+        server.lock.lock()
+        server.feedTimes[2] = Server.FeedStamp(host: DispatchTime.now().uptimeNanoseconds, wall: 42)
+        let latBefore = server.latencyCount
+        server.lock.unlock()
+
+        paintTile(f2, tx: 0, ty: 0, value: 1)
+        server.handleAutoHybridProResFrame(pb: f2, pts: CMTime(value: 2, timescale: 600))
+        XCTAssertEqual(stub.count(.tileFrame), 0, "排空超时帧不得发出脏块")
+        XCTAssertEqual(stub.count(.frame), 1, "排空超时帧也不得回退整帧")
+        server.lock.lock()
+        let dropped = server.tilesDropped
+        let hasBaseline = server.autoHybridHasBaseline
+        let staleFeed = server.feedTimes[2] != nil
+        let latAfter = server.latencyCount
+        server.lock.unlock()
+        XCTAssertEqual(dropped, 1, "超时帧计入丢弃计数（stats 行 tiles=... dropped 位）")
+        XCTAssertTrue(hasBaseline, "基线保持，下一帧 diff 重发")
+        XCTAssertFalse(staleFeed, "feedTimes 条目须取走防泄漏")
+        XCTAssertEqual(latAfter, latBefore, "超时帧不记延迟采样")
+        XCTAssertEqual(server.frameLedger.baselineID, 1, "丢弃帧不得推进基线")
+        XCTAssertEqual(server.frameLedger.records.last?.admission, .dropped)
+
+        server.inFlight.signal()
+        guard let f3 = copyFrame(f2) else { return XCTFail("f3") }
+        server.handleAutoHybridProResFrame(pb: f3, pts: CMTime(value: 3, timescale: 600))
+        XCTAssertTrue(waitFor(stub, .tileFrame, count: 1), "许可恢复后脏块正常入队")
+        XCTAssertEqual(stub.count(.frame), 1, "不得额外插整帧")
+        server.lock.lock()
+        let hasBaseline2 = server.autoHybridHasBaseline
+        server.lock.unlock()
+        XCTAssertTrue(hasBaseline2)
+        XCTAssertEqual(server.frameLedger.baselineID, 2, "tiles 入队后基线推进")
+        XCTAssertEqual(server.frameLedger.records.last?.kind, .lz4Tiles)
+        XCTAssertEqual(server.frameLedger.records.last?.admission, .admitted)
+    }
+
+    /// P2-3c：单帧软超（2 脏块 > 1 块软预算，≤ 2× differ 硬顶）仍走 tiles
+    /// 且 streak 记 1；连续第 2 帧仍超预算才回退 ProRes，回退后 streak 清零。
+    func testSoftOvershootSingleFrameStaysTilesThenSecondFallsBack() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            return XCTFail("需要真实 Metal 设备")
+        }
+        let stub = CollectTransport()
+        let (server, session) = try makeServer(stub)
+        defer { VTCompressionSessionInvalidate(session) }
+        guard let f1 = makeFrame(width: 256, height: 128, fill: 0),
+              let f2 = copyFrame(f1) else { return XCTFail("f1/f2") }
+        server.handleAutoHybridProResFrame(pb: f1, pts: CMTime(value: 1, timescale: 600))
+        XCTAssertTrue(waitUntilEncoded(server, atLeast: 1))
+
+        // 256×128 = 8 块；软预算 = max(1, 8×20%) = 1 块，differ 硬顶 = 2× = 3 块。
+        paintTile(f2, tx: 0, ty: 0, value: 1)
+        paintTile(f2, tx: 1, ty: 0, value: 1)
+        server.handleAutoHybridProResFrame(pb: f2, pts: CMTime(value: 2, timescale: 600))
+        XCTAssertTrue(waitFor(stub, .tileFrame, count: 1), "单帧软超仍走 tiles")
+        XCTAssertEqual(stub.count(.frame), 1, "单帧软超不得回退整帧")
+        server.lock.lock()
+        let streak1 = server.autoHybridSoftOvershootStreak
+        server.lock.unlock()
+        XCTAssertEqual(streak1, 1, "软超帧放行时 streak +1")
+        XCTAssertEqual(server.frameLedger.baselineID, 2)
+
+        guard let f3 = copyFrame(f2) else { return XCTFail("f3") }
+        paintTile(f3, tx: 0, ty: 1, value: 1)
+        paintTile(f3, tx: 1, ty: 1, value: 1)
+        server.handleAutoHybridProResFrame(pb: f3, pts: CMTime(value: 3, timescale: 600))
+        XCTAssertTrue(waitFor(stub, .frame, count: 2), "连续第 2 帧软超必须回退 ProRes")
+        XCTAssertEqual(stub.count(.tileFrame), 1, "回退帧不再贴块")
+        server.lock.lock()
+        let streak2 = server.autoHybridSoftOvershootStreak
+        server.lock.unlock()
+        XCTAssertEqual(streak2, 0, "回退后 streak 清零")
+        XCTAssertEqual(server.autoHybridProResFrames, 2)
+        XCTAssertEqual(server.frameLedger.baselineID, 3)
+        XCTAssertEqual(server.frameLedger.records.last?.kind, .proresFrame)
+    }
+
+    /// P2-3c：队列压力是硬条件，单帧即回退（整帧随后被 onEncoded 拥塞丢弃，
+    /// 基线不动——投递门禁与滞回解耦）。
+    func testQueuePressureFallsBackImmediately() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            return XCTFail("需要真实 Metal 设备")
+        }
+        let stub = CollectTransport()
+        let (server, session) = try makeServer(stub)
+        defer { VTCompressionSessionInvalidate(session) }
+        guard let f1 = makeFrame(width: 256, height: 128, fill: 0),
+              let f2 = copyFrame(f1) else { return XCTFail("f1/f2") }
+        server.handleAutoHybridProResFrame(pb: f1, pts: CMTime(value: 1, timescale: 600))
+        XCTAssertTrue(waitUntilEncoded(server, atLeast: 1))
+
+        paintTile(f2, tx: 0, ty: 0, value: 1)
+        server.lock.lock(); server.queuedBytes = server.sendByteCap; server.lock.unlock()
+        server.handleAutoHybridProResFrame(pb: f2, pts: CMTime(value: 2, timescale: 600))
+        XCTAssertEqual(stub.count(.tileFrame), 0, "队列压力帧不得发脏块")
+        XCTAssertEqual(stub.count(.frame), 1, "回退整帧被拥塞丢弃，不再有新整帧")
+        XCTAssertEqual(server.frameLedger.records.last?.kind, .proresFrame)
+        XCTAssertEqual(server.frameLedger.records.last?.admission, .dropped)
+        XCTAssertEqual(server.frameLedger.baselineID, 1, "整帧未投递，基线不动")
+        server.lock.lock()
+        let streak = server.autoHybridSoftOvershootStreak
+        server.lock.unlock()
+        XCTAssertEqual(streak, 0, "回退发生即清零 streak")
     }
 }

@@ -228,6 +228,8 @@ extension Server {
         let aProRes = autoHybridProResFrames, aAnchor = autoHybridAnchorFrames
         let aNoChange = autoHybridNoChangeFrames
         let aFrame = frameLedger.nextFrameID &- 1, aBaseline = frameLedger.baselineID
+        let aFallbackCounts = autoHybridFallbackCounts
+        let aFallbackSuppressed = autoHybridSuppressedFallbackLogs
         let modeLine: String
         if codec.usesGpuDiffTiles {
             modeLine = " auto-hybrid-prores"
@@ -253,7 +255,13 @@ extension Server {
         let autoLine = codec.usesGpuDiffTiles
             ? String(format: " autoProRes=%d anchor=%d noChange=%d frames=%d baseline=%d", aProRes, aAnchor, aNoChange, aFrame, aBaseline)
             : ""
-        log(String(format: "stats captured=%d encoded=%d sent=%d dropped=%d key=%d fps=%.1f bitrate=%.1fMbps encLat=%.2fms%@%@%@%@", c, e, s, d, k, fps, mbps, lat, tileLine, rawLine, autoLine, modeLine) + audioLine)
+        // P2-3b：逐 reason 回退计数 + 被限频压掉的日志条数，夜间长验据此
+        // 判断回退震荡是否真实发生。
+        let autoFallbackLine = codec.usesGpuDiffTiles
+            ? " " + AutoHybridPolicy.fallbackStatsLine(counts: aFallbackCounts)
+              + " autoFallbackSuppressed=\(aFallbackSuppressed)"
+            : ""
+        log(String(format: "stats captured=%d encoded=%d sent=%d dropped=%d key=%d fps=%.1f bitrate=%.1fMbps encLat=%.2fms%@%@%@%@%@", c, e, s, d, k, fps, mbps, lat, tileLine, rawLine, autoLine, autoFallbackLine, modeLine) + audioLine)
         // T6b: the same numbers onto the control plane, same cadence — no
         // separate timer, so the stream never pays for the control feed.
         onStats?(fps, mbps, lat)

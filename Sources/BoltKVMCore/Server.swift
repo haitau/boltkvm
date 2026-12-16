@@ -213,8 +213,19 @@ final class Server: NSObject, SCStreamOutput {
     var autoHybridProResFrames = 0
     var autoHybridAnchorFrames = 0
     var autoHybridNoChangeFrames = 0
-    /// 上一次回退原因（仅切换时打日志，防 60 fps 动态画面刷屏）。
+    /// 上一次回退原因（P2-3a：reason 变化或距上次该 reason 日志 ≥2s 才打，
+    /// 其余只累加 suppressed；走 tiles 后清 nil 重新武装变化检测）。
     var autoHybridLastFallbackReason: String?
+    /// P2-3b：逐 reason 回退计数（统计行 autoFallback= 段），夜间长验判断
+    /// 回退震荡是否真实发生。
+    var autoHybridFallbackCounts: [String: Int] = [:]
+    /// P2-3a：每个 reason 上次打回退日志的单调时钟（uptimeNanoseconds）。
+    var autoHybridLastFallbackLogTimes: [String: UInt64] = [:]
+    /// P2-3a：被 2s 限频压掉的回退日志条数。
+    var autoHybridSuppressedFallbackLogs = 0
+    /// P2-3c：软超（仅脏区占比或仅 LZ4 耗时超预算）连续帧计数；连续第 2 帧
+    /// 仍超预算才回退。任一帧无软超走 tiles、或发生回退/锚定时清零。
+    var autoHybridSoftOvershootStreak = 0
     let autoHybridMaxDirtyPct = AutoHybridPolicy.maxDirtyPct()
     let autoHybridMaxCompressedBytes = AutoHybridPolicy.maxCompressedBytes()
     let autoHybridMaxLZ4Micros = AutoHybridPolicy.maxLZ4Micros()
@@ -527,7 +538,7 @@ final class Server: NSObject, SCStreamOutput {
             log("codec: \(codec == .hybridProRes ? "hybrid-prores" : "hybrid") 4:4:4 (lossless dirty-rect tiles + \(sub); standard 8-bit BGRA); enter <\(String(format: "%.0f", p.enterThreshold * 100))%% hold \(p.enterHoldNanos / 1_000_000)ms, exit >\(String(format: "%.0f", p.exitThreshold * 100))%%, refine quiet \(p.refineQuietNanos / 1_000_000)ms")
         }
         if codec.usesGpuDiffTiles {
-            log("codec: auto-hybrid-prores (GPU-diffed 64x64 LZ4 dirty tiles + ProRes 422 fallback; standard 8-bit BGRA); tile budget <=\(autoHybridMaxDirtyPct)%% / \(autoHybridMaxCompressedBytes) bytes / \(autoHybridMaxLZ4Micros)us")
+            log("codec: auto-hybrid-prores (GPU-diffed 64x64 LZ4 dirty tiles + ProRes 422 fallback; standard 8-bit BGRA); tile budget <=\(autoHybridMaxDirtyPct)%% soft (differ hard cap \(min(100, autoHybridMaxDirtyPct * 2))%%, 2-frame hysteresis) / \(autoHybridMaxCompressedBytes) bytes / \(autoHybridMaxLZ4Micros)us")
         }
         if codec.usesGpuRawTiles {
             log("codec: gpu-raw (GPU-diffed raw 64x64 BGRA tiles + ProRes 422 fallback; standard 8-bit BGRA)")

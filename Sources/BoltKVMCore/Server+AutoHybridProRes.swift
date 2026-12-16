@@ -18,6 +18,13 @@ import CoreVideo
 ///   若入队前队列已满则清基线让下一帧改走 ProRes 整帧重锚定；
 /// - 统一帧账本 `frameLedger` 记录每帧 `frameID`/`baselineID`/kind/capturePTS/
 ///   admission 状态，统计行输出 autoProRes/anchor/noChange/frame/baseline。
+/// - tiles 前先排空在途异步 ProRes（P1-2，与 gpu-raw 同款守卫）：`inFlight
+///   .wait(50ms)` 仅 `.success` 才配对 `signal()`；超时绝不 signal（防
+///   semaphore 许可 1→2 膨胀），丢弃本帧脏块、不动基线，下一帧 diff 重发。
+/// - 回退震荡治理（P2-3）：仅脏区占比/LZ4 耗时软超的帧需连续第 2 帧仍超
+///   预算才回退（differ 硬顶放宽到 2× 软预算作余量，软预算由 decide 滞回
+///   执行）；字节预算放不下与队列压力仍单帧即回退；逐 reason 回退计数进
+///   统计行，同 reason 回退日志限频 2s。
 extension Server {
     // MARK: 调度策略（纯函数，单测钉住）
 
@@ -34,9 +41,14 @@ extension Server {
         static let defaultMaxLZ4Micros = 8_000
 
         enum Decision: Equatable {
-            case tiles
+            /// 走脏块路；`newSoftStreak` 是调用方须保存的软超连续帧计数
+            /// （P2-3c：本帧软超被放行时 +1，无软超清零）。
+            case tiles(newSoftStreak: Int)
             case proResFallback(reason: String)
         }
+
+        /// P2-3a：同一 reason 的回退日志最小间隔（reason 变化不受此限）。
+        static let fallbackLogIntervalNanos: UInt64 = 2_000_000_000
 
         static func maxDirtyPct(fromEnvironment env: [String: String] = ProcessInfo.processInfo.environment) -> Int {
             guard let raw = env[maxPctEnvKey]?.trimmingCharacters(in: .whitespaces), !raw.isEmpty,
@@ -56,21 +68,63 @@ extension Server {
             return max(0, v) * 1000
         }
 
-        static func decide(dirtyTiles: Int, compressedBytes: Int, lz4EncodeMicros: Int,
+        /// P2-3c 滞回后的决策纯函数：输入本帧指标 + 此前软超连续帧数，输出
+        /// 动作与原因。字节预算放不下（compressedBytes 超预算）与队列压力
+        /// （queuedBytes 挤掉本帧）是硬条件，单帧即回退；仅脏区占比或仅
+        /// LZ4 耗时超预算是软条件，需连续第 2 帧仍超才回退，单帧放行 tiles
+        /// 并把 streak +1 交回调用方保存。
+        static func decide(dirtyTiles: Int, maxDirtyTiles: Int,
+                           compressedBytes: Int, lz4EncodeMicros: Int,
                            queuedBytes: Int, sendByteCap: Int,
-                           maxCompressedBytes: Int, maxLZ4Micros: Int) -> Decision {
+                           maxCompressedBytes: Int, maxLZ4Micros: Int,
+                           softOvershootStreak: Int) -> Decision {
             if dirtyTiles <= 0 { return .proResFallback(reason: "empty") }
             if compressedBytes <= 0 { return .proResFallback(reason: "encode-failed") }
             if compressedBytes > maxCompressedBytes {
                 return .proResFallback(reason: "byte-budget")
             }
-            if lz4EncodeMicros > maxLZ4Micros {
-                return .proResFallback(reason: "encode-time")
-            }
             if queuedBytes + compressedBytes > sendByteCap {
                 return .proResFallback(reason: "queue-pressure")
             }
-            return .tiles
+            let pctOver = dirtyTiles > maxDirtyTiles
+            let lz4Over = lz4EncodeMicros > maxLZ4Micros
+            if pctOver || lz4Over {
+                if softOvershootStreak + 1 >= 2 {
+                    return .proResFallback(reason: pctOver ? "pct" : "encode-time")
+                }
+                return .tiles(newSoftStreak: softOvershootStreak + 1)
+            }
+            return .tiles(newSoftStreak: 0)
+        }
+
+        /// P2-3b：逐 reason 回退计数 → 统计行 `autoFallback=` 段。固定四桶
+        /// （pct/bytes/lz4/queue）总是输出便于 grep 稳定解析；ring/empty/
+        /// encfail 及未知 reason 非零时按序附加在尾部。
+        static func fallbackStatsLine(counts: [String: Int]) -> String {
+            var buckets: [String: Int] = ["pct": 0, "bytes": 0, "lz4": 0, "queue": 0]
+            for (reason, n) in counts {
+                let key: String
+                switch reason {
+                case "overflow", "pct": key = "pct"
+                case "byte-budget": key = "bytes"
+                case "encode-time": key = "lz4"
+                case "queue-pressure": key = "queue"
+                case "ring-busy": key = "ring"
+                case "empty": key = "empty"
+                case "encode-failed": key = "encfail"
+                default: key = reason
+                }
+                buckets[key, default: 0] += n
+            }
+            var parts = ["pct", "bytes", "lz4", "queue"].map { "\($0):\(buckets[$0] ?? 0)" }
+            let known = ["pct", "bytes", "lz4", "queue", "ring", "empty", "encfail"]
+            for key in ["ring", "empty", "encfail"] {
+                if let n = buckets[key], n > 0 { parts.append("\(key):\(n)") }
+            }
+            for (key, n) in buckets.sorted(by: { $0.key < $1.key }) where !known.contains(key) {
+                parts.append("\(key):\(n)")
+            }
+            return "autoFallback=" + parts.joined(separator: ",")
         }
     }
 
@@ -108,8 +162,12 @@ extension Server {
             return
         }
         if autoHybridDiffer == nil {
+            // P2-3c：differ 只挡 2× 软预算的硬顶（给「单帧软超仍走 tiles」
+            // 留余量），真正的软预算由 decide() 以 2 帧连续计数执行。环形槽
+            // 内存上限随硬顶翻倍（4K 约 +33 MB、6K 约 +100 MB，opt-in 原型
+            // 可接受；字节预算与队列压力仍硬性挡住大脏区）。
             autoHybridDiffer = GpuDirtyTileDiffer(width: captureWidth, height: captureHeight,
-                                                  maxDirtyPct: autoHybridMaxDirtyPct)
+                                                  maxDirtyPct: min(100, autoHybridMaxDirtyPct * 2))
             if autoHybridDiffer == nil {
                 autoHybridDifferUnavailable = true
                 log("auto-hybrid-prores: Metal differ unavailable; staying on ProRes frames")
@@ -125,6 +183,8 @@ extension Server {
         // 避免采集线程与命令线程的数据竞争。
         lock.lock(); let hasBaseline = autoHybridHasBaseline; lock.unlock()
         if !hasBaseline {
+            // 锚定帧不走 tiles 决策：软超连续计数作废（P2-3c）。
+            lock.lock(); autoHybridSoftOvershootStreak = 0; lock.unlock()
             if encodeGpuRawProResFrameAndWait(pb, pts: pts) {
                 lock.lock(); autoHybridProResFrames += 1; autoHybridAnchorFrames += 1; lock.unlock()
                 if differ.seedBaseline(pixelBuffer: pb) {
@@ -157,9 +217,10 @@ extension Server {
         case .overflow(let dirtyCount):
             let total = RawTileLayout.maxTiles(forWidth: captureWidth, height: captureHeight)
             let pct = total > 0 ? Double(dirtyCount) * 100.0 / Double(total) : 0
+            let hardCapPct = min(100, autoHybridMaxDirtyPct * 2)
             noteAutoHybridFallback(key: "overflow",
-                                   detail: String(format: "dirty %.1f%% (%d tiles) exceeds %.0f%% budget",
-                                                  pct, dirtyCount, Double(autoHybridMaxDirtyPct)))
+                                   detail: String(format: "dirty %.1f%% (%d tiles) exceeds %.0f%% differ hard cap",
+                                                  pct, dirtyCount, Double(hardCapPct)))
             fallbackAutoHybridToProRes(pb: pb, pts: pts, differ: differ,
                                        frameID: frameID, capturePTSMicros: capturePTS)
         case .ringBusy:
@@ -167,6 +228,25 @@ extension Server {
             fallbackAutoHybridToProRes(pb: pb, pts: pts, differ: differ,
                                        frameID: frameID, capturePTSMicros: capturePTS)
         case .tiles(let lease, let tileCount, _, _):
+            // P1-2：先排空在途异步 ProRes（防乱序覆盖），完全照抄 gpu-raw 的
+            // 守卫语义：仅 wait 成功才配对 signal()；超时绝不 signal（防
+            // semaphore 许可 1→2 膨胀），丢弃本帧脏块且不动基线（不
+            // commitBaseline、不改 autoHybridHasBaseline）——下一帧 diff 对
+            // 旧基线自动重发这批脏块。
+            guard inFlight.wait(timeout: .now() + 0.05) == .success else {
+                lock.lock()
+                tilesDropped += tileCount
+                // 本帧没有 VT 回调来取 feedTimes 条目（与 noChange 同理），
+                // 这里取走防泄漏，但不记延迟采样。
+                feedTimes.removeValue(forKey: Int64(pts.value))
+                frameLedger.complete(frameID: frameID, kind: .lz4Tiles,
+                                     capturePTSMicros: capturePTS,
+                                     admission: .dropped, advanceBaseline: false)
+                lock.unlock()
+                log("auto-hybrid-prores: in-flight ProRes drain timed out; holding baseline for re-diff")
+                return
+            }
+            inFlight.signal()
             let coords = lease.tileCoords()
             let rects = AutoHybridTileGeometry.rects(for: coords, width: captureWidth, height: captureHeight)
             let started = DispatchTime.now().uptimeNanoseconds
@@ -187,14 +267,21 @@ extension Server {
             let cap = sendByteCap
             let maxBytes = autoHybridMaxCompressedBytes
             let maxLZ4 = autoHybridMaxLZ4Micros
+            let streak = autoHybridSoftOvershootStreak
             lock.unlock()
 
+            // P2-3c：占比软预算与 differ 硬顶解耦——differ 只挡 2× 硬顶，
+            // 真正的软预算在这里以「连续第 2 帧仍超才回退」执行。
+            let maxTiles = GpuRawBudget.maxRawTiles(width: captureWidth, height: captureHeight,
+                                                    pct: autoHybridMaxDirtyPct)
             let decision = AutoHybridPolicy.decide(
-                dirtyTiles: tileCount, compressedBytes: totalBytes, lz4EncodeMicros: lz4Micros,
+                dirtyTiles: tileCount, maxDirtyTiles: maxTiles,
+                compressedBytes: totalBytes, lz4EncodeMicros: lz4Micros,
                 queuedBytes: queued, sendByteCap: cap,
-                maxCompressedBytes: maxBytes, maxLZ4Micros: maxLZ4)
+                maxCompressedBytes: maxBytes, maxLZ4Micros: maxLZ4,
+                softOvershootStreak: streak)
             switch decision {
-            case .tiles:
+            case .tiles(let newStreak):
                 // 只有确定走脏块路才消费 feedTimes：回退 ProRes 时该帧的
                 // 延迟采样必须由 onEncoded 取走，否则 encLat 永久丢失。
                 lock.lock()
@@ -208,6 +295,7 @@ extension Server {
                     lock.lock()
                     displayUpdates += 1
                     autoHybridLastFallbackReason = nil
+                    autoHybridSoftOvershootStreak = newStreak
                     frameLedger.complete(frameID: frameID, kind: .lz4Tiles,
                                          capturePTSMicros: capturePTS,
                                          admission: .admitted, advanceBaseline: true)
@@ -217,6 +305,7 @@ extension Server {
                     lock.lock()
                     tilesDropped += max(1, payloads.count)
                     autoHybridHasBaseline = false
+                    autoHybridSoftOvershootStreak = 0
                     frameLedger.complete(frameID: frameID, kind: .lz4Tiles,
                                          capturePTSMicros: capturePTS,
                                          admission: .dropped, advanceBaseline: false)
@@ -305,10 +394,23 @@ extension Server {
         lock.unlock()
     }
 
-    /// 回退原因切换时才打日志，避免 60 fps 动态画面刷屏。
-    private func noteAutoHybridFallback(key: String, detail: String) {
+    /// P2-3a/b：回退按 reason 累加计数；同一 reason 仅在「reason 变化」或
+    /// 「距上次该 reason 日志 ≥2s」时打日志，其余只累加 suppressed 计数。
+    /// 回退发生即清零软超连续计数（P2-3c：streak 在回退/锚定时作废）。
+    func noteAutoHybridFallback(key: String, detail: String) {
         lock.lock()
-        let shouldLog = autoHybridLastFallbackReason != key
+        autoHybridFallbackCounts[key, default: 0] += 1
+        autoHybridSoftOvershootStreak = 0
+        let now = DispatchTime.now().uptimeNanoseconds
+        let changed = autoHybridLastFallbackReason != key
+        let lastLog = autoHybridLastFallbackLogTimes[key]
+        let shouldLog = changed || lastLog == nil
+            || now &- lastLog! >= AutoHybridPolicy.fallbackLogIntervalNanos
+        if shouldLog {
+            autoHybridLastFallbackLogTimes[key] = now
+        } else {
+            autoHybridSuppressedFallbackLogs += 1
+        }
         autoHybridLastFallbackReason = key
         lock.unlock()
         if shouldLog { log("auto-hybrid-prores: fallback to ProRes (\(detail))") }
@@ -322,6 +424,10 @@ extension Server {
         autoHybridHasBaseline = false
         autoHybridDifferUnavailable = false
         autoHybridLastFallbackReason = nil
+        autoHybridSoftOvershootStreak = 0
+        autoHybridFallbackCounts.removeAll()
+        autoHybridLastFallbackLogTimes.removeAll()
+        autoHybridSuppressedFallbackLogs = 0
         lock.unlock()
         return d
     }
