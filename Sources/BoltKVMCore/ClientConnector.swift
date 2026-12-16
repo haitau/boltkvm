@@ -460,6 +460,10 @@ extension ClientConnector {
     @MainActor
     public static func runRenderClient(_ args: [String]) async {
         let launch = ClientLaunchOptions(args)
+        // T10：渲染客户端同样吃 --transport（此前重连环硬编码 .tcp，
+        // `--render --transport quic` 被静默忽略成 TCP——2026-12-16 双机
+        // 长验 A6 轮实测发现）。语义与 headless 一致：quic 失败即失败。
+        let transportChoice = CLI.parseTransportChoice(argValue(args, "--transport", "tcp"))
         let switchMode = args.contains("--switch-mode")
         let wantsInput = args.contains("--input")
         let reconnect = args.contains("--reconnect")
@@ -483,7 +487,7 @@ extension ClientConnector {
                 var connector: ClientConnector?
                 do {
                     let session = try ClientConnector.runAttempt(
-                        host: launch.host, port: launch.port, choice: .tcp,
+                        host: launch.host, port: launch.port, choice: transportChoice,
                         options: launch.connectOptions(),
                         deadline: DispatchTime(uptimeNanoseconds: deadline),
                         wireAudio: { fmt, transport, _ in
