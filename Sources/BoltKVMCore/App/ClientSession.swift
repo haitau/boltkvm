@@ -4,6 +4,15 @@ import Foundation
 /// Client-side connection engine: connect → auth → decode → present, plus input
 /// forwarding and audio. Same wire logic as `boltkvm client --render`, minus the
 /// borderless fullscreen window the CLI builds for long runs.
+/// GUI 客户端会话的 activity 选项。故意不含 display-sleep 断言：
+/// `.userInitiated` 已持有 `PreventUserIdleSystemSleep` 并禁用 App Nap，熄屏后
+/// TCP/QUIC 会话不断、唤醒即恢复；屏幕常亮只属于被控端虚拟屏采集（虚拟屏
+/// ASLEEP 会让 ScreenCaptureKit 停帧）与 CLI 无人值守压测。单测钉住此集合，
+/// 防止后续「对齐 CLI 渲染端写法」时把 display-sleep 断言加回来。
+enum ClientSessionActivityPolicy {
+    static let options: ProcessInfo.ActivityOptions = [.userInitiated, .latencyCritical]
+}
+
 final class ClientSession: @unchecked Sendable {
     enum State: Equatable {
         case idle
@@ -68,8 +77,8 @@ final class ClientSession: @unchecked Sendable {
     private var decoder: VideoDecoder?
     private(set) var state: State = .idle
     private(set) var activeTransport: ActiveTransport?
-    /// 会话期间的 activity assertion（与 CLI 渲染端同款）：阻止 App Nap 与
-    /// 系统空闲判定，保证远控会话期间进程调度与显示不被降级/终止。
+    /// 会话期间的 activity assertion：只防止 App Nap 与系统空闲睡眠，保证
+    /// 远控会话的进程调度不被降级；不阻止本机显示休眠。
     private var activity: NSObjectProtocol?
     /// Bumped by every connect/disconnect. A detached task compares it after
     /// each blocking step: a window closed or a role switched mid-connect must
@@ -81,7 +90,7 @@ final class ClientSession: @unchecked Sendable {
     private func beginSessionActivity() {
         endSessionActivity()
         activity = ProcessInfo.processInfo.beginActivity(
-            options: [.userInitiated, .idleDisplaySleepDisabled, .latencyCritical],
+            options: ClientSessionActivityPolicy.options,
             reason: "BoltKVM remote session")
     }
 

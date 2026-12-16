@@ -6,6 +6,7 @@
 
 | 事项 | 当前状态 | 说明与触发条件 |
 |---|---|---|
+| GUI 客户端防熄屏（T2） | 代码已落地 / 待实机验收 | `ClientSessionActivityPolicy` 去掉 `.idleDisplaySleepDisabled`（保留 `.userInitiated` / `.latencyCritical`），本机可正常熄屏且会话不断；三处保留点（Server / CLI render / pattern）加护栏注释。实机 4 项（静置自动熄屏、熄屏期间会话不断、唤醒 1–2 s 恢复、被控端持续供帧）尚未执行，未闭环 |
 | gpu-raw 双机 10 分钟冒烟与夜间长验 | 待实机窗口 | 目前仅 M5 Pro 单机 4K/6K 实测与离屏/单测覆盖；需雷雳桥双机 60 fps 冒烟 + 夜间窗口，重点观察拥塞丢分片后的 ProRes 重锚定频率与客户端裸块队列溢出（[gpu-raw 报告](../reports/2026-12-15-gpu-raw-tile.md) §4） |
 | gpu-raw GUI `--render` 窗口级渲染验证 | 未验证 | 测试红线禁止 MTKView/NSWindow，仅离屏纹理逐像素往返 + Metal 编码顺序契约覆盖；需实机 GUI 会话目视确认 `submitRawTiles` 与 ProRes 回退帧同 buffer 排序 |
 | `auto-hybrid-prores` / 统一帧模型 | 代码已落地（opt-in，未验证双机） | `FramePipeline.swift` 统一 frameID/baselineID/kind/capturePTS/admission 账本；`Server+AutoHybridProRes.swift` 用 GPU 精确 diff + LZ4 脏块走 tileFrame，脏区占比/压缩字节/LZ4 耗时/队列压力超预算回退 ProRes 422 整帧，沿用 T6/T7 投递门禁与重锚定不变量；8 个本机单测（真实 Metal + 收集型传输替身）已通过。待补：双机 10 分钟 / 夜间长验、`--render` 窗口级验证、默认参数调优；在拿到证据前不设默认 |

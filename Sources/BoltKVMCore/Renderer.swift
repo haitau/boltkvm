@@ -1188,6 +1188,7 @@ final class RenderSession: NSObject, NSApplicationDelegate {
         // The server and pattern modes already assert this; the render client did
         // not, so macOS was free to sleep the display mid-run, which stalls
         // MTKView and silently zeroes the render leg of a long test.
+        // 仅 CLI 无人值守长跑使用，勿与 GUI 客户端会话统一。
         activity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiated, .idleDisplaySleepDisabled, .latencyCritical],
             reason: "boltkvm client render"

@@ -708,6 +708,7 @@ extension CLI {
         w.backgroundColor = .black
         w.level = .floating
         w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        // pattern 长跑压测预期防熄屏，勿与 GUI 客户端会话统一。
         patternActivity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiated, .idleDisplaySleepDisabled, .latencyCritical],
             reason: "boltkvm test pattern"

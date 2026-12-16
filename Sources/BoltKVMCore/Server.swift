@@ -330,6 +330,8 @@ final class Server: NSObject, SCStreamOutput {
 
     func start() async throws {
         signal(SIGPIPE, SIG_IGN)
+        // 被控端必须保持虚拟屏不熄屏：ASLEEP 后 ScreenCaptureKit 停帧。
+        // 此处保留 display-sleep 断言，勿与 GUI 客户端会话统一。
         activity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiated, .idleDisplaySleepDisabled, .latencyCritical],
             reason: "boltkvm server capture/encode"
