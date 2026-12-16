@@ -58,10 +58,14 @@ extension Server {
     func completeGpuRawEncodeAdmission(ptsValue: Int64, admitted: Bool) {
         lock.lock()
         var box = gpuRawEncodeBoxes.removeValue(forKey: ptsValue)
-        if box == nil, gpuRawEncodeBoxes.count == 1,
+        if box == nil, ptsValue == 0, gpuRawEncodeBoxes.count == 1,
            let onlyKey = gpuRawEncodeBoxes.keys.first {
             // VT 失败/丢帧时 sampleBuffer 的 pts 不可用（pts.value == 0）：
             // inFlight=1 保证只有唯一未决信箱，按它结案，别让采集线程干等超时。
+            // 仅 pts==0 才允许兜底：若 F1 超时移除后 F2 已注册（唯一存留），
+            // F1 迟到的非 0 pts 回调也兜底就会错用 F2 的信箱结案——admitted
+            // 值错配，基线可指向客户端没收到过的帧。此时按 unknown-pts 处理
+            // （直接返回，F2 等自己的回报或超时）。
             box = gpuRawEncodeBoxes.removeValue(forKey: onlyKey)
         }
         lock.unlock()

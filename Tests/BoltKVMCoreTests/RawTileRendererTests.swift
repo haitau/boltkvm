@@ -287,6 +287,70 @@ final class RawTileRendererTests: XCTestCase {
         XCTAssertEqual(requests, 2, "超过 300ms 间隔后可再次请求")
     }
 
+    // MARK: - hybrid 贴片队列上限（P2-5）
+
+    /// 单 patch 批次：rect w×h，BGRA 字节 = w*h*4；seed 标记内容以便断言
+    /// 丢弃的确实是最旧（前缀）批次。
+    private func tileBatch(_ w: Int, _ h: Int, seed: UInt8 = 1) -> [TilePatch] {
+        [TilePatch(rect: DirtyRect(x: 0, y: 0, width: w, height: h),
+                   bgra: [UInt8](repeating: seed, count: w * h * TileFrameLayout.bytesPerPixel))]
+    }
+
+    /// 生产常量（32 批次 / 32 MiB，与裸块 maxPendingRawFrames/Bytes 一致）
+    /// 下的批次上限：40 批超限 → 恰好丢最旧 8 批，深度与字节都回落上限内。
+    func testTrimPendingTilesDropsOldestBatchesUnderProductionCaps() {
+        let w = 64, h = 64   // 每 patch 16384 B
+        // 未超限：原样返回（含逐字节内容相等）。
+        let ten = (0..<10).map { tileBatch(w, h, seed: UInt8($0 &+ 1)) }
+        XCTAssertEqual(Renderer.trimPendingTiles(ten, maxFrames: Renderer.maxPendingTileFrames,
+                                                  maxBytes: Renderer.maxPendingTileBytes), ten)
+        // 40 批 > 32 → 丢最旧 8 批（seed 可区分，证明丢的是前缀）。
+        let forty = (0..<40).map { tileBatch(w, h, seed: UInt8($0 &+ 1)) }
+        let kept = Renderer.trimPendingTiles(forty, maxFrames: Renderer.maxPendingTileFrames,
+                                             maxBytes: Renderer.maxPendingTileBytes)
+        XCTAssertEqual(kept.count, Renderer.maxPendingTileFrames, "队列深度必须回落到上限内")
+        let keptBytes = kept.reduce(0) { $0 + $1.reduce(0) { $0 + $1.bgra.count } }
+        XCTAssertLessThanOrEqual(keptBytes, Renderer.maxPendingTileBytes)
+        XCTAssertEqual(kept, Array(forty.dropFirst(8)), "丢弃的必须是最旧（前缀）批次")
+    }
+
+    /// 生产常量下的字节上限：20 批 × 2 MiB = 40 MiB > 32 MiB → 恰好丢最旧
+    /// 4 批，存留 16 批 = 32 MiB 贴着上限（不多丢）。
+    func testTrimPendingTilesByteCapUnderProductionCaps() {
+        let big = (0..<20).map { tileBatch(1024, 512, seed: UInt8($0 &+ 1)) }   // 每批 2 MiB
+        let kept = Renderer.trimPendingTiles(big, maxFrames: Renderer.maxPendingTileFrames,
+                                             maxBytes: Renderer.maxPendingTileBytes)
+        let keptBytes = kept.reduce(0) { $0 + $1.reduce(0) { $0 + $1.bgra.count } }
+        XCTAssertLessThanOrEqual(keptBytes, Renderer.maxPendingTileBytes, "字节必须回落到上限内")
+        XCTAssertLessThanOrEqual(kept.count, Renderer.maxPendingTileFrames)
+        XCTAssertEqual(kept, Array(big.dropFirst(4)), "字节超限同样按到达序丢最旧")
+        XCTAssertEqual(keptBytes, 32 << 20, "16 批 × 2 MiB 恰好贴着 32 MiB 上限，不得多丢")
+    }
+
+    /// 显式小上限下的混合尺寸与边界（复用 `trimRawTileQueue` 语义的哨兵）：
+    /// 字节与批次两个条件都要满足才停；空队列不动；单批超字节整批丢弃
+    /// （批次不可拆）；丢弃计数 = 旧深度 − 存留深度，被丢 patch 数为计数器
+    /// 的被加数。
+    func testTrimPendingTilesPureSemanticsWithExplicitCaps() {
+        // 600 + 500 + 100 = 1200 > 1000 → 丢最旧 600 一批。
+        let mixed = [tileBatch(10, 15), tileBatch(5, 25), tileBatch(5, 5)]
+        XCTAssertEqual(Renderer.trimPendingTiles(mixed, maxFrames: 32, maxBytes: 1_000).count, 2)
+        // 批次上限：3 批上限 1 → 丢 2 批。
+        XCTAssertEqual(Renderer.trimPendingTiles([tileBatch(64, 64), tileBatch(64, 64), tileBatch(64, 64)],
+                                                  maxFrames: 1, maxBytes: 1_000_000).count, 1)
+        XCTAssertEqual(Renderer.trimPendingTiles([], maxFrames: 32, maxBytes: 1_000).count, 0,
+                       "空队列不丢弃")
+        XCTAssertEqual(Renderer.trimPendingTiles([tileBatch(32, 32)], maxFrames: 32, maxBytes: 1_000).count, 0,
+                       "单批 4096 B 超字节上限 → 整批丢弃")
+        // 溢出计数的被加数：被丢批次里的 patch 总数（trimPendingTilesLocked
+        // 累加的就是这个差值；Renderer 不可实例化——MTKView 红线——计数接线
+        // 由该等式钉住）。
+        let forty = (0..<40).map { _ in tileBatch(64, 64) }
+        let kept = Renderer.trimPendingTiles(forty, maxFrames: 32, maxBytes: Renderer.maxPendingTileBytes)
+        XCTAssertEqual(forty.count - kept.count, 8)
+        XCTAssertEqual(forty.prefix(8).reduce(0) { $0 + $1.count }, 8)
+    }
+
     // MARK: - 真实 Metal 设备上的 blit 往返
 
     private func makeBaseTexture(_ device: MTLDevice, width: Int, height: Int) throws -> MTLTexture {

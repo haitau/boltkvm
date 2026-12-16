@@ -204,8 +204,12 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var baseTextureManaged = false
     private var baseWidth = 0
     private var baseHeight = 0
-    private var pendingTiles: [TilePatch] = []
+    /// hybrid 贴片队列：条目是「一个 tileFrame 载荷解出的 patch 批次」（与
+    /// 裸块队列的「一个 rawTileFrame」条目对齐），draw() 时才拍平应用。
+    private var pendingTiles: [[TilePatch]] = []
     private var pendingTileMicros: Int64 = 0
+    /// 队列当前积压字节（各 patch 的 BGRA 总量）；append/trim/draw 都要维护。
+    private var pendingTileBytes = 0
     /// T3 gpu-raw：与 `pendingTiles` 完全隔离的裸块队列（协商 codec 互斥，
     /// 两条队列不会同时非空；hybrid444/hybridProRes 路径不读不写这里）。
     /// 元素是零拷贝载荷视图，draw() 时才 memcpy 进 staging buffer。
@@ -220,6 +224,15 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// requestKeyframe 上行；服务端 gpu-raw 收到后废除基线，下一帧发 ProRes
     /// 整帧重锚定。
     var onRawTileOverflow: (() -> Void)?
+    /// hybrid 贴片队列的批次/字节上限（与裸块 maxPendingRawFrames/Bytes 同
+    /// 值）：GPU/主线程停顿时 tileFrame 批次同样会无限堆积。超限按到达序丢
+    /// 最旧批次；贴片路没有 keyframe 概念，**不**触发重锚定回调——缺块由
+    /// 下一帧脏块或 Lossless Refine 补回，只保留可观测计数。
+    static let maxPendingTileFrames = 32
+    static let maxPendingTileBytes = 32 << 20
+    /// 贴片队列溢出丢弃的 patch 总数；reportWindow 按窗口增量输出。
+    private var pendingTilesDropped = 0
+    private var reportedTilesDropped = 0
     /// T7（2026-12-15 6K 真机残影）：已送进 VideoToolbox、尚未回调落屏的整帧
     /// 采集时间。迟到的 ProRes 整帧会整幅覆盖 baseTexture——如果更晚的裸块
     /// 先到了并落屏，就会永久丢失（服务端基线已推进，不会再发）。裸块只有
@@ -257,6 +270,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         baseTextureManaged = desc.storageMode == .managed
         pendingTiles.removeAll(keepingCapacity: true)
         pendingTileMicros = 0
+        pendingTileBytes = 0
         // 新纹理内容未知：旧裸块不得落屏（gpu-raw 与 hybrid 共用本入口）。
         pendingRawTiles.removeAll(keepingCapacity: true)
         pendingRawTileMicros = 0
@@ -276,6 +290,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         baseTextureManaged = false
         pendingTiles.removeAll(keepingCapacity: true)
         pendingTileMicros = 0
+        pendingTileBytes = 0
         // 纹理没了：gpu-raw 裸块也无处可落，一并清掉。
         pendingRawTiles.removeAll(keepingCapacity: true)
         pendingRawTileMicros = 0
@@ -309,8 +324,10 @@ final class Renderer: NSObject, MTKViewDelegate {
     func submitTiles(_ patches: [TilePatch], captureLocalMicros: Int64) {
         guard !patches.isEmpty else { return }
         lock.lock()
-        pendingTiles.append(contentsOf: patches)
+        pendingTiles.append(patches)
+        pendingTileBytes += patches.reduce(0) { $0 + $1.bgra.count }
         if captureLocalMicros > pendingTileMicros { pendingTileMicros = captureLocalMicros }
+        trimPendingTilesLocked()
         let schedule = !useDisplayLink && !drawScheduled
         if schedule { drawScheduled = true }
         lock.unlock()
@@ -361,6 +378,37 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         pendingRawTiles.removeFirst(drop)
         pendingRawTileMicros = pendingRawTiles.map(\.micros).max() ?? 0
+        return true
+    }
+
+    /// 队列裁剪纯函数（hybrid 贴片队列）：复用 `trimRawTileQueue` 的语义，
+    /// 条目是「一个 tileFrame 批次」（字节数计各 patch 的 BGRA 总量），按
+    /// 到达顺序丢最旧批次直到同时满足批次与字节上限。供
+    /// `trimPendingTilesLocked` 与单测共用（Renderer 不可在单测实例化——
+    /// MTKView 红线——与裸块路径同为纯函数缝）。
+    static func trimPendingTiles(_ batches: [[TilePatch]], maxFrames: Int,
+                                 maxBytes: Int) -> [[TilePatch]] {
+        let drop = trimRawTileQueue(payloadBytes: batches.map { $0.reduce(0) { $0 + $1.bgra.count } },
+                                    maxFrames: maxFrames, maxBytes: maxBytes)
+        guard drop > 0 else { return batches }
+        return Array(batches.dropFirst(drop))
+    }
+
+    /// Must hold lock. Drops oldest tile batches over the batch/byte caps
+    /// (mirror of `trimRawTileQueueLocked`) and accumulates the observable
+    /// drop counter. Returns true when anything had to be dropped. 贴片路无
+    /// keyframe 概念：只计数，不触发任何重锚定回调。
+    @discardableResult
+    private func trimPendingTilesLocked() -> Bool {
+        let kept = Self.trimPendingTiles(pendingTiles,
+                                         maxFrames: Self.maxPendingTileFrames,
+                                         maxBytes: Self.maxPendingTileBytes)
+        guard kept.count < pendingTiles.count else { return false }
+        let dropBatches = pendingTiles.count - kept.count
+        pendingTilesDropped += pendingTiles.prefix(dropBatches).reduce(0) { $0 + $1.count }
+        pendingTiles = kept
+        pendingTileBytes = kept.reduce(0) { $0 + $1.reduce(0) { $0 + $1.bgra.count } }
+        if pendingTiles.isEmpty { pendingTileMicros = 0 }
         return true
     }
 
@@ -583,8 +631,12 @@ final class Renderer: NSObject, MTKViewDelegate {
     private func requeueTiles(_ tiles: [TilePatch], tileMicros: Int64) {
         guard !tiles.isEmpty else { return }
         lock.lock()
-        pendingTiles = tiles + pendingTiles
+        // 重排的批次是弹队时刻的旧内容（并发的 submitTiles 追加在它后面），
+        // 插回队头即保持到达序；超限时 trim 丢队头也确实丢的是最旧批次。
+        pendingTiles.insert(tiles, at: 0)
+        pendingTileBytes += tiles.reduce(0) { $0 + $1.bgra.count }
         pendingTileMicros = max(pendingTileMicros, tileMicros)
+        trimPendingTilesLocked()
         lock.unlock()
     }
 
@@ -620,8 +672,10 @@ final class Renderer: NSObject, MTKViewDelegate {
     func draw(in view: MTKView) {
         lock.lock()
         let pb = latest
-        let tiles = pendingTiles
+        let tileBatches = pendingTiles
         pendingTiles = []
+        pendingTileBytes = 0
+        let tiles = tileBatches.flatMap { $0 }
         let tileMicros = pendingTileMicros
         pendingTileMicros = 0
         // T7（2026-12-15 6K 真机残影）：整帧 ProRes 会整幅覆盖 baseTexture。
@@ -1077,6 +1131,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let f = frames, first = firstAt
         let sorted = latencies.sorted()
         let budget = Self.budgetMs
+        let tileDrops = pendingTilesDropped
         lock.unlock()
         let e = first > 0 ? Double(DispatchTime.now().uptimeNanoseconds - first) / 1e9 : 0
         let p50 = sorted.isEmpty ? 0 : sorted[sorted.count / 2]
@@ -1091,6 +1146,9 @@ final class Renderer: NSObject, MTKViewDelegate {
                    sloWindows > 0 ? Double(sloHits) / Double(sloWindows) * 100 : 0,
                    budget, tierBreaches))
         if p95 > budget { log("WARNING: capture→present P95 \(String(format: "%.1f", p95))ms exceeds tier budget \(String(format: "%.0f", budget))ms") }
+        if tileDrops > 0 {
+            log("render tiles dropped=\(tileDrops) patches (pendingTile queue overflow)")
+        }
     }
 
     /// decode→submit gap and its queueing part; called by both the 60 s window
@@ -1123,6 +1181,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         winLatencies.removeAll(keepingCapacity: true)
         winStart = now
         let total = frames
+        let tileDrops = pendingTilesDropped - reportedTilesDropped
+        reportedTilesDropped = pendingTilesDropped
         lock.unlock()
 
         let budget = Self.budgetMs
@@ -1148,6 +1208,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         if f == 0 {
             log("WARNING: window drew 0 frames (display asleep, occluded, or decoder stalled)")
+        }
+        if tileDrops > 0 {
+            log("render.tiles dropped=\(tileDrops) patches (pendingTile queue overflow)")
         }
     }
 }
