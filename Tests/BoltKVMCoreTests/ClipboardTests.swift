@@ -678,6 +678,65 @@ final class ClipboardTests: XCTestCase {
         }
     }
 
+    // MARK: - 旧 Offer（无尾随 digest）解码回退（新旧端互操作唯一支点）
+
+    /// 新式 Offer 在尾部追加 32B contentSHA256；旧发送端没有这个尾巴。
+    /// decode 的回退（r.bytes(32) 越界 → nil）必须让旧式 Offer 照常解码成功，
+    /// 指纹退回「appendInt64BE(totalBytes) 前缀 + UTI/inline 元数据」的有损式。
+    func testLegacyOfferWithoutDigestDecodesWithMetadataFallbackFingerprint() throws {
+        let legacy = PromiseFrame.Offer(
+            transferID: 7, name: "public.png", totalBytes: 1 << 20,
+            utis: [.init(uti: ClipboardSync.pngType, promised: true)], inline: [],
+            contentSHA256: nil)
+        let wire = legacy.encode()
+        let decoded = try XCTUnwrap(PromiseFrame.Offer.decode(wire), "旧式 Offer（无 digest 尾巴）必须仍能解码")
+        XCTAssertNil(decoded.contentSHA256, "旧 Offer 无 digest")
+        XCTAssertEqual(decoded.transferID, 7)
+        XCTAssertEqual(decoded.totalBytes, 1 << 20)
+        XCTAssertEqual(decoded.utis.map(\.uti), [ClipboardSync.pngType])
+        XCTAssertEqual(decoded.utis.map(\.promised), [true])
+
+        // 回退指纹手工构造：totalBytes(BE) + UTI 表 + inline 表 + 名字。
+        var expected = Data()
+        expected.appendInt64BE(1 << 20)
+        expected.appendUInt32BE(1)                                    // utis.count
+        expected.append(Data(ClipboardSync.pngType.utf8))
+        expected.append(1)                                            // promised
+        expected.appendUInt32BE(0)                                    // inline.count
+        expected.append(Data("public.png".utf8))
+        XCTAssertEqual(decoded.contentFingerprint(), expected)
+
+        // 已知碰撞边界（记录用）：同尺寸、同 UTI、不同内容、不同 transferID 的
+        // 两个旧式 Offer 指纹相等——回退哈希不含内容。新发送端一律携带
+        // SHA-256（sendItemPromise），不再依赖这条有损路径。
+        let other = PromiseFrame.Offer(
+            transferID: 99, name: "public.png", totalBytes: 1 << 20,
+            utis: [.init(uti: ClipboardSync.pngType, promised: true)], inline: [],
+            contentSHA256: nil)
+        XCTAssertNotEqual(other.transferID, decoded.transferID)
+        XCTAssertEqual(other.contentFingerprint(), decoded.contentFingerprint(),
+                       "旧式指纹不含内容：同尺寸同 UTI 必然碰撞（已知边界）")
+
+        // 带 digest 的新式 Offer：指纹 = "BKVM-SHA256" + digest，与旧式可区分。
+        let digest = ClipboardSync.contentDigest(Data("payload-α".utf8))
+        XCTAssertEqual(digest.count, 32)
+        let modern = PromiseFrame.Offer(
+            transferID: 7, name: "public.png", totalBytes: 1 << 20,
+            utis: [.init(uti: ClipboardSync.pngType, promised: true)], inline: [],
+            contentSHA256: digest)
+        let modernDecoded = try XCTUnwrap(PromiseFrame.Offer.decode(modern.encode()))
+        XCTAssertEqual(modernDecoded.contentSHA256, digest, "尾随 32B digest 必须原样解出")
+        XCTAssertEqual(modernDecoded.contentFingerprint(), Data("BKVM-SHA256".utf8) + digest)
+        XCTAssertNotEqual(modernDecoded.contentFingerprint(), decoded.contentFingerprint(),
+                          "digest 指纹必须与元数据回退指纹可区分")
+        // transferID 不参与指纹（防回环：同内容换 ID 不能被当成新条目）。
+        let rerolled = PromiseFrame.Offer(
+            transferID: 1234, name: "public.png", totalBytes: 1 << 20,
+            utis: [.init(uti: ClipboardSync.pngType, promised: true)], inline: [],
+            contentSHA256: digest)
+        XCTAssertEqual(rerolled.contentFingerprint(), modern.contentFingerprint())
+    }
+
     // MARK: - Promise item offers
 
     /// 对 promise 对端，超大条目以元数据 Offer 上线（零载荷字节）；字节只在收到

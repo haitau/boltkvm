@@ -79,6 +79,18 @@ extension CLI {
         }
         if role == "client" || role == "all" {
             requiredOK = requiredOK && listen
+            // Host store 只依赖 Foundation（App/HostStore.swift），CLI 进程同步
+            // 跑在 @main async 的起始主线程上，实例化只读安全（persist 不会跑，
+            // lastPersistError 在新进程里恒 nil；损坏原件会被复制为
+            // hosts.corrupt.json，与 GUI 下一次启动的行为一致）。信息行，
+            // 不参与 requiredOK——列表损坏不是权限问题，不该改 doctor 退出码。
+            let store = HostStore()
+            if let error = store.lastLoadError {
+                print("host store: LOAD ERROR \(error)")
+            } else {
+                let count = store.hosts.count
+                print("host store: ok (\(count) saved host\(count == 1 ? "" : "s"))")
+            }
         }
         if !requiredOK {
             print("hint: System Settings > Privacy & Security > Screen Recording / Accessibility / Input Monitoring; grant to the app that launches boltkvm, then restart it.")

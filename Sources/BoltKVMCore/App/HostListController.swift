@@ -23,9 +23,17 @@ final class HostListModel: ObservableObject {
     @Published var selection: String?
     /// 非 nil 时弹出主机编辑 sheet。
     @Published var editor: HostEditorDraft?
+    /// 主机列表文件读写警示（损坏无法加载 / 保存失败），nil = 正常。
+    /// 之前这两个错误只落在日志里，用户看到的是「列表莫名变空」；
+    /// reload 后与每次 store 变更后核对，非 nil 时在列表顶部展示一行。
+    @Published var storeWarning: String?
     var onConnect: ((SavedHost) -> Void)?
 
-    private let store = HostStore.shared
+    /// 默认挂真实存储；测试注入临时目录的实例，避免碰用户真实列表。
+    private let store: HostStore
+    init(store: HostStore = HostStore.shared) {
+        self.store = store
+    }
     private let browser = BonjourBrowser()
     private let linkMonitor = LinkPathMonitor()
     private var discovered: [DiscoveredHost] = []
@@ -60,6 +68,7 @@ final class HostListModel: ObservableObject {
 
     func reload() {
         store.reload()
+        refreshStoreWarning()
         // The restore below must not be persisted back as if the user had
         // selected a row.
         let preferred = Prefs.lastSelectedHostID.flatMap(UUID.init(uuidString:))
@@ -74,6 +83,19 @@ final class HostListModel: ObservableObject {
         } else {
             selection = nil
         }
+    }
+
+    /// reload 后与每次 store 变更后核对两个错误标记；可能同时存在，合并展示。
+    /// 本类所有 store 变更（addSelected/applyEditor/removeSelected）之后都会
+    /// 走 reload，这里再显式补一次核对，防止未来新增变更路径漏掉刷新。
+    private func refreshStoreWarning() {
+        assert(Thread.isMainThread, "HostListModel 状态只在主线程更新")
+        var reasons: [String] = []
+        if let error = store.lastLoadError { reasons.append(error) }
+        if let error = store.lastPersistError { reasons.append(error) }
+        storeWarning = reasons.isEmpty
+            ? nil
+            : L.f("client.hosts.storeWarning", reasons.joined(separator: "；"))
     }
 
     private func rebuildRows() {
@@ -151,6 +173,7 @@ final class HostListModel: ObservableObject {
             let psk = HostSecrets.get(account: account) != nil ? account : nil
             // 与双击直连共用同一构造：支持 QUIC 的附近主机保存后同样默认 auto。
             let added = store.add(Self.nearbySavedHost(for: d, pskAccount: psk))
+            refreshStoreWarning()
             Prefs.lastSelectedHostID = added.id.uuidString
             reload()
             return
@@ -167,6 +190,7 @@ final class HostListModel: ObservableObject {
     func removeSelected() {
         if let host = selectedHost {
             store.remove(id: host.id)
+            refreshStoreWarning()
             reload()
             return
         }
@@ -242,6 +266,7 @@ final class HostListModel: ObservableObject {
             existing.transport = draft.transport
             existing.color = color
             store.update(existing)
+            refreshStoreWarning()
             Prefs.lastSelectedHostID = existing.id.uuidString
         } else {
             let added = store.add(SavedHost(name: name, host: draft.host, port: port,
@@ -249,6 +274,7 @@ final class HostListModel: ObservableObject {
                                             width: size.0, height: size.1,
                                             forwardInput: draft.forwardInput, audio: draft.audio,
                                             color: color, transport: draft.transport))
+            refreshStoreWarning()
             Prefs.lastSelectedHostID = added.id.uuidString
         }
         editor = nil
@@ -329,6 +355,16 @@ struct HostListView: View {
 
     var body: some View {
         VStack(spacing: 10) {
+            // 存储读写警示（损坏/保存失败）：一行与 keyHint 同字号的提示行，
+            // 放在列表上方让用户第一眼看到「列表为什么变了」。
+            if let warning = model.storeWarning {
+                Text(warning)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+            }
             if model.rows.isEmpty {
                 Text(L.t("client.hosts.empty"))
                     .foregroundStyle(.secondary)

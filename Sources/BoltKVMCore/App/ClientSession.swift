@@ -159,6 +159,12 @@ final class ClientSession: @unchecked Sendable {
     /// permission lost on the remote, surfaced in the client's status line.
     /// Delivered on the main thread.
     var onNotice: ((String) -> Void)?
+    /// 缺密钥分支的测试注入点：nil（默认）= 走真实解析（`secret` 参数 →
+    /// $BOLTKVM_KEY → ~/.boltkvm-key）；非 nil 时它的返回值替代真实解析
+    /// （返回 nil 即强制走「缺密钥早退」分支）。注意 ProcessInfo.environment
+    /// 是进程首次访问时的快照，测试里 setenv 改 BOLTKVM_KEY/HOME 不见得能被
+    /// resolveAuthSecret 看见，所以直接注入回调而不是清环境变量。
+    var authSecretProvider: (() -> String?)?
 
     /// T3：GUI 会话的传输选择。优先级：每主机设置（SavedHost.transport，T6b
     /// 产品化）> 环境变量 BOLTKVM_CLIENT_TRANSPORT（T3 兼容）> tcp。
@@ -176,7 +182,10 @@ final class ClientSession: @unchecked Sendable {
         // when the key is missing, it just reports it in the status line. R-4: the
         // auth key is derived at challenge time from the raw secret plus the salt
         // the challenge carries, so this holds the secret text, not a stretched key.
-        guard let storedSecret = secret ?? resolveAuthSecret([]) else {
+        let resolvedSecret = authSecretProvider != nil
+            ? authSecretProvider?()
+            : resolveAuthSecret([])
+        guard let storedSecret = secret ?? resolvedSecret else {
             // 提前 return 前已挂 activity，必须同样收尾：释放防休眠断言，并
             // 通知窗口停止计时器/恢复连接入口（与 finish(gen:) 收尾路径一致）。
             endSessionActivity()

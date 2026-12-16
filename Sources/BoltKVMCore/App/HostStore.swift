@@ -105,6 +105,15 @@ final class HostStore {
     private let fileURL: URL
     private var items: [SavedHost] = []
 
+    /// 全部可变入口（reload/persist/改列表）都约定在主线程执行——items 与两个
+    /// 错误标记无锁，主线程约定就是唯一的同步保护。调用点核实（2026-12-16）：
+    /// HostListModel 的 UI 动作、ClientSession 认证成功后的主线程 hop
+    /// （ClientSession.swift onAuthenticated）、AppMain 角色启动/会话收尾、
+    /// CLI doctor（同步跑在 @main async 的起始主线程，实测）均在主线程。
+    private func assertMainThread(_ function: String = #function) {
+        assert(Thread.isMainThread, "HostStore.\(function) 必须在主线程调用（无锁，主线程约定是唯一同步保护）")
+    }
+
     /// - Parameter directory: overridable so tests do not touch the real list.
     init(directory: URL? = nil) {
         let base = directory ?? FileManager.default.urls(for: .applicationSupportDirectory,
@@ -123,6 +132,7 @@ final class HostStore {
     private(set) var lastPersistError: String?
 
     func reload() {
+        assertMainThread()
         lastLoadError = nil
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             items = []
@@ -150,24 +160,28 @@ final class HostStore {
 
     @discardableResult
     func add(_ host: SavedHost) -> SavedHost {
+        assertMainThread()
         items.append(host)
         persist()
         return host
     }
 
     func update(_ host: SavedHost) {
+        assertMainThread()
         guard let index = items.firstIndex(where: { $0.id == host.id }) else { return }
         items[index] = host
         persist()
     }
 
     func remove(id: UUID) {
+        assertMainThread()
         items.removeAll { $0.id == id }
         persist()
     }
 
     /// Records a successful connection so the list can sort by recency.
     func touch(id: UUID, at date: Date = Date()) {
+        assertMainThread()
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].lastConnected = date
         persist()
@@ -178,6 +192,7 @@ final class HostStore {
     /// 或已记过同一指纹（IP 换了但仍认得出同一台机器）。找不到可归属的保存行
     /// （附近直连还没存过主机、CLI 会话没有列表）就静默丢弃。
     func rememberFingerprint(_ prefix: String, endpointHost: String, endpointPort: UInt16) {
+        assertMainThread()
         guard !prefix.isEmpty else { return }
         let index = items.firstIndex { host in
             if host.host == endpointHost, host.port == endpointPort { return true }
@@ -193,12 +208,14 @@ final class HostStore {
     /// Returns true when a record was created.
     @discardableResult
     func migrateLegacySingleHost(_ host: String, port: UInt16) -> Bool {
+        assertMainThread()
         guard items.isEmpty, !host.isEmpty else { return false }
         add(SavedHost(name: host, host: host, port: port))
         return true
     }
 
     private func persist() {
+        assertMainThread()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601

@@ -220,6 +220,8 @@ func testAddressPickPrefersBridge() {
     }
 
     /// 持久化损坏不得静默覆盖：reload 记录错误并在同目录保留 hosts.corrupt.json。
+    /// P2-6 扩展：损坏还要浮出成列表顶部警示（HostListModel.storeWarning），
+    /// 文件修复后警示恢复 nil——用户第一次能看到「列表为什么变空」。
     func testCorruptHostsFileIsReportedAndBackedUp() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("boltkvm-corrupt-\(UUID().uuidString)", isDirectory: true)
@@ -232,6 +234,68 @@ func testAddressPickPrefersBridge() {
         XCTAssertNotNil(store.lastLoadError)
         let backup = directory.appendingPathComponent("hosts.corrupt.json")
         XCTAssertEqual(try Data(contentsOf: backup), Data("{not json}".utf8))
+
+        // banner：损坏文件加载后警示非 nil（测试宿主无 strings 表，文案是
+        // L.t 的键回退 + 合并错误，非 nil 即代表错误已浮出）。
+        let model = HostListModel(store: store)
+        model.reload()
+        XCTAssertNotNil(model.storeWarning, "损坏文件加载后列表必须展示警示")
+
+        // 修复文件后 reload：警示清空，行恢复正常。
+        let repaired = """
+        [{"id":"11111111-1111-1111-1111-111111111111","name":"mini",
+          "host":"192.0.2.20","port":7474}]
+        """
+        try Data(repaired.utf8).write(to: directory.appendingPathComponent("hosts.json"))
+        model.reload()
+        XCTAssertNil(model.storeWarning, "文件修复后警示必须恢复 nil")
+        XCTAssertEqual(model.rows.count, 1)
+    }
+
+    /// P2-6 保存失败路径：注入只读目录，add → persist 失败 → lastPersistError
+    /// 非 nil，reload 后警示更新；目录恢复可写、保存成功后错误复位、警示清空。
+    func testPersistFailureSurfacesInBannerAndClearsAfterSuccess() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("boltkvm-readonly-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer {
+            // 先恢复可写再清理，否则 removeItem 也会失败。
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755],
+                                                   ofItemAtPath: directory.path)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let valid = """
+        [{"id":"22222222-2222-2222-2222-222222222222","name":"mini",
+          "host":"192.0.2.20","port":7474}]
+        """
+        try Data(valid.utf8).write(to: directory.appendingPathComponent("hosts.json"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o555],
+                                              ofItemAtPath: directory.path)
+
+        let store = HostStore(directory: directory)
+        XCTAssertNil(store.lastLoadError, "只读目录仍可读，加载必须正常")
+        XCTAssertNil(store.lastPersistError)
+
+        let model = HostListModel(store: store)
+        model.reload()
+        XCTAssertNil(model.storeWarning, "初始状态没有警示")
+
+        store.add(SavedHost(name: "second", host: "192.0.2.21", port: 7474))
+        XCTAssertNotNil(store.lastPersistError, "只读目录下原子写必须失败并记录错误")
+        XCTAssertEqual(store.hosts.count, 2, "内存列表已更新，失败不影响本会话可用性")
+
+        model.reload()
+        XCTAssertNotNil(model.storeWarning, "reload 后 persist 错误必须浮成警示")
+
+        // 目录恢复可写后再次变更：成功 persist 复位错误，警示随之清空。
+        try FileManager.default.setAttributes([.posixPermissions: 0o755],
+                                              ofItemAtPath: directory.path)
+        var saved = try XCTUnwrap(store.hosts.first)
+        saved.name = "renamed"
+        store.update(saved)
+        XCTAssertNil(store.lastPersistError, "成功 persist 必须复位 lastPersistError")
+        model.reload()
+        XCTAssertNil(model.storeWarning, "保存恢复正常后警示清空")
     }
 
     /// addSelected 保存附近主机必须与 transientHost 一致：支持 QUIC 时默认 auto。
