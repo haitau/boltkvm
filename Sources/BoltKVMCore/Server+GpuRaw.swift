@@ -6,13 +6,16 @@ import CoreVideo
 /// overflow/ringBusy 回退 ProRes 422、会话拆解。从 Server.swift 拆出，与
 /// Server+Hybrid.swift 对称；hevc/prores/hybrid 会话不经过这里。
 ///
-/// 防漏块不变量（lead 裁定）：`prevTex`（differ 的 GPU 基线）只在两种情况
-/// 下推进——(1) `.overflow`/`.ringBusy` 回退了 ProRes 整帧，且该整帧**真的
-/// 进了 sendQueue**（`GpuRawEncodeBox` 由 `onEncoded` 回报；被 sendCap/
-/// sendByteCap 拥塞丢弃或 VT 失败都不算）；(2) 一帧裸块的**全部分片**都
-/// 成功入队 `sendQueue`。任何一条分片被 `closed`/`sendByteCap` 拥塞丢弃时
-/// 基线原地不动，下一帧 diff 会对着旧基线重新检出同一批脏块并重发——代价
-/// 是重复发送，绝不永久花屏。
+/// 防漏块不变量（T6/T7 最终语义）：`prevTex`（differ 的 GPU 基线）只在两种
+/// 情况下推进——(1) 首帧/重锚定或 `.overflow`/`.ringBusy` 回退的 ProRes 整帧
+/// **真的进了 sendQueue**（`GpuRawEncodeBox` 由 `onEncoded` 回报；被 sendCap/
+/// sendByteCap 拥塞丢弃或 VT 失败都不算），此时 `seedBaseline(本帧)`/置
+/// `gpuRawHasBaseline = true`；(2) 一帧裸块的**全部分片**都成功入队
+/// `sendQueue`，此时 `commitBaseline()`。任何一条分片被 `closed`/`sendByteCap`
+/// 拥塞丢弃时置 `gpuRawHasBaseline = false`，下一帧改走 ProRes 整帧重锚定
+/// （不再保留旧基线累积重发，避免 6K 高动态下流量雪球）；客户端裸块队列
+/// 溢出时也会经 300 ms 限流的 `requestKeyframe` 让基线失效触发同样的整帧
+/// 重锚定。
 ///
 /// 为什么整帧也要这层门禁（2026-12-15 6K 实测教训）：`encodeWithVideoToolbox`
 /// 返回 true 只表示 VT 接受了这一帧，真正入队发生在异步 `onEncoded` 回调，

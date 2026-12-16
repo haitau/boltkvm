@@ -39,7 +39,7 @@
 --bind <ipv4>                      # 显式指定监听地址（不做回退）
 --transport tcp|quic|auto          # 传输层（默认 tcp；quic 需 macOS 26+；auto 共存监听 TCP+QUIC）
 --advertise                        # 开启 Bonjour 局域网广播（_boltkvm._udp，仅桥/有线链路）
---codec prores|hevc|hybrid         # 编码器（默认 prores；hybrid 为脏矩形混合编码）
+--codec prores|hevc|hybrid|hybrid-prores|gpu-raw   # 编码器（默认 prores；hybrid=脏矩形 LZ4 + HEVC 回退；hybrid-prores=回退 ProRes 422；gpu-raw=Metal 裸块直传，仅适合低动态）
 --audio                            # 开启系统音频采集与转发（48 kHz 双声道，协商 16/24-bit）
 --local-mute                       # 显式静音被控端默认输出（默认不静音）
 --no-clipboard                     # 关闭剪切板同步
@@ -59,7 +59,7 @@
 
 | 键名 | 类型 / 可选值 | 默认值 | 说明 |
 |---|---|---|---|
-| `server.codec` | `prores` / `hevc` / `hybrid` | `prores` | 被控端视频编码器 |
+| `server.codec` | `prores` / `hevc` / `hybrid` / `hybrid-prores` / `gpu-raw` | `prores` | 被控端视频编码器（`gpu-raw` 建议仅低动态场景） |
 | `server.audio` | `bool` | `false` | 被控端启用音频采集与转发 |
 | `client.clipboard` | `bool` | `true` | 主控端剪切板同步总开关 |
 | `client.clipboardMaxMB` | `int` | `512` | 非文件剪贴板单次上限（MB） |

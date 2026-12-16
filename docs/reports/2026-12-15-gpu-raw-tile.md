@@ -1,8 +1,8 @@
 # gpu-raw：GPU 裸块直传（T1–T5）实现与实测
 
 - 日期：2026-12-15
-- 状态：实现完成，二轮 AUDIT 的 2×P1 + 1×P2 已修复；**未提交**（等用户确认 commit 拆分）
-- 基线：main @ 4e5292f + hybrid-prores 前序未提交改动
+- 状态：实现完成，二轮 AUDIT 的 2×P1 + 1×P2 已修复；已随审计修复链本地提交（`1042190`–`8ddde49`，未 push）；T8/T9 审计修复见 §7
+- 基线：main @ 4e5292f + hybrid-prores 前序改动
 - 机器：Apple M5 Pro（统一内存），macOS 27.2.1，Swift 6.4
 - 任务集：`.ai/tasks/20261215-gpu-raw-tile/T1…T5`
 
@@ -12,8 +12,9 @@
 
 ### 防漏块 / 防残影不变量（T5 收口后的最终语义）
 
-- 基线只在两种情况推进：① 回退 ProRes **且 `encodeWithVideoToolbox` 返回 true**（帧真正投递进 VT）→ `seedBaseline(本帧)`；② 一帧裸块的**全部分片**成功入队 `sendQueue` → `commitBaseline()`。
-- 分片被 `closed`/`sendByteCap` 拒绝、inFlight 排空超时、encode 丢弃 → 基线原地不动，下一帧 diff 自动重发漏掉的脏块。
+- 基线只在两种情况推进：① 回退 ProRes **且该整帧经 `onEncoded` 确认真正入队 `sendQueue`**（`GpuRawEncodeBox.admitted`；被 sendCap/sendByteCap 拥塞丢弃或 VT 失败都不算）→ `seedBaseline(本帧)`/置 `gpuRawHasBaseline = true`；② 一帧裸块的**全部分片**成功入队 `sendQueue` → `commitBaseline()`。
+- 分片被 `closed`/`sendByteCap` 拒绝 → 置 `gpuRawHasBaseline = false`，下一帧改走 ProRes 整帧重锚定（T7 起不再保留旧基线累积重发）；整帧未被确认投递 → 基线不推进，下一帧重试整帧。
+- 客户端裸块队列超限（32 帧 / 32 MiB，丢最旧帧）→ 经 300 ms 限流的 `requestKeyframe` 让服务端整帧重锚定。
 - `.ringBusy` 下不用 `commitBaseline()`（`diff()` 在抢槽阶段返回，`pendingPB` 停在旧帧，commit 会把旧帧刷进 prevTex 与客户端错位）。
 - 客户端 `RawTileBlitUploader.apply` 失败 → 失败帧及后续帧 requeue + 完成回调泵重试，绝不静默丢块。
 
@@ -87,3 +88,16 @@ T6 部署后 6K 真机复测仍见整屏白色块/旧内容残留（用户截图
 验证：`swift build -c release` 0 错误；`./scripts/test.sh` **385 tests 0 failures**（1 skip 既有环境开关）；selftest/cryptotest/gputest 全 PASS；新增 `testPartitionRawTilesBehindPendingVideo` 与 `testCongestionDropReanchorsNextFrame`。部署 build 428 到 mini/pro（签名未变，TCC 保留）。
 
 使用期结论不变：6K 桌面持续动画（本机桌面背景/应用渲染）下 raw 裸块无压缩，即使 1% 脏区、60fps 也是数百 Mbps；gpu-raw 适合低动态场景。高动态建议 `--codec hybrid`（LZ4 压缩脏块 + HEVC）或调低 `BOLTKVM_GPU_RAW_MAX_PCT` 使大动态更早回退 ProRes。
+
+## 7. 审计修复链（T8/T9，2026-12-16）
+
+本报告所述 gpu-raw 改造随 2026-12-16 全项目审计修复链提交（本地 6 个提交，未 push）：
+
+- `1042190` 剪贴板：修复大条目指纹碰撞与 Promise 仅可粘贴一次；
+- `ebd1ee2` 剪贴板：多根流传输改为整批提交并拒绝重复根名；
+- `6002fdd` 客户端：缺少密钥时释放会话 activity 并通知 `onEnd`；
+- `b991fcc` 主机管理：持久化错误可观测、密钥保存失败不落引用、附近主机保存保留 `auto`；
+- `1be16eb` hybrid/TCP：修复排空超时伪造许可与 `bind` 失败泄漏 fd；
+- `8ddde49` 运行时（gpu-raw 相关）：`Server.stop()` 先停采集并同步队列屏障再拆资源；`.requestKeyframe` 对 gpu-raw 触发整帧重锚定；客户端裸块队列 32 帧 / 32 MiB 双上限溢出后经 300 ms 限流 `requestKeyframe` 重锚定；服务端 `displayUpdates` 与客户端 `Window.updates`（tileFrame/rawTileFrame 按 pts 去重）修正 hybrid/gpu-raw FPS 口径；`QUICListener` 跳过并清理已关闭/EOF 的 readyQueue 引擎；补对应回归测试。
+
+当前测试函数总数 397（`grep -c "func test" Tests/BoltKVMCoreTests/*.swift` 合计；历史段落中的 382/384/385 为当时快照）。全量实测结果以后续审计收尾报告为准。
