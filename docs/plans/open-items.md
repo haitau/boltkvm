@@ -1,20 +1,20 @@
 # 未完成事项与已知问题
 
-> 更新日期：2026-12-16（v0.20.4 后审计修复链）。本清单聚焦**当前开放项**、**长期外部约束**与 **v0.19.0–v0.20.4 近期演进**；v0.10–v0.18.0 期间已完成的核心工程事项、历史排查备忘（B1–B20）、夜间处理（A-1–A-7）与外部评审记录已归档至 [`archive/history-2026-10-12.md`](archive/history-2026-10-12.md)。
+> 更新日期：2026-12-18（双机长验 A+B 全过后闭环）。本清单聚焦**当前开放项**、**长期外部约束**与 **v0.19.0–v0.20.4 近期演进**；v0.10–v0.18.0 期间已完成的核心工程事项、历史排查备忘（B1–B20）、夜间处理（A-1–A-7）与外部评审记录已归档至 [`archive/history-2026-10-12.md`](archive/history-2026-10-12.md)。
 
 ## 1. 当前开放项（截至 2026-12-16）
 
 | 事项 | 当前状态 | 说明与触发条件 |
 |---|---|---|
-| GUI 客户端防熄屏（T2） | 代码已落地 / 待实机验收 | `ClientSessionActivityPolicy` 去掉 `.idleDisplaySleepDisabled`（保留 `.userInitiated` / `.latencyCritical`），本机可正常熄屏且会话不断；三处保留点（Server / CLI render / pattern）加护栏注释。实机 4 项（静置自动熄屏、熄屏期间会话不断、唤醒 1–2 s 恢复、被控端持续供帧）尚未执行，未闭环 |
-| gpu-raw 双机 10 分钟冒烟与夜间长验 | 待实机窗口 | 目前仅 M5 Pro 单机 4K/6K 实测与离屏/单测覆盖；需雷雳桥双机 60 fps 冒烟 + 夜间窗口，重点观察拥塞丢分片后的 ProRes 重锚定频率与客户端裸块队列溢出（[gpu-raw 报告](../reports/2026-12-15-gpu-raw-tile.md) §4） |
+| GUI 客户端防熄屏（T2） | ✅ 已闭环（2026-12-17 实机验收） | `ClientSessionActivityPolicy` 保留 `.userInitiated` / `.latencyCritical`；实机 4 项由用户确认通过（静置自动熄屏、会话不断、唤醒恢复、被控端持续供帧），见 [长验报告](../reports/2026-12-16-dual-machine-long-run.md) A.2.11 |
+| gpu-raw 双机冒烟与拥塞重锚定真触发 | 冒烟已过；夜间窗由 auto-hybrid-prores 替代执行 | A4 双机 tcp 10 分钟过（rawTiles 33947/0 丢、无重锚风暴，[长验报告](../reports/2026-12-16-dual-machine-long-run.md)）；夜间窗以 auto-hybrid-prores 执行（B2）；「拥塞/溢出触发的真机重锚定」因真实桌面动态不足未自然发生，保持开放（低优先——溢出→重锚定已有单测覆盖；触发需高动态窗口或人工干预） |
 | gpu-raw GUI `--render` 窗口级渲染验证 | 未验证 | 测试红线禁止 MTKView/NSWindow，仅离屏纹理逐像素往返 + Metal 编码顺序契约覆盖；需实机 GUI 会话目视确认 `submitRawTiles` 与 ProRes 回退帧同 buffer 排序 |
-| `auto-hybrid-prores` / 统一帧模型 | 代码已落地（opt-in，未验证双机） | `FramePipeline.swift` 统一 frameID/baselineID/kind/capturePTS/admission 账本；`Server+AutoHybridProRes.swift` 用 GPU 精确 diff + LZ4 脏块走 tileFrame，脏区占比/压缩字节/LZ4 耗时/队列压力超预算回退 ProRes 422 整帧，沿用 T6/T7 投递门禁与重锚定不变量；8 个本机单测（真实 Metal + 收集型传输替身）已通过。待补：双机 10 分钟 / 夜间长验、`--render` 窗口级验证、默认参数调优；在拿到证据前不设默认 |
-| Unicode committed-text 输入注入 | 已落地（待双机验证） | `RemoteAction.unicodeText`(13) + `CGEventKeyboardSetUnicodeString`，UTF-16 分块避开代理对；主控菜单「粘贴为 Unicode 文本」。单测覆盖 wire 往返/分块/服务端分派，未做真实被控端注入的端到端验证 |
+| `auto-hybrid-prores` / 统一帧模型 | ✅ 双机验证完成（opt-in）；推默认候选待拍板 | A5 冒烟 + B2 夜间 3h50m 通过：SLO 230/230、p95 14.5ms（较 ProRes 改善约 2×）、tiles 0 丢、滞回防震荡实战有效、账本/统计实战工作（[长验报告](../reports/2026-12-16-dual-machine-long-run.md) §2）。剩余：`--render` 窗口级目视、默认参数调优；推默认属产品决策待用户拍板 |
+| Unicode committed-text 输入注入 | ✅ 已闭环（2026-12-17 实机） | 用户实机确认一次成字、远端剪贴板不被覆盖（IME 场景随批测覆盖）；同时闭环 2026-10-21 m2 报告遗留缺口 |
 | GUI 编码器/配置收敛 | 已落地 | 被控端面板「会话档位」Auto/Quality/Latency 映射 codec+质量并写回偏好；实验性 codec（hevc/gpu-raw/auto-hybrid-prores）保留 `defaults write` 高级入口 |
 | 剪贴板旧端兼容边界 | 文档已同步 | 内存条目仅发向宣告 Promise 能力的对端，旧 zip/flat 清单路径已删除；双端需 v0.19+ 互传（[user-guide](../user-guide.md) 兼容矩阵）；旧固定盐候选默认拒绝（`BOLTKVM_ALLOW_LEGACY_SALT=1` 显式开启） |
-| 本轮审计修复边界 | P1×2 + P2×8 已修复（`3b090d8`–`48de181`），双机长验待跑 | 2026-12-16 6 个本地提交覆盖剪贴板多根流整批提交、Promise 指纹/重复粘贴、密钥保存失败、`Server.stop()` 先停采集再拆资源、裸块溢出重锚定、FPS 口径、QUIC readyQueue 清理；三轮审核待修清单已全部落地（全量 439/0），结论与取舍见 [2026-12-16 审核报告](../reports/2026-12-16-audit-fixes-review.md) §3/§6；双机长验按 [清单](dual-machine-long-run-checklist.md) 执行 |
-| T12 双端实跑收益复测 | 待实机窗口 | 验证 0.20.2 双端升级后 6K 高内存压力下的客户端 RSS 曲线与新旧混连互操作（[T12 报告](../reports/2026-12-10-chunked-aead.md)） |
+| 本轮审计修复边界 | ✅ 已闭环（双机 A 矩阵 + 夜间 B 轮全过） | 2026-12-16 6 个本地提交覆盖剪贴板多根流整批提交、Promise 指纹/重复粘贴、密钥保存失败、`Server.stop()` 先停采集再拆资源、裸块溢出重锚定、FPS 口径、QUIC readyQueue 清理；三轮审核待修清单已全部落地（全量 439/0），结论与取舍见 [2026-12-16 审核报告](../reports/2026-12-16-audit-fixes-review.md) §3/§6；双机长验按 [清单](dual-machine-long-run-checklist.md) 执行 |
+| T12 双端实跑收益复测 | 部分完成（3.9h 曲线无增长）；8h 完整窗口待排 | B1 夜间 RSS 46→96MB 稳态后 3.5h 零增长、会话结束回落（[长验报告](../reports/2026-12-16-dual-machine-long-run.md) §2）；8h 完整窗口与新旧混连互操作仍待排 |
 | QUIC 视频面高码率丢帧归因与调优 | 待实机窗口 | 6K ProRes 洪峰（0.6–2 Gbps）下 QUIC 丢帧率 17.6% vs TCP 8.6%，19h 长会话 render P50 62.7 ms / 1009 次 SLO 告警；同负载 TCP 仅 ~2% 丢帧（[归因报告](../reports/2026-12-11-quic-video-lag-triage.md) §1） |
 | hybrid video 子模式编码成本 | 待查 | 6K HEVC encLat 32–43 ms（高于 ProRes 的 16.4 ms，疑似 BGRA 输入转换）且 `inFlight=1` 下动态期丢帧率偏高；tiles 路径 ~3 ms 已达标（同上报告 §5） |
 | `sendByteCap` 6K 适配评估 | 待排期 | 8 MiB 上限对均帧 ~5 MB 的 6K ProRes 仅容 1–2 帧在途，拥塞丢帧触发过早（同上报告 §2） |

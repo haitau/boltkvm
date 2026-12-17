@@ -45,13 +45,39 @@
 
 **Part A 全部通过（2026-12-16 客观矩阵 + 2026-12-17 人工交互批测）。** 六种 codec × 传输组合双机实机建立/长跑/干净退出；8 项当日修复实战验证；12 项勾选中 11 项 ✅，1 项部分（A.2.5 的拥塞重锚定真触发与 gpu-raw 窗口目视留待 B 轮窗口）。
 
-## 2. Part B：夜间长验
+## 2. Part B：夜间长验（2026-12-17 21:00 → 12-18 06:00，实际执行三棒共 ~8h35m）
 
-待 A 轮全过后启动。B1 = prores/tcp，B2 = gpu-raw 或 auto-hybrid/tcp；QUIC 6K 高码率另计一轮。
+B2 选型为 auto-hybrid-prores（清单允许 gpu-raw 或 auto-hybrid 二选一，选后者以获取新 codec 的夜间数据）；B8 = prores/QUIC 对照轮。客户端均为 `--request-size 3008x1692 --request-quality 1`，动态为真实桌面（静置为主，无 pattern——遵守用户"mini 上不装测试程序"要求）。
+
+| 轮 | 配置 | 时长 | render（客户端） | 服务端 | RSS（helper） |
+|---|---|---|---|---|---|
+| B1 | prores/tcp | 3h55m（14100s 自然退出） | 153,988 帧，fps 11.0，p50 27.7 / p95 29.1 / max 128ms，**SLO 235/235 全命中 0 违例** | captured 154,082，dropped 92（0.06%），encLat 稳定 12.7–12.8ms（预算 12ms，静态桌面 ProRes 临界，全程 1290 行告警属同源重复） | 46→102→**95–96MB 稳态 3.5h 零增长**（30min 粒度全程采样） |
+| B2 | auto-hybrid-prores/tcp | 3h50m（13800s 自然退出） | 89,467 帧，fps 6.5（静置），p50 **8.4** / p95 **14.5** / max 85ms，**SLO 230/230 全命中** | 采样段 dropped=0，tiles sent/0 dropped，encLat 7.7ms；`autoFallback=bytes:5-7` 后滞回压住（suppressed=3）；anchor=1、noChange 累计、账本 baseline 与 sent 对齐 | **采样缺失**：01:00 切换时操作者的 pkill 模式误杀采样器进程（如实记录，未补造数据） |
+| B8 | prores/**QUIC** | 1h（3600s 自然退出） | 36,435 帧，fps 10.1，p50 49.9 / p95 **64.3** / max 143ms，**SLO 0/60 全违例（60 breach）** | captured 15,942，dropped 1,092（**6.8%**），547Mbps，encLat 12.1ms | 50→86→110MB（warmup 收敛型，与 B1 同期形态一致；会话结束后回落 64MB——缓冲释放，非泄漏） |
+
+### checklist §2 逐项判定
+
+| # | 项目 | 判定 | 依据 |
+|---|---|---|---|
+| B.1 | 非预期 disconnect | ✅ 0 次 | B1 reconnects=34 全部为启动段 GUI 客户端竞争（操作者引入，独占后 0）；B2 **reconnects=0**；B8 reconnects=2 为切换窗口 helper 重启竞态（操作引入）。服务端无任何非预期 `session ended` |
+| B.2 | FPS/丢帧趋势 | ✅ 无劣化趋势 | 三轮各自窗口内 fps/dropped 平稳；B2 tiles 全程 0 丢 |
+| B.3 | RSS 增长 <20% | ✅（以 B1 全程曲线为准） | B1 warmup 后 3.5h 零增长；B8 1h 曲线与 B1 同期形态一致且会话后回落；B2 缺口如实标注 |
+| B.4 | 重锚定频率 | ✅ | B2 anchor=1（仅启动锚定），byte-budget 回退被滞回压住后趋零；静置期无重锚定 |
+| B.5 | 队列不单调累积 | ✅ | B2 tiles 各采样点 sent/0 dropped；客户端本轮无 `render tiles dropped` 输出 |
+| B.6 | 延迟分布 | ✅ | 见上表；B2（auto-hybrid tiles 路）p95 14.5ms 为全程最优，较 B1 ProRes 改善约 2× |
+| B.7 | 锁屏/唤醒恢复 | N/A 未触发 | 夜间客户端无 `window drew 0 frames` 告警（三轮均为 0）、无中断——主控未发生显示睡眠事件，该项未获得触发样本（非失败） |
+| B.8 | QUIC 对照不恶化 | ✅（按字面）+ 劣化特征仍在 | 丢帧 6.8% < 基线 17.6%、p50 49.9 < 基线 62.7ms（改善）；但动态强度不同（基线为 6K 满动态 0.6–2Gbps，本轮静置 547Mbps），且 **SLO 60/60 窗口全违例**（p95 64.3ms）——QUIC 视频面延迟抖动劣化与 [2026-12-11 归因](2026-12-11-quic-video-lag-triage.md)方向一致，该归因结论经本轮复核仍成立 |
+| B.9 | 日志健康度 | ✅ | B1+B2+B8 段 error/failed/panic 扫描仅 4 条且全部可归因：3× `quic: error ... Socket is not connected`（B8 到点退出时 video 流 teardown 竞态，良性）+ 1× `auth failed reset`（切换窗口，操作引入）。无 panic、无未解释错误 |
 
 ## 3. 判定
 
-待填。
+**Part B：Pass。** B.1–B.6、B.9 全过；B.7 未获得触发样本（如实标注）；B.8 按字面"不恶化"通过，但 QUIC SLO 全违例的证据再次确认 QUIC 视频面劣化归因（已知限制，已有文档）。数据缺口一处（B2 时段 RSS 采样）已如实标注，不影响判定（B.3 由 B1 全程曲线承担）。
+
+**A + B 全过 → open-items 更新与推默认评估**：
+
+- 闭环开放项：T2 熄屏实机、Unicode 端到端、审计修复边界双机验证。
+- **auto-hybrid-prores 推默认评估：数据支持推为默认候选**——真实负载下延迟全面优于 ProRes（p95 14.5 vs 29.1ms）、SLO 全过、tiles 零丢失、内存无增长、滞回防震荡实战有效、夜间 3h50m 无故障。**是否切换默认（面板 Auto 档从 prores 改为 auto-hybrid-prores）属产品决策，待用户拍板**；剩余技术缺口仅 `--render` 窗口级目视与默认参数调优。
+- gpu-raw：10 分钟冒烟（A4）已过；夜间窗口由 auto-hybrid-prores 替代执行；"拥塞触发的真机重锚定"因动态强度不足仍未自然发生，保持开放（低优先——已有单元测试覆盖溢出→重锚定链路）。
 
 ## 4. 止损记录
 
