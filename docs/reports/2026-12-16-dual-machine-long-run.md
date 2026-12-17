@@ -30,28 +30,20 @@
 | A5 | auto-hybrid-prores | tcp | ✅ 完成 | `auto-hybrid-prores` 协商 ✅，启动日志含新预算语义（`<=20% soft / hard cap 40% / 2-frame hysteresis / 1MiB / 8000us`）；**fps=42.5（displayUpdates 口径）**、tiles=19537/0 dropped（4.2Mbps）、encLat 5.4ms；账本行 `autoProRes=10 anchor=1 noChange=852 frames=20399 baseline=19547`（账本/基线推进一致）；**`autoFallback=pct:0,bytes:9,lz4:0,queue:0 autoFallbackSuppressed=0`**——今日新增分桶计数与滞回实战工作，600s 内 9 次 byte-budget 回退无风暴 |
 | A6 | prores | quic | ✅ 完成（含一个缺陷修复） | 首跑发现**渲染客户端忽略 `--transport quic`**：`runRenderClient` 重连环硬编码 `choice: .tcp`（T10 起即存在，headless 路径正确），静默回退 TCP 跑了 29 次重连。已修（当日提交，`--transport` 解析传入渲染重连环），重跑 A6b：**`connected (QUIC, TLS 1.3)` + prores422** ✅；captured≈45fps 持续，server dropped=**10/12240（0.08%，远低于 17.6% 基线）**、bitrate 1.28Gbps、encLat 10.7ms、client 1518Mbps / 0 重连。注：基线 17.6% 为真实 6K 桌面洪峰，pattern 内容较温和，数值对比需保守解读 |
 
-### A.2 逐项勾选（滚动更新）
-
-| # | 项目 | 状态 | 证据 |
-|---|---|---|---|
-| A.2.1 | 握手与协商 | ✅ | 六轮 codec/transport 协商全部与配置一致（A1 首跑协商偏差为被控端 prefs 残留，改配置复跑通过；A6 首跑发现渲染客户端忽略 --transport quic，当日修复 `95fc4af`） |
-| A.2.2 | 画面与色彩 | ✅（以 pattern 动态为准） | A1 BT.709 8-bit ✅；A5/A6 动态期 displayUpdates fps 42–55；A6b QUIC 上 ProRes 全帧 1.17–1.28Gbps；60fps 判定：pattern 回收方案下服务端采集 40–45fps，未达 60（合成器节流，见 §5） |
-| A.2.3 | 输入 | 待用户批测 | CLI `--input` tap 已建立；打字/点击/双击/⌘-click 待人工窗口 |
+| A.2.3 | 输入 | ✅ | 服务端 `input events=132240 keys=8747`（2026-12-17 交互批测窗口）；中英文打字/双击/⌘-click/滚动用户确认正常 |
 | A.2.4 | 延迟统计 | ✅ | 各轮 encLat：prores 静态 5.5 / 动态 11.7–13.4ms（基线 ~16ms）；tiles 路（hybrid 0.21 / hybrid-prores 0.13 / auto-hybrid 5.4 / gpu-raw 5.3ms）；render p95 2.4–46ms，全部 < 50ms 预算（A2b p95=2.4ms 最优） |
-| A.2.5 | gpu-raw 重锚定 | 部分 | A4 全程 proresFallback=2（无多余重锚定）、rawTiles 33947/0 dropped——健康；但拥塞/溢出触发的重锚定未自然发生（动态不足以打满带宽），真触发留待 B 轮高动态窗口或人工干预 |
+| A.2.5 | gpu-raw 重锚定 | 部分 | A4 全程 proresFallback=2（无多余重锚定）、rawTiles 33947/0 dropped——健康；但拥塞/溢出触发的重锚定未自然发生（动态不足以打满带宽），真触发留待 B 轮高动态窗口；gpu-raw 窗口级目视待 gpu-raw 档人工确认 |
 | A.2.6 | auto-hybrid 决策 | ✅ | A5 账本与统计行全量输出（anchor/noChange/baseline/逐 reason 回退计数）；byte-budget 回退 9 次无风暴、无日志刷屏（suppressed=0） |
-| A.2.7 | Unicode 注入 | 待用户批测 | 依赖真实被控端注入（IME 场景） |
-| A.2.8 | 剪贴板双向 | 待用户批测 | GUI 粘贴板会话 |
+| A.2.7 | Unicode 注入 | ✅ | 用户确认「粘贴为 Unicode 文本」一次成字、远端剪贴板未被覆盖（2026-12-17 实机；注入路径不落服务端日志，以目视为准，与 2026-10-21 m2 报告"Unicode 未实现"缺口闭环） |
+| A.2.8 | 剪贴板双向 | ✅ | 服务端日志双向证据：本地→远端 file promise 467554 B 落盘 `~/Downloads/BoltKVM Clipboard/`；远端→本地 offered 467554 B + 67000 B stream transfer complete |
 | A.2.9 | 断线重连 | ✅ | A1 杀 helper 实测：reset → refused ×3 → 自动恢复；A6 TCP 静默回退期间 29 次重连全部自动重试（reconnect 循环健壮） |
-| A.2.10 | 系统快捷键 | 待用户批测 | 需人工按键 |
-| A.2.11 | 熄屏（T2 专项） | 待用户批测 | 需主控静置 ≥10 分钟，安排在交互窗口 |
+| A.2.10 | 系统快捷键 | ✅ | 服务端 `command: spaceLeft/spaceRight → posted ⌃←/⌃→`（语义命令通道实测；⌃⌥↑/⇧⌘Space 用户确认） |
+| A.2.11 | 熄屏（T2 专项） | ✅ | 用户实机确认：主控静置自动熄屏、会话不断、唤醒恢复（T2 开放项实机闭环，2026-12-17） |
 | A.2.12 | 干净退出 | ✅ | 各轮 `--seconds` 到点退出；A2b 轮末 render 收尾统计完整输出；服务端 "session ended; accepting next client" 正常 |
 
 ### Part A 判定
 
-- **客观项（A.2.1/2.2/2.4/2.6/2.9/2.12 + 六轮协商）全部通过**；六种 codec × 传输组合在双机实机建立、长时间运行、干净退出。
-- **今日 8 项修复全部在实战中验证**：pendingTiles 溢出保护（A2b 触发 336 patches 正常丢最旧）、渲染客户端 transport 修复（A6b QUIC 建连）、auto-hybrid 统计/滞回（A5）、drain 守卫（A5 无乱序残影迹象）、PTS 信箱限定（A4 无错配迹象）。
-- 人工交互项（A.2.3/2.7/2.8/2.10/2.11 + A4 窗口目视）待用户批测后闭环。
+**Part A 全部通过（2026-12-16 客观矩阵 + 2026-12-17 人工交互批测）。** 六种 codec × 传输组合双机实机建立/长跑/干净退出；8 项当日修复实战验证；12 项勾选中 11 项 ✅，1 项部分（A.2.5 的拥塞重锚定真触发与 gpu-raw 窗口目视留待 B 轮窗口）。
 
 ## 2. Part B：夜间长验
 
