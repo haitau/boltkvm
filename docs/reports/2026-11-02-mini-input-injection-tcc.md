@@ -35,3 +35,4 @@
 - 客户端 GUI 把通知显示在状态行；CLI 记日志。mini 与主控端均已部署 0.13 (258)。
 - 待用户执行：mini 每周一 04:00 自动重启的 LaunchDaemon 已预置在 mini:/tmp/com.boltkvm.weekly-restart.plist，安装需 sudo（一次性命令见对话记录）。
 - 定时重启时间修正：原定周一 04:00 与 mini 升级任务带正面冲突（02:30 brew、03:00 agent 更新、03:30 openviking、04:00 ollama、04:30 omlx）。改为**每周一 01:00**——18:30 后至 02:29 是无任务的夜间大空窗，重启+索引风暴（约 10-15 分钟）完全落在空窗内。plist 已预置 mini:/tmp/，安装待用户 sudo 执行。
+- **2026-12-17 最终决策：该 LaunchDaemon 不启用，已删除。** 理由：①故障模式①（TCC 授权）已被本报告上线的进程内 60s 权限复检（`7c101ba`）覆盖，失效会主动通知主控端；②故障模式②（索引风暴/UI 假死）自 2026-11-02 起一个半月未复发（期间含 19h 长会话等多次夜跑）；③mini 登录项已含 BoltKVM（System Events 实查），重启后 app 自启 + app 监督 helper，服务自动恢复有保障；④定期 root 级 `shutdown -r now` 会打断夜间长验与既有定时任务。当日 17:11 用户曾手工安装至 `/Library/LaunchDaemons/`（排程与本文档拍板不一致，为周日 05:30），经评估后同日删除。同时清理了 2026-10-22 app 化后遗留的已禁用 LaunchAgent（`com.boltkvm.server.plist.disabled`，旧 CLI KeepAlive 守护，指向已不存在路径）。若未来 UI 假死复发，再评估启用定时重启（plist 内容见 git 历史 972103f 时代记录）。
