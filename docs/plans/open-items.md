@@ -12,7 +12,7 @@
 | `auto-hybrid-prores` / 统一帧模型 | ✅ 双机验证完成（opt-in）；推默认候选待拍板 | A5 冒烟 + B2 夜间 3h50m 通过：SLO 230/230、p95 14.5ms（较 ProRes 改善约 2×）、tiles 0 丢、滞回防震荡实战有效、账本/统计实战工作（[长验报告](../reports/2026-12-16-dual-machine-long-run.md) §2）。剩余：`--render` 窗口级目视、默认参数调优；推默认属产品决策待用户拍板 |
 | Unicode committed-text 输入注入 | ✅ 已闭环（2026-12-17 实机） | 用户实机确认一次成字、远端剪贴板不被覆盖（IME 场景随批测覆盖）；同时闭环 2026-10-21 m2 报告遗留缺口 |
 | GUI 编码器/配置收敛 | 已落地 | 被控端面板「会话档位」Auto/Quality/Latency 映射 codec+质量并写回偏好；实验性 codec（hevc/gpu-raw/auto-hybrid-prores）保留 `defaults write` 高级入口 |
-| 剪贴板旧端兼容边界 | 文档已同步 | 内存条目仅发向宣告 Promise 能力的对端，旧 zip/flat 清单路径已删除；双端需 v0.19+ 互传（[user-guide](../user-guide.md) 兼容矩阵）；旧固定盐候选默认拒绝（`BOLTKVM_ALLOW_LEGACY_SALT=1` 显式开启） |
+| 剪贴板旧端兼容边界 | 文档已同步 | 内存条目仅发向宣告 Promise 能力的对端，旧 zip/flat 清单路径已删除；双端需 v0.19+ 互传（[user-guide](../user-guide.md) 兼容矩阵）；旧固定盐候选**已彻底移除**（2026-12-18 单人部署决策，逃生舱不再存在，见 [ADR-0004](../adr/0004-psk-over-pairing-code.md)） |
 | 本轮审计修复边界 | ✅ 已闭环（双机 A 矩阵 + 夜间 B 轮全过） | 2026-12-16 6 个本地提交覆盖剪贴板多根流整批提交、Promise 指纹/重复粘贴、密钥保存失败、`Server.stop()` 先停采集再拆资源、裸块溢出重锚定、FPS 口径、QUIC readyQueue 清理；三轮审核待修清单已全部落地（全量 439/0），结论与取舍见 [2026-12-16 审核报告](../reports/2026-12-16-audit-fixes-review.md) §3/§6；双机长验按 [清单](dual-machine-long-run-checklist.md) 执行 |
 | T12 双端实跑收益复测 | 部分完成（3.9h 曲线无增长）；8h 完整窗口待排 | B1 夜间 RSS 46→96MB 稳态后 3.5h 零增长、会话结束回落（[长验报告](../reports/2026-12-16-dual-machine-long-run.md) §2）；8h 完整窗口与新旧混连互操作仍待排 |
 | QUIC 视频面高码率丢帧归因与调优 | 待实机窗口 | 6K ProRes 洪峰（0.6–2 Gbps）下 QUIC 丢帧率 17.6% vs TCP 8.6%，19h 长会话 render P50 62.7 ms / 1009 次 SLO 告警；同负载 TCP 仅 ~2% 丢帧（[归因报告](../reports/2026-12-11-quic-video-lag-triage.md) §1） |

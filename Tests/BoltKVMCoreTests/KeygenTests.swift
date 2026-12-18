@@ -235,14 +235,12 @@ final class KeygenTests: XCTestCase {
         // that pays the full 600 000-round PBKDF2 and primes the cache.
         let secret = "w2x4y6z8"
         let salt = Data((0..<16).map { UInt8($0 &+ 7) })
-        let first = try XCTUnwrap(CachedServerAuth.derivedKey(forSecret: secret, salt: salt,
-                                                              allowLegacySalt: false))
+        let first = try XCTUnwrap(CachedServerAuth.derivedKey(forSecret: secret, salt: salt))
         XCTAssertEqual(first, try PSK.stretch(secret, salt: salt),
                        "the cache must return exactly what PSK derives")
         let start = DispatchTime.now().uptimeNanoseconds
         for _ in 0..<20 {
-            XCTAssertEqual(CachedServerAuth.derivedKey(forSecret: secret, salt: salt,
-                                                       allowLegacySalt: false), first)
+            XCTAssertEqual(CachedServerAuth.derivedKey(forSecret: secret, salt: salt), first)
         }
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
         XCTAssertLessThan(elapsedMs, 50,
@@ -252,19 +250,17 @@ final class KeygenTests: XCTestCase {
     func testCachedDerivedKeyIsConsistentUnderConcurrency() throws {
         let secret = "u3v5w7x9"
         let salt = Data((0..<16).map { UInt8($0 &+ 11) })
-        let expected = try XCTUnwrap(CachedServerAuth.derivedKey(forSecret: secret, salt: salt,
-                                                                 allowLegacySalt: true))
+        let expected = try XCTUnwrap(CachedServerAuth.derivedKey(forSecret: secret, salt: salt))
         nonisolated(unsafe) var mismatches = 0
         DispatchQueue.concurrentPerform(iterations: 8) { _ in
-            for _ in 0..<50 where CachedServerAuth.derivedKey(forSecret: secret, salt: salt,
-                                                              allowLegacySalt: true) != expected {
+            for _ in 0..<50 where CachedServerAuth.derivedKey(forSecret: secret, salt: salt) != expected {
                 mismatches += 1
             }
         }
         XCTAssertEqual(mismatches, 0, "concurrent readers must never see a torn or wrong cached key")
     }
 
-    // MARK: - Server candidate list (T2: legacy fixed salt is opt-in)
+    // MARK: - Server candidate list
 
     private func makeSocketPair() -> (TCPConnection, TCPConnection) {
         var fds: [Int32] = [0, 0]
@@ -280,8 +276,7 @@ final class KeygenTests: XCTestCase {
     /// config frame sealed under the session ciphers both sides derive from
     /// (accepted key, transport salt) — after authOk the server refuses
     /// plaintext frames, so an unsealed config would read as a protocol error.
-    private func runServerHandshake(secret: String, allowLegacySalt: Bool?,
-                                    macKey: Data, legacyMac: Bool) throws -> Bool {
+    private func runServerHandshake(secret: String, macKey: Data, legacyMac: Bool) throws -> Bool {
         let (serverConn, peer) = makeSocketPair()
         defer { peer.close(); serverConn.close() }
         nonisolated(unsafe) var thrown: Error?
@@ -289,14 +284,7 @@ final class KeygenTests: XCTestCase {
         let sem = DispatchSemaphore(value: 0)
         DispatchQueue.global().async {
             do {
-                if let allowLegacySalt {
-                    _ = try authenticateServer(conn: serverConn, secret: secret, timeoutSeconds: 3,
-                                               allowLegacySalt: allowLegacySalt)
-                } else {
-                    // No explicit flag: exercises the shipped default, which
-                    // reads $BOLTKVM_ALLOW_LEGACY_SALT at call time.
-                    _ = try authenticateServer(conn: serverConn, secret: secret, timeoutSeconds: 3)
-                }
+                _ = try authenticateServer(conn: serverConn, secret: secret, timeoutSeconds: 3)
                 accepted = true
             } catch { thrown = error }
             sem.signal()
@@ -318,7 +306,7 @@ final class KeygenTests: XCTestCase {
         return accepted
     }
 
-    func testServerAuthDefaultsToRejectingLegacyFixedSaltAndOptsBackIn() throws {
+    func testServerAuthAlwaysRejectsLegacyFixedSaltWhenSaltExists() throws {
         let password = "k7m3p9qx"
         let deploymentSalt = Data(2...17)
         try (password + "\n" + PSK.hex(deploymentSalt) + "\n")
@@ -326,29 +314,16 @@ final class KeygenTests: XCTestCase {
         let saltedKey = try XCTUnwrap(PSK.stretch(password, salt: deploymentSalt))
         let legacyKey = try XCTUnwrap(PSK.stretch(password))
 
-        // Default (no env, no flag): the fixed-salt MAC of a pre-0.17 client is
-        // rejected — unconditional acceptance was the downgrade path.
-        unsetenv("BOLTKVM_ALLOW_LEGACY_SALT")
-        XCTAssertFalse(try runServerHandshake(secret: password, allowLegacySalt: nil,
+        // The fixed-salt MAC of a pre-0.17 client is unconditionally refused:
+        // the 2026-12-18 single-user cleanup removed the opt-in escape hatch
+        // entirely (no rolling-upgrade window exists to support).
+        XCTAssertFalse(try runServerHandshake(secret: password,
                                               macKey: legacyKey, legacyMac: true),
                        "a pre-0.17 fixed-salt MAC must be refused while a per-deployment salt exists")
 
-        // The same default still accepts a 0.17+ salt-derived MAC.
-        XCTAssertTrue(try runServerHandshake(secret: password, allowLegacySalt: nil,
+        // The 0.17+ salt-derived MAC is still the only accepted shape.
+        XCTAssertTrue(try runServerHandshake(secret: password,
                                              macKey: saltedKey, legacyMac: false))
-
-        // Explicit opt-in restores the pre-0.17 compatibility path.
-        XCTAssertTrue(try runServerHandshake(secret: password, allowLegacySalt: true,
-                                             macKey: legacyKey, legacyMac: true))
-
-        // The shipped opt-in is the environment variable: the CLI call path (no
-        // explicit argument) must pick it up.
-        setenv("BOLTKVM_ALLOW_LEGACY_SALT", "1", 1)
-        let envAllowed = try runServerHandshake(secret: password, allowLegacySalt: nil,
-                                                macKey: legacyKey, legacyMac: true)
-        unsetenv("BOLTKVM_ALLOW_LEGACY_SALT")
-        XCTAssertTrue(envAllowed, "$BOLTKVM_ALLOW_LEGACY_SALT=1 must re-enable the fixed-salt path")
-        XCTAssertFalse(allowLegacySaltFromEnvironment, "the environment must be restored for later tests")
     }
 
     // MARK: - Atomic secret writes (T2)

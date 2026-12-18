@@ -31,7 +31,7 @@ final class TransportSafetyTests: XCTestCase {
     /// still reject a wrong password. Each case runs a full
     /// `authenticateServer` handshake over a socketpair. The key file is
     /// isolated to a temp HOME: `ensureSalt` reads the deployment's key file.
-    func testAuthenticateServerAcceptsSaltedLegacyAndRejectsWrong() throws {
+    func testAuthenticateServerRejectsLegacySaltedAndWrong() throws {
         let savedHome = ProcessInfo.processInfo.environment["HOME"]
         let tempHome = NSTemporaryDirectory() + "boltkvm-auth-\(UUID().uuidString)"
         try FileManager.default.createDirectory(atPath: tempHome, withIntermediateDirectories: true)
@@ -45,13 +45,9 @@ final class TransportSafetyTests: XCTestCase {
         let deploymentSalt = Data(1...16)
         try (password + "\n" + PSK.hex(deploymentSalt) + "\n")
             .write(toFile: PSK.defaultPath, atomically: true, encoding: .utf8)
-        // T2 Change 2 made the legacy fixed-salt path opt-in: by default a
-        // deployment with a per-deployment salt refuses the pre-0.17 MAC. This
-        // case still pins the compatibility matrix, so it runs under the same
-        // opt-in an operator would use ($BOLTKVM_ALLOW_LEGACY_SALT=1); the
-        // default-deny behaviour itself is pinned wire-level in KeygenTests.
-        setenv("BOLTKVM_ALLOW_LEGACY_SALT", "1", 1)
-        defer { unsetenv("BOLTKVM_ALLOW_LEGACY_SALT") }
+        // The pre-0.17 fixed-salt acceptance path was removed entirely
+        // (2026-12-18 single-user cleanup): a deployment with a per-deployment
+        // salt refuses the legacy MAC unconditionally, at wire level too.
         let legacySalt = Data("boltkvm-psk-v1".utf8)
         let saltedKey = try XCTUnwrap(PSK.stretch(password, salt: Data(1...16)))
         let legacyKey = try XCTUnwrap(PSK.stretch(password))
@@ -92,8 +88,9 @@ final class TransportSafetyTests: XCTestCase {
         XCTAssertTrue(try runHandshake { macInput, salt in
             authMAC(key: salt != nil ? saltedKey : legacyKey, nonce: macInput)
         })
-        // Pre-0.17 client: legacy key, MAC over the entire payload.
-        XCTAssertTrue(try runHandshake { macInput, salt in
+        // Pre-0.17 client shape: legacy key, MAC over the entire payload —
+        // refused now that the escape hatch is gone.
+        XCTAssertFalse(try runHandshake { macInput, salt in
             authMAC(key: salt != nil ? legacyKey : legacyKey, nonce: macInput)
         })
         // Wrong password: neither candidate matches.
