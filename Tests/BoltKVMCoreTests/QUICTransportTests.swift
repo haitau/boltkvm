@@ -496,6 +496,11 @@ final class QUICTransportTests: XCTestCase {
         let handle = try QUICTransport.prepareListener(port: 0, bindSpec: "127.0.0.1", txtRecord: nil)
         defer { handle.close() }
         let port = try XCTUnwrap(handle.boundPort)
+        // 等待预算只决定「等多久」，不改变要证明的不变量：信号被吞的旧实现
+        // 会在 readyQueue 已有新连接时仍然睡满整个 timeout 并返回 nil。CI
+        // runner 上单次 QUIC 握手本身可能超过 2 s（曾实测 2.13 s），旧断言
+        // elapsed < 2 实际测的是 runner 速度，而不是被吞信号。
+        let waitTimeout: Double = 8
 
         for round in 1...5 {
             // 制造一条已入队但对端已断开的死引擎（陈旧 signal 计数 = 1）。
@@ -514,19 +519,21 @@ final class QUICTransportTests: XCTestCase {
             nonisolated(unsafe) var accepted: QUICTransport?
             nonisolated(unsafe) var acceptError: Error?
             DispatchQueue.global().async {
-                do { accepted = try handle.waitConnection(timeoutSeconds: 2) }
+                do { accepted = try handle.waitConnection(timeoutSeconds: waitTimeout) }
                 catch { acceptError = error }
                 sem.signal()
             }
             // 与 waitConnection 的清理窗口并发到达的新有效连接。
             let fresh = try QUICTransport.connect(host: "127.0.0.1", port: port)
             defer { fresh.close() }
-            XCTAssertEqual(sem.wait(timeout: .now() + 4), .success,
+            XCTAssertEqual(sem.wait(timeout: .now() + waitTimeout + 4), .success,
                            "round \(round): waitConnection 未返回")
             let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e9
             XCTAssertNil(acceptError, "round \(round): \(String(describing: acceptError))")
-            XCTAssertNotNil(accepted, "round \(round): 新连接必须被交付（耗时 \(elapsed)s）")
-            XCTAssertLessThan(elapsed, 2, "round \(round): 不得等满超时（耗时 \(elapsed)s）")
+            // 被吞信号的失败形态是等满 timeout 后返回 nil；只要交付了真连接，
+            // 耗时里还包含慢 runner 的握手时间，不再另设固定墙钟上限。
+            XCTAssertNotNil(accepted,
+                            "round \(round): 新连接必须被交付，而不是等满 \(waitTimeout)s 超时（耗时 \(elapsed)s）")
             accepted?.close()
         }
     }

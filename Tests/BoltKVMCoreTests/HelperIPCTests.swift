@@ -319,6 +319,12 @@ final class HelperIPCTests: XCTestCase {
         try server2.start()
         defer { server2.stop() }
         XCTAssertTrue(waitUntil(10) { client.isConnected }, "client did not reconnect")
+        // 客户端在 connect() 返回时就置 isConnected，而服务端 acceptLoop 还要
+        // 稍后才把新 fd 登记进 clientFD；这中间的 send 会合法地返回 false
+        // （服务端事件不缓冲早到者）。等 helper 侧确实接住了新连接再发事件，
+        // 否则 CI 慢调度下会偶发漏掉这一拍。
+        XCTAssertTrue(waitUntil { server2.isClientConnected },
+                      "helper must accept the reconnected client before events flow")
         XCTAssertTrue(server2.send(.clientConnected))
         XCTAssertTrue(waitUntil { events.all == [.clientConnected] },
                       "events must flow again after reconnect")

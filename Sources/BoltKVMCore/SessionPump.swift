@@ -58,6 +58,12 @@ final class SessionPump {
     /// Lifetime totals every 60 s; the CLI smoke test uses it to prove the loop
     /// is still alive on a quiet screen.
     var onLongWindow: ((_ packets: Int, _ frames: Int) -> Void)?
+    /// Clock for the 1 s / 60 s window boundaries. Production uses the monotonic
+    /// uptime clock; tests inject a controllable one so the window assertion does
+    /// not depend on runner scheduling (the boundary is only checked after a
+    /// packet arrives, so a >1 s stall between packets used to emit a trailing
+    /// empty window that overwrote the test's captured window).
+    var windowClock: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
     /// Set by real GUI/CLI clients. Tests that drive the pump with raw packets
     /// leave it false; production paths must not accept frames before auth.
     var requireAuthenticatedTransport = false
@@ -148,7 +154,7 @@ final class SessionPump {
         }
 
         var winPackets = 0, winFrames = 0, winUpdates = 0, winBytes = 0
-        var last = DispatchTime.now().uptimeNanoseconds
+        var last = windowClock()
         var lastLong = last
         while true {
             if let deadline, DispatchTime.now() >= deadline { return }
@@ -162,7 +168,7 @@ final class SessionPump {
                                 window: &winPackets, winFrames: &winFrames,
                                 winUpdates: &winUpdates, winBytes: &winBytes)
             }
-            let now = DispatchTime.now().uptimeNanoseconds
+            let now = windowClock()
             if now - last >= 1_000_000_000 {
                 onWindow?(Window(packets: winPackets, frames: winFrames, updates: winUpdates,
                                  bytes: winBytes, seconds: Double(now - last) / 1e9))
@@ -247,7 +253,7 @@ final class SessionPump {
         }
 
         // 窗口统计从循环搬到这里：多流模式下 1 s 定时器汇总共享计数。
-        var last = DispatchTime.now().uptimeNanoseconds
+        var last = windowClock()
         var lastLong = last
         while true {
             if let deadline, DispatchTime.now() >= deadline {
@@ -258,7 +264,7 @@ final class SessionPump {
             }
             let waitResult = group.wait(timeout: .now() + 0.2)
             if waitResult == .success { break }
-            let now = DispatchTime.now().uptimeNanoseconds
+            let now = windowClock()
             if now - last >= 1_000_000_000 {
                 let (wp, wf, wu, wb) = takeWindowCounters()
                 onWindow?(Window(packets: wp, frames: wf, updates: wu,

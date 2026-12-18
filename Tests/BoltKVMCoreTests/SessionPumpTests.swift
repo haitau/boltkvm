@@ -23,6 +23,46 @@ final class SessionPumpTests: XCTestCase {
         return (TCPConnection(fd: fds[0]), fds[1])
     }
 
+    /// Controllable replacement for the monotonic window clock: the pump's
+    /// window boundary is only checked after a packet arrives, so tests must
+    /// advance this clock themselves instead of racing a 1 s wall-clock sleep.
+    private final class TestWindowClock {
+        private let lock = NSLock()
+        private var nanos: UInt64 = 0
+        var now: UInt64 {
+            lock.lock(); defer { lock.unlock() }
+            return nanos
+        }
+        func set(_ value: UInt64) {
+            lock.lock(); nanos = value; lock.unlock()
+        }
+    }
+
+    /// Thread-safe one-shot capture of the first window callback.
+    private final class WindowCapture {
+        private let lock = NSLock()
+        private var captured: SessionPump.Window?
+        func storeIfEmpty(_ window: SessionPump.Window) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            guard captured == nil else { return false }
+            captured = window
+            return true
+        }
+        var value: SessionPump.Window? {
+            lock.lock(); defer { lock.unlock() }
+            return captured
+        }
+    }
+
+    private func waitUntil(_ seconds: TimeInterval = 5, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if condition() { return true }
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        return condition()
+    }
+
     /// HEVC client drops ask the server for an IDR; ProRes drops must not.
     /// The decision is rate-limited so a congested stream cannot flood the link.
     func testKeyframeRequestPolicyGatesAndLimits() {
@@ -70,12 +110,22 @@ final class SessionPumpTests: XCTestCase {
 
     /// tileFrame/rawTileFrame 多分片共享同一 ptsMicros：有效展示更新按 pts
     /// 去重（Window.fps 反映实际画面更新而不是分片数），frames 仍只计 .frame。
+    ///
+    /// 窗口用注入时钟推进：旧版靠后台线程每 100 ms 喂 15 个心跳，CI 上若收包
+    /// 线程两次收包之间被抢占超过 1 s，就会再吐出一个 updates=0 的尾窗并
+    /// 覆盖 lastWindow（3 次 CI 连续失败均为此形态）。假时钟下最后六个包读完后
+    /// 才越过 1 s，边界一定会带着 100/200/300 的 4 次更新触发一次。
     func testTileUpdatesCountOncePerFrameForWindowFPS() throws {
         let (conn, peer) = makePair()
         let dec = VideoDecoder()
         let pump = SessionPump(transport: LegacyTCPTransport(conn), decoder: dec)
-        nonisolated(unsafe) var lastWindow: SessionPump.Window?
-        pump.onWindow = { lastWindow = $0 }
+        let clock = TestWindowClock()
+        pump.windowClock = { clock.now }
+        let capture = WindowCapture()
+        let gotWindow = expectation(description: "1 s 窗口触发 onWindow")
+        pump.onWindow = { window in
+            if capture.storeIfEmpty(window) { gotWindow.fulfill() }
+        }
         // 未 configure 时 tile/rawTile 会被 decoder 静默丢弃，但泵的窗计数
         // 仍应按 pts 去重（统计口径与 decoder 门禁无关）。
         // 两片同一 pts + 一片新 pts 的 tileFrame，再两片同 pts 的 rawTileFrame，
@@ -86,24 +136,26 @@ final class SessionPumpTests: XCTestCase {
         writeAll(peer, packet(type: .rawTileFrame, flags: 0, ptsMicros: 300, payload: Data([4])))
         writeAll(peer, packet(type: .rawTileFrame, flags: 0, ptsMicros: 300, payload: Data([5])))
         writeAll(peer, packet(type: .frame, flags: 0, ptsMicros: 400, payload: Data()))
-        // 生产循环只在收到包后检查 1 s 窗口边界：用后台心跳持续喂包直到
-        // 窗口触发，再对端关闭让 run() 收场。
-        DispatchQueue.global().async {
-            let beat = packet(type: .heartbeat, flags: 0, ptsMicros: 0, payload: Data())
-            for _ in 0..<15 {
-                Thread.sleep(forTimeInterval: 0.1)
-                beat.withUnsafeBytes { raw in
-                    guard let base = raw.baseAddress else { return }
-                    _ = Darwin.send(peer, base, raw.count, 0)
-                }
-            }
-            close(peer)
-        }
-        XCTAssertThrowsError(try pump.run())
 
+        let done = expectation(description: "pump.run 退出")
+        nonisolated(unsafe) var runError: Error?
+        DispatchQueue.global().async {
+            do { try pump.run() } catch { runError = error }
+            done.fulfill()
+        }
+        // 等六个包都进入窗口计数（时钟仍为 0，不会触发边界），再推进假时钟
+        // 并喂一个心跳，触发「收到包后才检查」的 1 s 边界。
+        XCTAssertTrue(waitUntil { pump.packets >= 6 }, "泵必须先读完六个包再推进时钟")
+        clock.set(2_000_000_000)
+        writeAll(peer, packet(type: .heartbeat, flags: 0, ptsMicros: 0, payload: Data()))
+        wait(for: [gotWindow], timeout: 5)
+        close(peer)
+        wait(for: [done], timeout: 5)
+
+        XCTAssertNotNil(runError, "对端关闭后 run() 必须以 EOF 收场")
         XCTAssertEqual(pump.frames, 1, "frames 仍只计 .frame")
         XCTAssertGreaterThanOrEqual(pump.packets, 6)
-        let window = try XCTUnwrap(lastWindow, "1 s 窗口必须触发 onWindow")
+        let window = try XCTUnwrap(capture.value, "1 s 窗口必须触发 onWindow")
         XCTAssertEqual(window.frames, 1)
         XCTAssertEqual(window.updates, 4, "100/200/300 三次去重展示更新 + 1 帧 frame")
         XCTAssertGreaterThanOrEqual(window.packets, 6)
