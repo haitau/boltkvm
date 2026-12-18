@@ -198,7 +198,7 @@ enum HelperIPCPosix {
     private static func withUnixAddress<R>(path: String, _ body: (UnsafePointer<sockaddr>, socklen_t) throws -> R) rethrows -> R {
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
-        withUnsafeMutableBytes(of: &addr.sun_path) { strncpy($0.baseAddress!.assumingMemoryBound(to: CChar.self), path, HelperSocketPath.maxPathBytes) }
+        _ = withUnsafeMutableBytes(of: &addr.sun_path) { strncpy($0.baseAddress!.assumingMemoryBound(to: CChar.self), path, HelperSocketPath.maxPathBytes) }
         return try withUnsafePointer(to: &addr) {
             try $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { try body($0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }

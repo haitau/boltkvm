@@ -66,7 +66,7 @@ struct BoltKVM {
         var displayReady = false
         CLI.onVirtualDisplayReady = { displayReady = true }
 
-        let serverTask = Task.detached(priority: .userInitiated) {
+        Task.detached(priority: .userInitiated) {
             await CLI.runServer(args)
             // The server ended (a bounded `--seconds` run); let the runloop
             // unwind so this process exits instead of lingering as an empty
