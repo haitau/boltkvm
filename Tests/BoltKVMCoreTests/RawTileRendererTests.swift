@@ -246,6 +246,34 @@ final class RawTileRendererTests: XCTestCase {
         XCTAssertEqual(p4.held.map(\.micros), [50, 100, 150])
     }
 
+    /// auto-hybrid-prores / hybrid*：在途整帧（VT 解码中）对 LZ4 贴片批次的划分，
+    /// 与 `partitionRawTiles` 同构，防止迟到的 ProRes 整帧覆盖已落屏的新贴片导致永久残影。
+    func testPartitionTilesBehindPendingVideo() {
+        let entries: [(patches: [TilePatch], micros: Int64)] = [
+            (patches: tileBatch(64, 64, seed: 0x50), micros: 50),
+            (patches: tileBatch(64, 64, seed: 0x60), micros: 100),
+            (patches: tileBatch(64, 64, seed: 0x70), micros: 150),
+        ]
+
+        let none = Renderer.partitionTiles(entries, pendingVideoMicros: [])
+        XCTAssertEqual(none.ready.map(\.micros), [50, 100, 150])
+        XCTAssertTrue(none.held.isEmpty)
+
+        let p1 = Renderer.partitionTiles(entries, pendingVideoMicros: [100])
+        XCTAssertTrue(p1.ready.isEmpty)
+        XCTAssertEqual(p1.held.map(\.micros), [100, 150])
+
+        let p2 = Renderer.partitionTiles(entries, pendingVideoMicros: [200])
+        XCTAssertTrue(p2.ready.isEmpty && p2.held.isEmpty)
+
+        let p3 = Renderer.partitionTiles(entries, pendingVideoMicros: [100, 200])
+        XCTAssertTrue(p3.ready.isEmpty && p3.held.isEmpty)
+
+        let p4 = Renderer.partitionTiles(entries, pendingVideoMicros: [50])
+        XCTAssertTrue(p4.ready.isEmpty)
+        XCTAssertEqual(p4.held.map(\.micros), [50, 100, 150])
+    }
+
     // MARK: - 裸块队列上限与溢出重锚定
 
     /// Renderer 裸块队列裁剪纯函数：超帧数/超字节时按到达顺序丢最旧，

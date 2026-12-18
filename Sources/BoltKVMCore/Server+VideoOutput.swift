@@ -133,12 +133,9 @@ extension Server {
                 latencyCount += 1
                 micros = feed.wall
             }
-            // T9 hybrid: an HEVC frame on the wire means lossy pixels the
-            // static-quiet Lossless Refine must later wash away. Same locked
-            // section as the admission logic — the state machine is cheap.
-            if codec.usesTiles && !codec.usesGpuDiffTiles {
-                dirtyState.noteEncodedVideoFrame(nowNanos: now)
-            }
+            // Notify active strategy (e.g. SCDirtyRectHybridPipeline arms the
+            // static-quiet Lossless Refine after lossy video output).
+            videoPipeline.onVideoFrameEncodedLocked(nowNanos: now)
             bytes += length
             if isKey { keyframes += 1 }
             if closed {
@@ -158,7 +155,7 @@ extension Server {
                     // Any dropped HEVC frame leaves a hole until the
                     // next IDR (~1 s of artefacts), so ask for one
                     // whether or not the dropped frame was a keyframe.
-                    if codec == .hevc { forceKeyframe = true }
+                    if codec.videoSubCodecIsHEVC { forceKeyframe = true }
                 } else {
                     let header = PacketHeader(type: .frame, flags: isKey ? 1 : 0,
                                               ptsMicros: micros, payloadLength: UInt32(length))
@@ -179,16 +176,14 @@ extension Server {
                 }
             }
         }
+        let currentEncoded = encoded
         lock.unlock()
         inFlight.signal()
-        if codec.usesGpuRawTiles || codec.usesGpuDiffTiles {
-            // gpu-raw / auto-hybrid-prores：把「整帧到底有没有真的进 sendQueue」回报给锚定/回退
-            // 路径（被拥塞丢弃、closed、VT 失败都算没投递）。放在 inFlight
-            // 归还之后：等待方醒来时并发许可已空闲，下一帧不会无故撞 wait 超时。
-            completeGpuRawEncodeAdmission(ptsValue: Int64(pts.value), admitted: gpuFrameAdmitted)
-        }
+        // Notify GPU-baseline strategies whether the anchor/fallback ProRes
+        // frame actually entered `sendQueue` (runs after `inFlight.signal()`).
+        videoPipeline.completeVideoEncodeAdmission(ptsValue: Int64(pts.value), admitted: gpuFrameAdmitted, on: self)
 
-        if encoded > 0 && encoded % 120 == 0 {
+        if currentEncoded > 0 && currentEncoded % 120 == 0 {
             reportLine()
         }
     }
@@ -221,47 +216,16 @@ extension Server {
         lock.lock()
         let c = captured, e = encoded, s = sent, d = dropped, b = bytes, k = keyframes
         let du = displayUpdates
-        let t = tilesSent, td = tilesDropped, tb = tilesBytes
-        let rts = rawTilesSent, rtd = rawTilesDropped, rtb = rawTilesBytes, rpf = gpuRawProResFrames
         let lat = latencyCount > 0 ? latencySum / Double(latencyCount) : 0
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startTime) / 1e9
-        let aProRes = autoHybridProResFrames, aAnchor = autoHybridAnchorFrames
-        let aNoChange = autoHybridNoChangeFrames
-        let aFrame = frameLedger.nextFrameID &- 1, aBaseline = frameLedger.baselineID
-        let aFallbackCounts = autoHybridFallbackCounts
-        let aFallbackSuppressed = autoHybridSuppressedFallbackLogs
-        let modeLine: String
-        if codec.usesGpuDiffTiles {
-            modeLine = " auto-hybrid-prores"
-        } else if codec.usesTiles {
-            modeLine = dirtyState.mode == .tiles ? " tiles" : " video"
-        } else if codec.usesGpuRawTiles {
-            modeLine = " gpu-raw"
-        } else {
-            modeLine = ""
-        }
+        let aPkts = audioPackets, aBytes = audioBytes
+        let pipeSnapshot = videoPipeline.snapshotStatsLocked()
         lock.unlock()
         let fps = elapsed > 0 ? Double(du) / elapsed : 0
         let mbps = elapsed > 0 ? Double(b) * 8 / elapsed / 1e6 : 0
-        let audioLine = audioEnabled ? String(format: " audio=%d pkts/%.1fMbps", audioPackets, elapsed > 0 ? Double(audioBytes) * 8 / elapsed / 1e6 : 0) : ""
-        let tileLine = codec.usesTiles
-            ? String(format: " tiles=%d sent/%d dropped/%.1fMbps", t, td, elapsed > 0 ? Double(tb) * 8 / elapsed / 1e6 : 0)
-            : ""
-        // gpu-raw: raw tiles carry the update volume, ProRes frames are only
-        // the anchor/fallback, so the two lines stay separate.
-        let rawLine = codec.usesGpuRawTiles
-            ? String(format: " rawTiles=%d sent/%d dropped/%.1fMbps proresFallback=%d", rts, rtd, elapsed > 0 ? Double(rtb) * 8 / elapsed / 1e6 : 0, rpf)
-            : ""
-        let autoLine = codec.usesGpuDiffTiles
-            ? String(format: " autoProRes=%d anchor=%d noChange=%d frames=%d baseline=%d", aProRes, aAnchor, aNoChange, aFrame, aBaseline)
-            : ""
-        // P2-3b：逐 reason 回退计数 + 被限频压掉的日志条数，夜间长验据此
-        // 判断回退震荡是否真实发生。
-        let autoFallbackLine = codec.usesGpuDiffTiles
-            ? " " + AutoHybridPolicy.fallbackStatsLine(counts: aFallbackCounts)
-              + " autoFallbackSuppressed=\(aFallbackSuppressed)"
-            : ""
-        log(String(format: "stats captured=%d encoded=%d sent=%d dropped=%d key=%d fps=%.1f bitrate=%.1fMbps encLat=%.2fms%@%@%@%@%@", c, e, s, d, k, fps, mbps, lat, tileLine, rawLine, autoLine, autoFallbackLine, modeLine) + audioLine)
+        let audioLine = audioEnabled ? String(format: " audio=%d pkts/%.1fMbps", aPkts, elapsed > 0 ? Double(aBytes) * 8 / elapsed / 1e6 : 0) : ""
+        let pipeStats = videoPipeline.formatStats(snapshot: pipeSnapshot, elapsed: elapsed)
+        log(String(format: "stats captured=%d encoded=%d sent=%d dropped=%d key=%d fps=%.1f bitrate=%.1fMbps encLat=%.2fms%@%@", c, e, s, d, k, fps, mbps, lat, pipeStats.detail, pipeStats.modeSuffix) + audioLine)
         // T6b: the same numbers onto the control plane, same cadence — no
         // separate timer, so the stream never pays for the control feed.
         onStats?(fps, mbps, lat)

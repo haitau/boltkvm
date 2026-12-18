@@ -497,13 +497,14 @@ final class GpuRawServerTests: XCTestCase {
     /// 得兜底结案 F2 的信箱（修复前 `count == 1` 即兜底：admitted 值错配，
     /// 基线可指向客户端没收到过的帧）。此时按 unknown-pts 处理：无人结案，
     /// F2 继续等自己的回报或 250ms 超时。
-    func testLateNonZeroPtsCallbackDoesNotAdoptSoleBox() {
+    func testLateNonZeroPtsCallbackDoesNotAdoptSoleBox() throws {
         let stub = StubCollectTransport()
         let server = Server(width: 1920, height: 1080, codec: .gpuRawTile,
                             connection: stub, dumpPath: nil)
-        let f2 = Server.GpuRawEncodeBox()
+        let gate = try XCTUnwrap(server.gpuRawPipeline?.admissionGate)
+        let f2 = GpuProResAdmissionGate.EncodeBox()
         server.lock.lock()
-        server.gpuRawEncodeBoxes[200] = f2
+        gate.boxes[200] = f2
         server.lock.unlock()
 
         // F1 的迟到回报：pts=100 从未注册（≠0）→ 不得触碰 F2 信箱。
@@ -511,7 +512,7 @@ final class GpuRawServerTests: XCTestCase {
         XCTAssertEqual(f2.semaphore.wait(timeout: .now()), .timedOut,
                        "非 0 的未知 pts 不得兜底结案唯一存留信箱")
         server.lock.lock()
-        let stillPending = server.gpuRawEncodeBoxes[200] === f2
+        let stillPending = gate.boxes[200] === f2
         server.lock.unlock()
         XCTAssertTrue(stillPending, "F2 信箱必须仍在等自己的回报")
 
@@ -521,22 +522,23 @@ final class GpuRawServerTests: XCTestCase {
                        "pts==0 兜底必须唤醒唯一存留信箱")
         XCTAssertFalse(f2.admitted, "兜底传递的 admitted 值必须原样到达等待方")
         server.lock.lock()
-        let empty = server.gpuRawEncodeBoxes.isEmpty
+        let empty = gate.boxes.isEmpty
         server.lock.unlock()
         XCTAssertTrue(empty, "兜底结案后信箱必须被移除")
     }
 
     /// 兜底的既有条件保持不变：pts==0 但存留信箱多于一个（瞬态）时不兜底；
     /// 精确键匹配不受影响。
-    func testZeroPtsFallbackRequiresSoleBoxAndExactKeyStillWorks() {
+    func testZeroPtsFallbackRequiresSoleBoxAndExactKeyStillWorks() throws {
         let stub = StubCollectTransport()
         let server = Server(width: 1920, height: 1080, codec: .gpuRawTile,
                             connection: stub, dumpPath: nil)
-        let b1 = Server.GpuRawEncodeBox()
-        let b2 = Server.GpuRawEncodeBox()
+        let gate = try XCTUnwrap(server.gpuRawPipeline?.admissionGate)
+        let b1 = GpuProResAdmissionGate.EncodeBox()
+        let b2 = GpuProResAdmissionGate.EncodeBox()
         server.lock.lock()
-        server.gpuRawEncodeBoxes[10] = b1
-        server.gpuRawEncodeBoxes[20] = b2
+        gate.boxes[10] = b1
+        gate.boxes[20] = b2
         server.lock.unlock()
 
         // pts==0 + 两个存留信箱 → 不兜底，谁都不结案。
@@ -544,7 +546,7 @@ final class GpuRawServerTests: XCTestCase {
         XCTAssertEqual(b1.semaphore.wait(timeout: .now()), .timedOut)
         XCTAssertEqual(b2.semaphore.wait(timeout: .now()), .timedOut)
         server.lock.lock()
-        let count = server.gpuRawEncodeBoxes.count
+        let count = gate.boxes.count
         server.lock.unlock()
         XCTAssertEqual(count, 2, "不满足唯一存留条件时信箱保持原状")
 

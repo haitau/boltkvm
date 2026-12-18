@@ -15,7 +15,7 @@
 |---|---|
 | [`design/`](design/) | 目标、约束、已验证事实、方案空间与里程碑；入口是 [project-charter.md](design/project-charter.md) |
 | [`plans/`](plans/) | 当前 [未完成事项](plans/open-items.md) 与已完结历史计划归档（[`plans/archive/`](plans/archive/)） |
-| [`adr/`](adr/) | 架构决策记录（ADR 0001–0006），一次决策一篇；入口是 [ADR 索引](adr/README.md) |
+| [`adr/`](adr/) | 架构决策记录（ADR 0001–0007），一次决策一篇；入口是 [ADR 索引](adr/README.md) |
 | [`reports/`](reports/) | 验证报告与各版本发布记录；入口是 [报告索引](reports/README.md) |
 | [`assets/`](assets/) | 架构图（中英文 2× PNG）与图标资源 |
 | `_scratch/` | 本地草稿与 agent 运行产物，已加入 `.gitignore`，不入库 |

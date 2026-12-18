@@ -1,6 +1,6 @@
 # BoltKVM 项目设计文档
 
-> 状态：已迭代至 **v0.20.4**（2026-12-14），并已合入 hybrid-prores、gpu-raw（opt-in，`--codec hybrid-prores / gpu-raw`）等后续实现（2026-12-16 审计修复）。M0 显示层、M1–M3、应用化、有线回退、QUIC 四流、硬件 AES-256-GCM、T12 分片 AEAD、SwiftUI 面板与 Promise 懒拉取剪贴板（含 v0.20.3 大条目修复）均已落地并完成验证。M0 物理边界项（真无头拔线复测、睡眠/唤醒、物理高速相机延迟基准）、gpu-raw 双机长验及 6K QUIC/Hybrid 调优仍在 [未完成事项](../plans/open-items.md) 持续跟踪。
+> 状态：已迭代至 **v0.30.1**（2026-12-18）。M0 显示层、M1–M3、应用化、有线回退、QUIC 四流、硬件 AES-256-GCM、T12 分片 AEAD、SwiftUI 面板、Promise 懒拉取剪贴板、会话档位（Auto/Quality/Latency）、Unicode committed-text 注入、pre-0.17 固定盐逃生舱移除（v0.30.0）以及默认编码切换为 `auto-hybrid-prores`（v0.30.1 / [ADR-0007](../adr/0007-auto-hybrid-prores-default.md)）均已落地并通过双机长验。M0 物理边界项（真无头拔线复测、睡眠/唤醒、物理高速相机延迟基准）、8h 完整夜间窗口及 6K QUIC/Hybrid 调优仍在 [未完成事项](../plans/open-items.md) 持续跟踪。
 
 ## 1. 目标
 
@@ -101,8 +101,8 @@
 
 - **虚拟显示与控制面**：`Sources/CVirtualDisplay`（封装自开源 `vdscreen` 的 MIT 核心代码），由 `boltkvm-server` 子进程创建并持有，宿主 App 与子进程之间通过本地 UDS（`HelperIPC`）通信；
 - **屏幕与音频采集**：ScreenCaptureKit，按 `displayID` 精确锁定目标屏，持有 `PreventUserIdleDisplaySleep` 防止无头显示器休眠冻屏；音频默认不采集，开启后协商 48 kHz 双声道 16-bit / 24-bit PCM，配合 `AudioOutputMute` 与 MediaRemote 实现本地静音与路由切换保护；
-- **视频编解码**：VideoToolbox 硬件加速，默认 ProRes 422（10-bit 4:2:2 硬解），可选 HEVC（支持客户端丢帧 300 ms 限流请求 IDR）、Hybrid 4:4:4 脏矩形混合编码（`--codec hybrid`，回退 HEVC；`--codec hybrid-prores` 回退 ProRes 422）与 GPU 裸块直传（`--codec gpu-raw`：Metal compute 脏块差分 + 无压缩 `rawTileFrame`，超预算/拥塞回退并重锚定 ProRes 整帧；低动态场景适用，保持 opt-in）；启动时显式探测硬编/硬解能力；解码端限制在途帧上限（2 帧）防止积压。**色彩模式**分「标准」（8-bit 4:2:0 BT.709）与「广色域」（10-bit 4:2:2 Display P3），虚拟屏帧缓冲本身为 sRGB，广色域仅在直接采集物理 P3 屏时提供色域收益；
-- **传输与加密**：默认裸 TCP（`TCP_NODELAY`、`writev` 零拷贝、`SO_SNDTIMEO` 2s 发送超时 + 4 帧/8 MB 发送队列上限），可选 macOS 26+ **QUIC 四流隔离**（Control / Audio / Video / Bulk，TLS 1.3 单层加密 + Bonjour `_boltkvm._udp` 发现）；`--bind auto` 优先绑定雷雳网桥 `bridge*`，无桥时自动回退同网段有线以太网 `en*`（经 `SIOCGIFMEDIA` 严格排除 Wi-Fi）。认证采用每部署随机盐 + PBKDF2-SHA256（60 万次）或 256 位静态密钥，经 X25519 临时密钥交换后协商硬件 AES-256-GCM（旧端回退 ChaCha20-Poly1305）及 T12 256 KiB 分片 AEAD（配 `FrameBufferPool` 池化接收缓冲）；
+- **视频编解码**：VideoToolbox 硬件加速，默认 `auto-hybrid-prores`（v0.30.1 起，[ADR-0007](../adr/0007-auto-hybrid-prores-default.md)：Metal GPU 64×64 精确差分 + LZ4 `tileFrame`，超预算带两帧软滞回动态回退 ProRes 422 整帧），可选 ProRes 422（[ADR-0003](../adr/0003-prores-422-primary.md)，10-bit 4:2:2 硬解）、HEVC（支持客户端丢帧 300 ms 限流请求 IDR）、Hybrid 4:4:4 脏矩形混合编码（`--codec hybrid` / `--codec hybrid-prores`）与 GPU 裸块直传（`--codec gpu-raw`，低动态场景 opt-in）；启动时显式探测硬编/硬解能力；解码端限制在途帧上限（2 帧）并对贴片/裸块队列施加双上限（32 帧 / 32 MiB）与在途整帧分区护栏。**色彩模式**分「标准」（8-bit 4:2:0 BT.709）与「广色域」（10-bit 4:2:2 Display P3），虚拟屏帧缓冲本身为 sRGB，广色域仅在直接采集物理 P3 屏时提供色域收益；
+- **传输与加密**：默认裸 TCP（`TCP_NODELAY`、`writev` 零拷贝、`SO_SNDTIMEO` 2s 发送超时 + 4 帧/8 MB 发送队列上限），可选 macOS 26+ **QUIC 四流隔离**（Control / Audio / Video / Bulk，TLS 1.3 单层加密 + Bonjour `_boltkvm._udp` 发现）；`--bind auto` 优先绑定雷雳网桥 `bridge*`，无桥时自动回退同网段有线以太网 `en*`（经 `SIOCGIFMEDIA` 严格排除 Wi-Fi）。认证采用每部署随机盐 + PBKDF2-SHA256（60 万次）或 256 位静态密钥（v0.30.0 起彻底移除 pre-0.17 固定盐逃生舱），经 X25519 临时密钥交换后协商硬件 AES-256-GCM（旧端回退 ChaCha20-Poly1305）及 T12 256 KiB 分片 AEAD（配 `FrameBufferPool` 池化接收缓冲）；
 - **画面渲染与 HUD**：Metal（`MTKView`），4 顶点 Triangle Strip 等比缩放渲染，默认开启 `displaySyncEnabled` 并由解码回调直接泵送 `view.draw()`；支持硬件光标同步（`CursorSync`）与全屏顶边悬浮胶囊 HUD；
 - **输入捕获、远端命令与剪贴板**：App 主控端使用窗口内 `NSEvent` 本地监听（免输入监控 TCC），CLI 使用 `CGEventTap`；被控端通过 `CGEvent` 注入并对齐修饰键掩码，语义命令通道支持调度中心、显示桌面、空间切换（⌃⌥←/→）、App Exposé（⌃⌥↓）、聚焦搜索（⇧⌘Space）与断开自动锁屏（`SACLockScreenImmediate`）。剪贴板支持文本/富文本/图片/文件夹双向同步，大条目走 Promise 懒拉取与流式文件直写（多根整批提交；仅向宣告 Promise 能力的对端发内存条目，旧 zip/flat 路径已移除，双端需 v0.19+ 互传）；
 - **连接管理与界面**：v0.20.0 起主控端主机列表、主机编辑与被控端设置三面板迁至 SwiftUI；支持 Bonjour 附近发现同机去重合并，按主机保存地址、端口、分辨率、传输层（`TCP / QUIC / auto`）、色彩模式与键鼠/音频/剪贴板开关；断线自动退避重连（0.5–5 秒），错误密码立即失败。

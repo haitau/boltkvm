@@ -46,6 +46,7 @@ final class VideoDecoder {
     var renderer: Renderer? {
         didSet {
             renderer?.onRawTileOverflow = { [weak self] in self?.noteRawTileOverflow() }
+            renderer?.onTileOverflow = { [weak self] in self?.noteRawTileOverflow() }
         }
     }
     private var serverToLocalOffsetMicros: Int64 = 0

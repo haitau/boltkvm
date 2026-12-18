@@ -58,10 +58,24 @@ enum HelperEvent: Equatable {
     case permissionWarning(message: String)
 }
 
-/// App → Helper commands. Display/audio/clipboard changes apply per session or on helper restart; a port or key change still requires a relaunch.
+/// App → Helper commands over the UDS control plane.
+///
+/// Runtime vs. restart-only contract:
+/// - `updateDisplay`: live-applied when idle (destroy-and-recreate builtin virtual
+///   display), or queued until the active session ends when streaming.
+/// - `shutdown`: live-applied (clean exit equivalent to SIGTERM).
+/// - `updateAudio` / `updateClipboard`: **restart-only** — audio capture and
+///   clipboard sync are fixed at helper/session startup and are not hot-toggled
+///   at runtime. Retained in the wire enum for protocol compatibility (the helper
+///   replies `commandAck(applied: false)`); callers must restart the helper for
+///   audio/clipboard/port/key changes to take effect.
 enum HelperCommand: Equatable {
     case updateDisplay(width: Int, height: Int, quality: String)
-    case updateAudio(enabled: Bool), updateClipboard(enabled: Bool), shutdown
+    /// Restart-only: retained on wire for compatibility; helper responds `applied: false`.
+    case updateAudio(enabled: Bool)
+    /// Restart-only: retained on wire for compatibility; helper responds `applied: false`.
+    case updateClipboard(enabled: Bool)
+    case shutdown
 }
 
 /// JSON-RPC 2.0 envelopes, one per NDJSON line, no request `id`. Tolerant decode: missing fields fall back to zero/empty so an older peer still drives a newer one; unknown methods and non-JSON lines are rejected.

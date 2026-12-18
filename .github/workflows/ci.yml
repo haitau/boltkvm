@@ -46,8 +46,11 @@ jobs:
         # remains is runner-class environment jitter. Deterministic QUIC
         # logic tests (routing, key derivation, auth gate, merged queue,
         # connect state machine, finish box) still run on CI.
-        # Revisit: docs/plans/open-items.md §7 (restore when runners calm
-        # down, or move to macos-26-large / a nightly job).
+        # Revisit: docs/plans/open-items.md (restore when runners calm down,
+        # or move to macos-26-large). Meanwhile, these exact 9 cases are
+        # executed daily (and on demand via workflow_dispatch) by
+        # `.github/workflows/nightly-loopback.yml` so they never become a
+        # permanent blind spot.
         run: >
           ./scripts/test.sh
           --skip testQUICListenerSurvivesSessionCloseAndAcceptsReconnect

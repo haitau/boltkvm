@@ -68,6 +68,16 @@ final class FrameBufferPool: @unchecked Sendable {
     /// size wobble.
     private static let allocationStep = 512 * 1024
 
+    deinit {
+        lock.lock()
+        let toFree = idle
+        idle.removeAll()
+        lock.unlock()
+        for buf in toFree {
+            buf.pointer.deallocate()
+        }
+    }
+
     /// Hands out a buffer of at least `minimumCapacity` bytes, reusing an
     /// idle one when possible and allocating otherwise.
     func rent(minimumCapacity: Int) -> Rental {

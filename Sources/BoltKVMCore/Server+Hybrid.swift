@@ -3,9 +3,14 @@ import CoreMedia
 import CoreVideo
 
 /// T9 hybrid 4:4:4 帧通路：脏矩形状态机驱动的无损 tile 编码/发送、
-/// 静态画面后的 Lossless Refine 定时器、hybrid 拆解状态。从 Server.swift 拆出
-/// （硬伤 1 大文件拆分，纯搬移）。
+/// 静态画面后的 Lossless Refine 定时器、hybrid 拆解状态。
+/// 状态收敛在 `SCDirtyRectHybridPipeline`（`VideoEncodingPipeline.swift`），
+/// 本扩展只保留需要 `Server` 发送队列/锁的帧处理逻辑。
 extension Server {
+    var hybridPipeline: SCDirtyRectHybridPipeline? {
+        videoPipeline as? SCDirtyRectHybridPipeline
+    }
+
     // MARK: T9 hybrid frame path
 
     /// 50 ms tick: send a full-frame Lossless Refine once the picture has
@@ -13,8 +18,9 @@ extension Server {
     /// the capture queue; the send re-checks the frame generation so a frame
     /// that arrived meanwhile cannot be regressed by stale tile bytes.
     func startRefineTimer() {
+        guard let pipe = hybridPipeline else { return }
         let q = DispatchQueue(label: "boltkvm.refine", qos: .utility)
-        refineTimerQueue = q
+        pipe.refineTimerQueue = q
         let t = DispatchSource.makeTimerSource(queue: q)
         t.schedule(deadline: .now() + 0.2, repeating: 0.05)
         t.setEventHandler { [weak self] in
@@ -22,23 +28,23 @@ extension Server {
             self.pumpLosslessRefine()
         }
         t.resume()
-        refineTimer = t
+        pipe.refineTimer = t
     }
 
     private func pumpLosslessRefine() {
-        guard !isDisconnected else { return }
+        guard !isDisconnected, let pipe = hybridPipeline else { return }
         let now = DispatchTime.now().uptimeNanoseconds
         lock.lock()
         guard !closed,
-              !refineInFlight,
+              !pipe.refineInFlight,
               DirtyRectPathGuard.tileEmissionAllowed(negotiatedCodec: codec),
-              dirtyState.refineDue(nowNanos: now),
-              let pb = lastPixelBuffer else {
+              pipe.dirtyState.refineDue(nowNanos: now),
+              let pb = pipe.lastPixelBuffer else {
             lock.unlock()
             return
         }
-        refineInFlight = true
-        let generation = frameGeneration
+        pipe.refineInFlight = true
+        let generation = pipe.frameGeneration
         lock.unlock()
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -46,7 +52,7 @@ extension Server {
             // Full-frame refresh, split into bands: bounded scratch memory and
             // chunked payloads (one rect is never split across payloads).
             let bands = DirtyRectMerger.fullFrameBands(width: self.captureWidth, height: self.captureHeight)
-            let payloads = self.refineEncoder.encode(pixelBuffer: pb, rects: bands,
+            let payloads = pipe.refineEncoder.encode(pixelBuffer: pb, rects: bands,
                                                      mergeRects: false,
                                                      maxChunkBytes: Self.maxTileChunkBytes)
             var chunks: [(payload: Data, bytes: Int)] = []
@@ -58,21 +64,22 @@ extension Server {
             self.lock.lock()
             // A capture frame since the decision means fresher content is on
             // its way; sending the older pixels now would visibly regress it.
-            let stale = self.frameGeneration != generation
+            let stale = pipe.frameGeneration != generation
             if stale || chunks.isEmpty || self.closed {
-                self.refineInFlight = false
+                pipe.refineInFlight = false
                 self.lock.unlock()
                 if chunks.isEmpty && !stale {
-                    self.lock.lock(); self.tilesDropped += 1; self.lock.unlock()
+                    self.lock.lock(); pipe.tilesDropped += 1; self.lock.unlock()
                     log("refine: encode failed; retrying on the next quiet tick")
                 }
                 return
             }
             self.lock.unlock()
-            self.sendTileChunks(chunks, ptsMicros: Int64(Date().timeIntervalSince1970 * 1_000_000))
+            self.sendTileChunks(chunks, ptsMicros: Int64(Date().timeIntervalSince1970 * 1_000_000),
+                                pipe: pipe)
             self.lock.lock()
-            self.refineInFlight = false
-            self.dirtyState.noteRefineSent()
+            pipe.refineInFlight = false
+            pipe.dirtyState.noteRefineSent()
             self.lock.unlock()
             log("refine: full-frame lossless refresh sent (\(chunks.count) tile packets)")
         }
@@ -81,19 +88,20 @@ extension Server {
     /// Sends pre-encoded tileFrame payloads through the shared send queue with
     /// the same closed/queue-byte guards the frame path uses. Callers must
     /// NOT hold `lock` (the queue admission below takes it).
-    func sendTileChunks(_ chunks: [(payload: Data, bytes: Int)], ptsMicros: Int64) {
+    func sendTileChunks(_ chunks: [(payload: Data, bytes: Int)], ptsMicros: Int64,
+                        pipe: SCDirtyRectHybridPipeline) {
         guard !chunks.isEmpty else { return }
         var enqueued = 0
         for chunk in chunks {
             let length = chunk.payload.count
             lock.lock()
             if closed {
-                tilesDropped += 1
+                pipe.tilesDropped += 1
                 lock.unlock()
                 break
             }
             if queuedBytes + length > sendByteCap {
-                tilesDropped += 1
+                pipe.tilesDropped += 1
                 lock.unlock()
                 continue
             }
@@ -108,8 +116,8 @@ extension Server {
                     try self.connection.send(header: header, payload: chunk.payload)
                     self.lock.lock()
                     self.sent += 1
-                    self.tilesSent += 1
-                    self.tilesBytes += length
+                    pipe.tilesSent += 1
+                    pipe.tilesBytes += length
                     self.bytes += length
                     self.queuedBytes -= length
                     self.lock.unlock()
@@ -133,15 +141,16 @@ extension Server {
     /// releases the returned buffer outside every lock — an in-flight refine
     /// encode holds its own strong reference, so the buffer outlives it.
     func takeHybridTeardownState() -> (timer: DispatchSourceTimer?, buffer: CVPixelBuffer?) {
+        guard let pipe = hybridPipeline else { return (nil, nil) }
         lock.lock()
         defer { lock.unlock() }
-        let t = refineTimer
-        refineTimer = nil
-        refineTimerQueue = nil
-        let pb = lastPixelBuffer
-        lastPixelBuffer = nil
-        dirtyState = DirtyAreaModeStateMachine()
-        refineInFlight = false
+        let t = pipe.refineTimer
+        pipe.refineTimer = nil
+        pipe.refineTimerQueue = nil
+        let pb = pipe.lastPixelBuffer
+        pipe.lastPixelBuffer = nil
+        pipe.dirtyState = DirtyAreaModeStateMachine()
+        pipe.refineInFlight = false
         return (t, pb)
     }
 
@@ -150,16 +159,17 @@ extension Server {
     /// state machine, then either send lossless tiles or hand the frame to
     /// HEVC Low-Latency.
     func handleHybridFrame(_ sbuf: CMSampleBuffer, pb: CVPixelBuffer, pts: CMTime) {
+        guard let pipe = hybridPipeline else { return }
         let now = DispatchTime.now().uptimeNanoseconds
         // Keep the latest frame alive for the Lossless Refine (capture goes
         // quiet when the picture is static; the refine re-reads these pixels
         // later). Swift's CF bridging retains `pb` on assignment and releases
         // the previous buffer, which may drop the pool's last reference — that
         // runs outside the critical section by construction (plain assignment).
-        let previous = lastPixelBuffer
+        let previous = pipe.lastPixelBuffer
         lock.lock()
-        lastPixelBuffer = pb
-        frameGeneration += 1
+        pipe.lastPixelBuffer = pb
+        pipe.frameGeneration += 1
         lock.unlock()
         _ = previous  // released here, outside the lock
 
@@ -171,13 +181,13 @@ extension Server {
         lock.unlock()
         let merged = DirtyRectMerger.merge(rawRects, bounds: bounds)
         lock.lock()
-        let transition = dirtyState.observe(
+        let transition = pipe.dirtyState.observe(
             dirtyFraction: DirtyRectMerger.dirtyFraction(merged, bounds: bounds), nowNanos: now)
-        let mode = dirtyState.mode
+        let mode = pipe.dirtyState.mode
         lock.unlock()
         switch transition {
         case .enterTiles:
-            log("hybrid: dirty area below threshold sustained \(dirtyState.params.enterHoldNanos / 1_000_000)ms; switching to lossless tiles")
+            log("hybrid: dirty area below threshold sustained \(pipe.dirtyState.params.enterHoldNanos / 1_000_000)ms; switching to lossless tiles")
         case .exitToVideo:
             log("hybrid: dirty area above exit threshold; back to HEVC low-latency (keyframe forced)")
             // The client's HEVC reference chain must re-anchor after a tile
@@ -188,21 +198,17 @@ extension Server {
         }
 
         if mode == .tiles {
-            sendDirtyRectTiles(rawRects: rawRects, merged: merged, pb: pb, pts: pts)
+            sendDirtyRectTiles(rawRects: rawRects, merged: merged, pb: pb, pts: pts, pipe: pipe)
         } else {
             encodeWithVideoToolbox(pb: pb, pts: pts)
             // HEVC output is lossy; when the picture quiets down the refine
             // timer owes the client a lossless refresh.
             lock.lock()
-            dirtyState.noteEncodedVideoFrame(nowNanos: DispatchTime.now().uptimeNanoseconds)
+            pipe.dirtyState.noteEncodedVideoFrame(nowNanos: DispatchTime.now().uptimeNanoseconds)
             lock.unlock()
         }
     }
 
-    /// The tile sub-path of a hybrid session. Encodes the frame's merged
-    /// dirty rects losslessly and ships them as tileFrame packets; a frame
-    /// with no dirty rects sends nothing. Falls back to HEVC if the buffer is
-    /// not BGRA8 (can only happen outside the pinned pipeline).
     /// Drain the single encoder permit before emitting tiles. A timed-out wait did
     /// not acquire anything and therefore must not be paired with signal().
     /// Extracted so the timeout branch can be regression-tested without SCK.
@@ -212,8 +218,13 @@ extension Server {
         return true
     }
 
+    /// Tile sub-path of a hybrid session: encode the frame's merged dirty
+    /// rects losslessly and ship them as tileFrame packets; a frame with no
+    /// dirty rects sends nothing. Falls back to the video encoder if the tile
+    /// encode fails.
     private func sendDirtyRectTiles(rawRects: [DirtyRect], merged: [DirtyRect],
-                                    pb: CVPixelBuffer, pts: CMTime) {
+                                    pb: CVPixelBuffer, pts: CMTime,
+                                    pipe: SCDirtyRectHybridPipeline) {
         // Wire-order guard: an HEVC frame encoded just before the state
         // machine settled on tiles may still be inside VideoToolbox. Drain it
         // so lossy pixels encoded BEFORE this tile frame cannot land on the
@@ -238,14 +249,14 @@ extension Server {
         lock.unlock()
         guard drainOK, !merged.isEmpty else { return }
 
-        guard let payloads = dirtyEncoder.encode(pixelBuffer: pb, rects: rawRects) else {
-            lock.lock(); tilesDropped += 1; lock.unlock()
+        guard let payloads = pipe.dirtyEncoder.encode(pixelBuffer: pb, rects: rawRects) else {
+            lock.lock(); pipe.tilesDropped += 1; lock.unlock()
             encodeWithVideoToolbox(pb: pb, pts: pts)
             lock.lock()
-            dirtyState.noteEncodedVideoFrame(nowNanos: DispatchTime.now().uptimeNanoseconds)
+            pipe.dirtyState.noteEncodedVideoFrame(nowNanos: DispatchTime.now().uptimeNanoseconds)
             lock.unlock()
             return
         }
-        sendTileChunks(payloads.map { ($0, $0.count) }, ptsMicros: micros)
+        sendTileChunks(payloads.map { ($0, $0.count) }, ptsMicros: micros, pipe: pipe)
     }
 }

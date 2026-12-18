@@ -116,14 +116,13 @@ extension Server {
         case .lockScreen:
             lockScreen()
         case .requestKeyframe:
-            // Client-side HEVC drop (decode queue full / decode failure) or
-            // gpu-raw 裸块队列溢出：HEVC 强制下一帧 IDR；gpu-raw 废除当前
-            // 基线，下一帧走 ProRes 整帧重锚定（整体覆盖客户端纹理）。
+            // Client-side drop or tile/raw queue overflow: arms `forceKeyframe`
+            // and delegates codec-specific re-anchor (e.g. clearing GPU baseline
+            // or exiting hybrid `.tiles` mode) to the active `videoPipeline`.
             log("encoder: keyframe/re-anchor requested by client")
             lock.lock()
             forceKeyframe = true
-            if codec.usesGpuRawTiles { gpuRawHasBaseline = false }
-            if codec.usesGpuDiffTiles { autoHybridHasBaseline = false }
+            videoPipeline.onKeyframeRequestedLocked()
             lock.unlock()
         case .unicodeText:
             // payload: [action, flags UInt64 BE, UTF-8 committed text]。不记录
@@ -162,25 +161,30 @@ extension Server {
     /// (or broken → healthy) transition the server now tells the client over the
     /// `.notice` channel, which the GUI surfaces in its status line.
     func startPermissionMonitor() {
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        let q = DispatchQueue(label: "boltkvm.perm-monitor", qos: .utility)
+        var lastOK = CGPreflightPostEventAccess()
+        let t = DispatchSource.makeTimerSource(queue: q)
+        t.schedule(deadline: .now() + 60, repeating: 60)
+        t.setEventHandler { [weak self] in
             guard let self else { return }
-            var lastOK = CGPreflightPostEventAccess()
-            while !self.isDisconnected {
-                Thread.sleep(forTimeInterval: 60)
-                if self.isDisconnected { break }
-                let ok = CGPreflightPostEventAccess()
-                guard ok != lastOK else { continue }
-                lastOK = ok
-                if ok {
-                    log("permission monitor: input injection available again")
-                    self.sendNotice("被控端输入注入权限已恢复（input injection restored）。")
-                } else {
-                    log("permission monitor: input injection permission lost at runtime; clicks/keys will not reach the remote")
-                    self.onPermissionWarning?("input injection permission lost at runtime; clicks/keys will not reach the remote")
-                    self.sendNotice("被控端输入注入权限失效：点击/按键无法控制被控端。请在被控端「系统设置 → 隐私与安全性 → 辅助功能」重新允许 BoltKVM，然后重启被控端的 BoltKVM。(input injection disabled)")
-                }
+            if self.isDisconnected {
+                self.permissionMonitorTimer?.cancel()
+                return
+            }
+            let ok = CGPreflightPostEventAccess()
+            guard ok != lastOK else { return }
+            lastOK = ok
+            if ok {
+                log("permission monitor: input injection available again")
+                self.sendNotice("被控端输入注入权限已恢复（input injection restored）。")
+            } else {
+                log("permission monitor: input injection permission lost at runtime; clicks/keys will not reach the remote")
+                self.onPermissionWarning?("input injection permission lost at runtime; clicks/keys will not reach the remote")
+                self.sendNotice("被控端输入注入权限失效：点击/按键无法控制被控端。请在被控端「系统设置 → 隐私与安全性 → 辅助功能」重新允许 BoltKVM，然后重启被控端的 BoltKVM。(input injection disabled)")
             }
         }
+        t.resume()
+        permissionMonitorTimer = t
     }
 
     /// Best-effort server → client text notice. Send failures (a closing

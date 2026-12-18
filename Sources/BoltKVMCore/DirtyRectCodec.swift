@@ -454,6 +454,13 @@ struct DirtyAreaModeStateMachine {
     }
 
     mutating func noteRefineSent() { needsLosslessRefine = false }
+
+    /// 客户端请求关键帧/重锚定时调用：若当前在 `.tiles` 态则立刻切回 `.video`
+    /// 并清零保持计时，确保下一帧走视频编码器消费 `forceKeyframe` 完成整帧重锚定。
+    mutating func forceVideoMode() {
+        mode = .video
+        belowSince = nil
+    }
 }
 
 /// 线兼容契约（lead 裁定）：`PacketType.tileFrame` 只允许发给协商为 hybrid444

@@ -180,11 +180,11 @@ extension CLI {
     /// - `updateDisplay` reuses the client-requested-size logic: the T1
     ///   `captureSize` path; while a session is live the request is parked
     ///   for the idle accept loop (see applyDisplayRequest);
-    /// - `updateAudio`/`updateClipboard` have no runtime toggle on the helper
-    ///   (audio capture and clipboard are fixed per session when the
-    ///   SCStream/ClipboardSync are created) — answered with a not-supported
-    ///   ack that keeps the connection; the App's restart path remains how a
-    ///   real toggle lands.
+    /// - `updateAudio`/`updateClipboard`: **restart-only** by design (audio
+    ///   capture and clipboard sync are fixed when the helper/session starts;
+    ///   no mid-session hot-toggle is planned). Answered with `applied: false`
+    ///   so the UDS connection stays healthy while the App applies changes via
+    ///   `restartForSettings()`.
     static func handleControlCommand(_ command: HelperCommand,
                                      ctx: HelperServerControlContext,
                                      control: HelperControlServer,
@@ -214,13 +214,13 @@ extension CLI {
             log("control: updateDisplay \(width)x\(height) quality=\(quality) (stream \(size.width)x\(size.height))")
             worker.submit(HelperDisplayRequest(width: width, height: height, quality: q))
         case .updateAudio(let enabled):
-            log("control: updateAudio(\(enabled)) not supported at runtime; audio applies on helper restart")
+            log("control: updateAudio(\(enabled)) is restart-only; applies on helper restart")
             control.sendAck(command: "updateAudio", applied: false,
-                            detail: "not supported at runtime; applies on helper restart")
+                            detail: "restart-only; applies on helper restart")
         case .updateClipboard(let enabled):
-            log("control: updateClipboard(\(enabled)) not supported at runtime; clipboard applies on the next session")
+            log("control: updateClipboard(\(enabled)) is restart-only; applies on helper restart")
             control.sendAck(command: "updateClipboard", applied: false,
-                            detail: "not supported at runtime; applies on next session")
+                            detail: "restart-only; applies on helper restart")
         }
     }
 

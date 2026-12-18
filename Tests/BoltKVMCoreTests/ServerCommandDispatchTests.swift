@@ -62,4 +62,36 @@ final class ServerCommandDispatchTests: XCTestCase {
         XCTAssertEqual(lockCommandOnDisconnect(enabled: true), .lockScreen)
         XCTAssertNil(lockCommandOnDisconnect(enabled: false))
     }
+
+    /// hybrid444 / hybridProRes 在 `.tiles` 态收到 `.requestKeyframe` 时必须
+    /// 退出 `.tiles` 回到 `.video`，确保下一帧由视频编码器消费 `forceKeyframe`
+    /// 完成整帧重锚定。
+    func testRequestKeyframeExitsHybridTilesMode() throws {
+        for codec in [VideoCodec.hybrid444, VideoCodec.hybridProRes] {
+            var fds: [Int32] = [0, 0]
+            XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+            defer { close(fds[1]) }
+            let server = Server(width: 64, height: 64, codec: codec,
+                                connection: TCPConnection(fd: fds[0]), dumpPath: nil,
+                                lockScreenHandler: {})
+            // 推动状态机进入 .tiles（低于阈值并超过保持时长）。
+            _ = server.dirtyState.observe(dirtyFraction: 0.01, nowNanos: 1_000_000_000)
+            _ = server.dirtyState.observe(dirtyFraction: 0.01, nowNanos: 2_000_000_000)
+            XCTAssertEqual(server.dirtyState.mode, .tiles, "\(codec) should enter .tiles")
+
+            server.handleCommand(Data([RemoteAction.requestKeyframe.rawValue]))
+            XCTAssertEqual(server.dirtyState.mode, .video, "\(codec) requestKeyframe must exit .tiles")
+            XCTAssertTrue(server.takeKeyframeRequest(), "\(codec) requestKeyframe must arm forceKeyframe")
+        }
+    }
+
+    /// 权限监控改用 DispatchSourceTimer：启动后持有定时器，stop() 时立刻取消并释放。
+    func testPermissionMonitorTimerCancelsOnStop() async throws {
+        let server = try makeServer()
+        XCTAssertNil(server.permissionMonitorTimer)
+        server.startPermissionMonitor()
+        XCTAssertNotNil(server.permissionMonitorTimer)
+        await server.stop()
+        XCTAssertNil(server.permissionMonitorTimer)
+    }
 }

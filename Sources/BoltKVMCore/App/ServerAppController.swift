@@ -34,10 +34,13 @@ final class ServerAppController: NSObject, NSMenuDelegate {
     /// restart or clear the state of the process that replaced them.
     private var expectedExits: Set<Int32> = []
     private var lastStats = ""
-    /// Control-plane client over the helper's UDS socket (T6). The helper only
-    /// listens once T1/T5 wire `--control-socket` into CLI.runServer; until then
-    /// the client retries quietly and the app keeps working off `ingest`.
+    /// Control-plane client over the helper's UDS socket (T6). Once connected,
+    /// `controlPlaneActive` becomes true on the main queue and `handleHelperEvent`
+    /// is the sole source of truth for runtime status updates; `ingest(_:)` is
+    /// only active as a pre-UDS startup/fallback parser while stderr continues
+    /// writing full diagnostics to `BoltKVM.log`.
     private var controlClient: HelperControlClient?
+    private var controlPlaneActive = false
 
     private var settingsController: ServerSettingsController?
     private(set) var statusText = ""
@@ -619,10 +622,11 @@ final class ServerAppController: NSObject, NSMenuDelegate {
         client.onEvent = { [weak self] event in
             self?.handleHelperEvent(event)
         }
-        client.onConnectionChange = { connected in
-            // Silent while the helper ignores --control-socket (pre-T1/T5):
-            // only transitions are logged, so there is no per-second noise.
+        client.onConnectionChange = { [weak self] connected in
             log("app: helper control socket \(connected ? "connected" : "disconnected")")
+            DispatchQueue.main.async { [weak self] in
+                self?.controlPlaneActive = connected
+            }
         }
         client.start()
         controlClient = client
@@ -637,6 +641,7 @@ final class ServerAppController: NSObject, NSMenuDelegate {
         }
         controlClient?.stop()
         controlClient = nil
+        controlPlaneActive = false
         pipe?.fileHandleForReading.readabilityHandler = nil
         pipe = nil
         guard let proc = process else { return }
@@ -705,14 +710,14 @@ final class ServerAppController: NSObject, NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
     }
 
-    /// Typed control-plane events from the helper (T6). Each case mirrors one
-    /// branch of `ingest`, so the menu state is identical whichever path
-    /// delivered it; `ingest` stays as the fallback until the helper actually
-    /// listens on the socket (T1/T5), and as the transport for stderr-only
-    /// information after that.
+    /// Typed control-plane events from the helper (T6). Once the UDS control
+    /// socket connects (`controlPlaneActive == true`), this handler is the
+    /// single source of truth for menu/status updates; `ingest(_:)` yields so
+    /// stderr scraping never races or duplicates UDS state transitions.
     private func handleHelperEvent(_ event: HelperEvent) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.controlPlaneActive = true
             switch event {
             case .listening(let label, let port, _):
                 self.setState(L.t("server.status.listening"),
@@ -765,19 +770,6 @@ final class ServerAppController: NSObject, NSMenuDelegate {
         restartHelper()
     }
 
-    /// T5 wiring point: audio/clipboard toggles do not need a helper restart —
-    /// one command each. The settings panel currently calls
-    /// `restartForSettings()` directly because a port/key change cannot be
-    /// distinguished there; once the IPC path is live the panel can call this
-    /// first and restart only when it returns false.
-    @discardableResult
-    func pushRuntimeSettings() -> Bool {
-        guard let client = controlClient, client.isConnected else { return false }
-        let audio = client.send(.updateAudio(enabled: Prefs.serverAudio))
-        let clipboard = client.send(.updateClipboard(enabled: Prefs.serverClipboard))
-        return audio && clipboard
-    }
-
     /// The helper's "listening on <label>:<port> ..." line carries the interface
     /// and address it actually bound. Showing it in the menu is how the operator
     /// learns which IP to type on the controller — indispensable on a wired LAN,
@@ -789,10 +781,14 @@ final class ServerAppController: NSObject, NSMenuDelegate {
         return L.f("server.status.port", Prefs.serverPort)
     }
 
+    /// Pre-UDS startup & fallback stderr parser. Once `controlPlaneActive` is
+    /// true, UDS events (`handleHelperEvent`) own all runtime status updates;
+    /// stderr lines are still persisted verbatim to `BoltKVM.log` for crash
+    /// and pre-UDS diagnostics.
     private func ingest(_ line: String) {
         guard !line.isEmpty else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
+            guard let self, !self.controlPlaneActive else { return }
             // (remote actions are performed by the server process itself; no relay)
             if line.contains("listening on") {
                 self.setState(L.t("server.status.listening"), detail: self.listeningDetail(for: line))

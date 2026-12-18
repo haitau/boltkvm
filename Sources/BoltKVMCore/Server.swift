@@ -133,104 +133,21 @@ final class Server: NSObject, SCStreamOutput {
     var keyCount = 0
     var scrollCount = 0
     var heartbeatTimer: DispatchSourceTimer?
+    var permissionMonitorTimer: DispatchSourceTimer?
     private var activity: NSObjectProtocol?
     let lockState = NSLock()
     var disconnectedFlag = false
     var startTime = DispatchTime.now().uptimeNanoseconds
 
-    // MARK: T9 hybrid 4:4:4 (dirty-rect tiles + HEVC Low-Latency)
-    //
-    // Only used when `codec == .hybrid444` — every hevc/prores422 session
-    // keeps its pre-T9 code path untouched.
-
-    /// Adaptive dual-mode state machine (T8-calibrated: enter tiles < 15%
-    /// sustained 0.5 s, exit immediately > 30%, lossless refine after 200 ms
-    /// of quiet following lossy output). Env-tunable via
-    /// BOLTKVM_DIRTYRECT_ENTER_PCT / _EXIT_PCT / _HOLD_MS / _REFINE_MS.
-    var dirtyState = DirtyAreaModeStateMachine()
-    /// Persistent scratch for the tile encoder (packs dirty rows before LZ4).
-    /// Owned by the capture queue's tile path; the Lossless Refine encodes on
-    /// its own queue and must not race this scratch, so it carries a second
-    /// instance (`refineEncoder`).
-    let dirtyEncoder = DirtyRectEncoder()
-    /// Scratch for the refine path (refine timer queue only).
-    let refineEncoder = DirtyRectEncoder()
-    /// Counters for the tile path; `bytes`/`sent` deliberately include tile
-    /// traffic so the mbps figure stays honest, tiles get their own lines.
-    var tilesSent = 0
-    var tilesDropped = 0
-    var tilesBytes = 0
-    /// Latest captured frame, retained so the Lossless Refine can re-read its
-    /// pixels ~200 ms later (capture delivers nothing while the picture is
-    /// static). Hybrid sessions pin exactly one extra buffer of SCK's pool.
-    var lastPixelBuffer: CVPixelBuffer?
-    /// Increments per captured frame; the refine send re-checks it so a frame
-    /// that landed while the refine was being encoded cannot be regressed by
-    /// older tile bytes going out after it.
-    var frameGeneration: UInt64 = 0
-    /// True while a Lossless Refine is being encoded/sent; capture frames
-    /// cancel it (stale content must never follow fresh content).
-    var refineInFlight = false
-    var refineTimer: DispatchSourceTimer?
-    var refineTimerQueue: DispatchQueue?
-
-    // MARK: gpu-raw（GPU 脏块裸传）
-    //
-    // Only used when `codec == .gpuRawTile` — hevc/prores/hybrid sessions keep
-    // their exact pre-gpu-raw code paths.
-
-    /// GPU 脏块 differ（Metal compute + 4 槽环形 MTLBuffer）。首帧惰性创建，
-    /// stop() 经 takeGpuRawTeardownState() 置 nil 释放。
-    var gpuRawDiffer: GpuDirtyTileDiffer?
-    /// 首帧 ProRes 锚定完成后为 true；false 时下一帧重新锚定（防黑底花屏）。
-    var gpuRawHasBaseline = false
-    /// gpu-raw 统计（reportLine 的 rawTiles=... 行）；`bytes`/`sent` 照旧把
-    /// 裸块流量算进总账，mbps 才诚实。
-    var rawTilesSent = 0
-    var rawTilesDropped = 0
-    var rawTilesBytes = 0
-    /// 走 ProRes 整帧的帧数（首帧锚定 + overflow/ringBusy 回退）。
-    var gpuRawProResFrames = 0
-    /// gpu-raw 整帧（锚定/回退）投递结果信箱，按 pts.value 索引。
-    /// 2026-12-15 6K 实测：ProRes 被 VT 接受后还会在 `onEncoded` 里被
-    /// sendCap/sendByteCap 拥塞丢弃（会话里 22 帧），只凭 VT 返回值推进基线
-    /// 会让客户端永久缺失整幅、与后续裸块混帧。handleGpuRawFrame 登记信箱
-    /// 并等 `onEncoded` 回报实际入队结果后才决定是否 seed 基线。
-    var gpuRawEncodeBoxes: [Int64: GpuRawEncodeBox] = [:]
+    /// Active video encoding strategy (`PureVideoPipeline`,
+    /// `SCDirtyRectHybridPipeline`, `GpuRawPipeline`, or
+    /// `AutoHybridProResPipeline`). Owns all codec-specific state machines,
+    /// GPU differs, tile encoders, timers, and per-mode counters.
+    let videoPipeline: VideoEncodingPipeline
 
     /// Unicode 提交文本注入器（可替换以便单测钉住 chunk/flags，不影响真实
     /// CGEvent 投递）。默认走 `postUnicodeText`。
     var unicodeTextInjector: ((String, UInt64) -> Void)?
-
-    // MARK: auto-hybrid-prores（GPU diff + LZ4 脏块 + ProRes 422 动态回退，opt-in）
-
-    /// GPU 差分引擎（与 gpu-raw 同实现，但脏块经 LZ4 压缩走 tileFrame）。
-    var autoHybridDiffer: GpuDirtyTileDiffer?
-    /// 是否已有已确认送达的 GPU 基线；false 时下一帧走 ProRes 整帧锚定。
-    var autoHybridHasBaseline = false
-    /// Metal 不可用：整场会话留在 ProRes 帧，避免每帧重试创建 differ。
-    var autoHybridDifferUnavailable = false
-    var autoHybridProResFrames = 0
-    var autoHybridAnchorFrames = 0
-    var autoHybridNoChangeFrames = 0
-    /// 上一次回退原因（P2-3a：reason 变化或距上次该 reason 日志 ≥2s 才打，
-    /// 其余只累加 suppressed；走 tiles 后清 nil 重新武装变化检测）。
-    var autoHybridLastFallbackReason: String?
-    /// P2-3b：逐 reason 回退计数（统计行 autoFallback= 段），夜间长验判断
-    /// 回退震荡是否真实发生。
-    var autoHybridFallbackCounts: [String: Int] = [:]
-    /// P2-3a：每个 reason 上次打回退日志的单调时钟（uptimeNanoseconds）。
-    var autoHybridLastFallbackLogTimes: [String: UInt64] = [:]
-    /// P2-3a：被 2s 限频压掉的回退日志条数。
-    var autoHybridSuppressedFallbackLogs = 0
-    /// P2-3c：软超（仅脏区占比或仅 LZ4 耗时超预算）连续帧计数；连续第 2 帧
-    /// 仍超预算才回退。任一帧无软超走 tiles、或发生回退/锚定时清零。
-    var autoHybridSoftOvershootStreak = 0
-    let autoHybridMaxDirtyPct = AutoHybridPolicy.maxDirtyPct()
-    let autoHybridMaxCompressedBytes = AutoHybridPolicy.maxCompressedBytes()
-    let autoHybridMaxLZ4Micros = AutoHybridPolicy.maxLZ4Micros()
-    /// 统一帧生命周期账本：frameID/baselineID/kind/capturePTS/admission。
-    var frameLedger = FrameLedger()
 
     /// A single tileFrame payload must fit the wire cap; the Lossless Refine
     /// chunker keeps payloads below this (TCPConnection.maxPayload is 16 MB).
@@ -267,23 +184,10 @@ final class Server: NSObject, SCStreamOutput {
          muteLocalOutput: Bool = false, clipboardMaxItemBytes: Int = ClipboardSync.defaultMaxItemBytes,
          clipboardMaxTransferBytes: Int64 = 0,
          lockScreenHandler: @escaping () -> Void = lockScreenImmediate) {
-        self.colorMode = colorMode
+        let pipeline = VideoEncodingPipelineFactory.make(for: codec)
+        self.videoPipeline = pipeline
+        self.colorMode = pipeline.requiresBGRA8StandardColor ? .standard : colorMode
         self.clipboardEnabled = clipboardEnabled
-        // T9: hybrid sessions capture BGRA (the tile path locks the same
-        // buffer the HEVC encoder reads — zero-copy, no pixel-format
-        // conversion). 10-bit wide gamut has no BGRA equivalent, so a hybrid
-        // session is pinned to the 8-bit standard pipeline (10-bit tiles are
-        // a reserved future variant; the renderer carries the interface).
-        // gpu-raw 与 hybrid 同样锁定 8-bit BGRA 标准管线（裸块就是原生
-        // 屏幕像素，无像素格式转换；10-bit 宽色域没有 BGRA 等价物）。
-        if codec.usesTiles || codec.usesGpuRawTiles {
-            self.colorMode = .standard
-        }
-        if codec == .hybridProRes, ProcessInfo.processInfo.environment["BOLTKVM_DIRTYRECT_HOLD_MS"] == nil {
-            var params = DirtyAreaModeStateMachine.Params.fromEnvironment()
-            params.enterHoldNanos = 100_000_000
-            self.dirtyState = DirtyAreaModeStateMachine(params: params)
-        }
         self.muteLocalOutput = muteLocalOutput
         self.clipboardMaxItemBytes = min(max(1, clipboardMaxItemBytes), Int(UInt32.max) - 1024)
         self.clipboardMaxTransferBytes = max(0, clipboardMaxTransferBytes)
@@ -301,10 +205,8 @@ final class Server: NSObject, SCStreamOutput {
         // Injectable so the regression tests can drive the `.command` dispatch
         // with a counting closure and never lock a real screen (A-6).
         self.lockScreen = lockScreenHandler
-        // gpu-raw 与 hybrid 一样 inFlight=1：裸块分片前要排空在途视频帧，
-        // 单许可证让排空只需等一帧。
-        self.inFlight = DispatchSemaphore(value: (codec.usesTiles || codec.usesGpuRawTiles) ? 1 : (codec == .prores422 ? 2 : 4))
-        self.sendByteCap = codec == .gpuRawTile ? 16 << 20 : 8 << 20
+        self.inFlight = DispatchSemaphore(value: pipeline.inFlightBudget)
+        self.sendByteCap = pipeline.sendByteCap
         super.init()
     }
 
@@ -524,7 +426,7 @@ final class Server: NSObject, SCStreamOutput {
         // T9 hybrid: BGRA — the tile path locks the very buffer the HEVC
         // encoder consumes, so the tiles are native screen pixels with no
         // conversion, and the encoder takes BGRA input directly.
-        config.pixelFormat = (codec.usesTiles || codec.usesGpuRawTiles)
+        config.pixelFormat = videoPipeline.requiresBGRA8StandardColor
             ? kCVPixelFormatType_32BGRA
             : (colorMode == .wide
                 ? kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
@@ -532,18 +434,8 @@ final class Server: NSObject, SCStreamOutput {
         if colorMode == .wide {
             config.colorSpaceName = CGColorSpace.displayP3
         }
-        if codec.usesTiles && !codec.usesGpuDiffTiles {
-            let p = dirtyState.params
-            let sub = codec == .hybridProRes ? "ProRes 422" : "HEVC low-latency"
-            log("codec: \(codec == .hybridProRes ? "hybrid-prores" : "hybrid") 4:4:4 (lossless dirty-rect tiles + \(sub); standard 8-bit BGRA); enter <\(String(format: "%.0f", p.enterThreshold * 100))%% hold \(p.enterHoldNanos / 1_000_000)ms, exit >\(String(format: "%.0f", p.exitThreshold * 100))%%, refine quiet \(p.refineQuietNanos / 1_000_000)ms")
-        }
-        if codec.usesGpuDiffTiles {
-            log("codec: auto-hybrid-prores (GPU-diffed 64x64 LZ4 dirty tiles + ProRes 422 fallback; standard 8-bit BGRA); tile budget <=\(autoHybridMaxDirtyPct)%% soft (differ hard cap \(min(100, autoHybridMaxDirtyPct * 2))%%, 2-frame hysteresis) / \(autoHybridMaxCompressedBytes) bytes / \(autoHybridMaxLZ4Micros)us")
-        }
-        if codec.usesGpuRawTiles {
-            log("codec: gpu-raw (GPU-diffed raw 64x64 BGRA tiles + ProRes 422 fallback; standard 8-bit BGRA)")
-        }
-        log("colour: \((codec.usesTiles || codec.usesGpuRawTiles) ? "hybrid BGRA 8-bit" : colorMode == .wide ? "wide gamut (Display P3, 10-bit 4:2:2)" : "standard (BT.709, 8-bit 4:2:0)")")
+        videoPipeline.logStartupBanner(codec: codec)
+        log("colour: \(videoPipeline.requiresBGRA8StandardColor ? "hybrid BGRA 8-bit" : colorMode == .wide ? "wide gamut (Display P3, 10-bit 4:2:2)" : "standard (BT.709, 8-bit 4:2:0)")")
         config.minimumFrameInterval = CMTime(value: 0, timescale: 1)
         config.queueDepth = 8
         // Do not paint the remote cursor into the stream. The client already has
@@ -596,11 +488,7 @@ final class Server: NSObject, SCStreamOutput {
         tracker.start()
         cursorTracker = tracker
         log("cursor: \(CGSCursorSupport.describe())")
-        // T9: capture goes quiet when the picture is static, so the Lossless
-        // Refine (200 ms quiet after lossy output) needs its own clock.
-        if codec.usesTiles && !codec.usesGpuDiffTiles {
-            startRefineTimer()
-        }
+        videoPipeline.start(on: self)
     }
 
     private func dumpFrame(_ pb: CVPixelBuffer) {
@@ -658,15 +546,9 @@ final class Server: NSObject, SCStreamOutput {
         clipboard = nil
         cursorTracker?.stop()
         cursorTracker = nil
-        // T9: kill the refine timer and drop the retained frame first, so no
-        // tick can start a new refine while capture is being torn down.
-        // (Swift's CF bridging releases the strong references automatically.)
-        let hybrid = takeHybridTeardownState()
-        hybrid.timer?.cancel()
-        // gpu-raw（T4）：释放 differ 与 4 槽环形 MTLBuffer 引用（锁外释放）。
-        _ = takeGpuRawTeardownState()
-        // auto-hybrid-prores：释放差分管线与基线状态（锁外释放）。
-        _ = takeAutoHybridTeardownState()
+        // Tear down the active video encoding pipeline (refine timer, retained
+        // pixel buffer, GPU differ/ring buffers, and pending encode boxes).
+        videoPipeline.stop(on: self)
         if let session {
             VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
             VTCompressionSessionInvalidate(session)
@@ -675,6 +557,8 @@ final class Server: NSObject, SCStreamOutput {
         session = nil
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
+        permissionMonitorTimer?.cancel()
+        permissionMonitorTimer = nil
         if let activity {
             ProcessInfo.processInfo.endActivity(activity)
             self.activity = nil
@@ -730,31 +614,12 @@ final class Server: NSObject, SCStreamOutput {
         // `encoded` only counts anchor/fallback frames. Pump it off the
         // capture cadence too, or the rawTiles counters stay invisible
         // until session end (observed 2026-12-15 dual-machine run).
-        let shouldReport = (codec.usesGpuRawTiles
-            || codec.usesGpuDiffTiles
-            || (codec.usesTiles && dirtyState.mode == .tiles)) && captured % 240 == 0
+        let shouldReport = videoPipeline.shouldReportOnCaptureLocked(captured: captured)
         lock.unlock()
         if shouldDump { dumpFrame(pb) }
         if shouldReport { reportLine() }
 
-        // gpu-raw: GPU diff against the acknowledged baseline decides raw
-        // tiles vs ProRes fallback (Server+GpuRaw.swift). Hybrid sessions
-        // branch per frame via the dirty-area state machine. hevc/prores422
-        // sessions reach neither branch, so their capture path is
-        // byte-identical to before.
-        if codec.usesGpuRawTiles {
-            handleGpuRawFrame(pb: pb, pts: pts)
-            return
-        }
-        if codec.usesGpuDiffTiles {
-            handleAutoHybridProResFrame(pb: pb, pts: pts)
-            return
-        }
-        if codec.usesTiles {
-            handleHybridFrame(sampleBuffer, pb: pb, pts: pts)
-            return
-        }
-        encodeWithVideoToolbox(pb: pb, pts: pts)
+        videoPipeline.handleFrame(sampleBuffer, pb: pb, pts: pts, on: self)
     }
 
     /// Shared capture-callback tail: admit the frame into the encoder's

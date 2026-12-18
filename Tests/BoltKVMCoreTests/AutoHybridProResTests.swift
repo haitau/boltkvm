@@ -373,13 +373,14 @@ final class AutoHybridProResTests: XCTestCase {
 
     /// P2-2：一帧脏块被队列上限全部拒绝时，客户端一帧都没收到，
     /// displayUpdates 不得增加（否则 FPS 虚高）。
-    func testSendTileChunksDoesNotInflateFPSWhenAllDropped() {
+    func testSendTileChunksDoesNotInflateFPSWhenAllDropped() throws {
         let server = Server(width: 256, height: 128, codec: .hybridProRes,
                             connection: CollectTransport(), dumpPath: nil)
         server.lock.lock()
         server.queuedBytes = server.sendByteCap
         server.lock.unlock()
-        server.sendTileChunks([(Data(repeating: 0xA5, count: 100), 100)], ptsMicros: 1)
+        let pipe = try XCTUnwrap(server.hybridPipeline)
+        server.sendTileChunks([(Data(repeating: 0xA5, count: 100), 100)], ptsMicros: 1, pipe: pipe)
         server.lock.lock()
         let updates = server.displayUpdates
         let dropped = server.tilesDropped

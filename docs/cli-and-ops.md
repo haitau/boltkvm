@@ -59,7 +59,7 @@
 
 | 键名 | 类型 / 可选值 | 默认值 | 说明 |
 |---|---|---|---|
-| `server.codec` | `prores` / `hevc` / `hybrid` / `hybrid-prores` / `gpu-raw` / `auto-hybrid-prores` | `prores` | 被控端视频编码器（`gpu-raw` 建议仅低动态；`auto-hybrid-prores` 为 opt-in 原型） |
+| `server.codec` | `prores` / `hevc` / `hybrid` / `hybrid-prores` / `gpu-raw` / `auto-hybrid-prores` | `auto-hybrid-prores` | 被控端视频编码器（v0.30.1 起默认 `auto-hybrid-prores`，ADR-0007；`gpu-raw` 建议仅低动态） |
 | `server.audio` | `bool` | `false` | 被控端启用音频采集与转发 |
 | `client.clipboard` | `bool` | `true` | 主控端剪切板同步总开关 |
 | `client.clipboardMaxMB` | `int` | `512` | 非文件剪贴板单次上限（MB） |
