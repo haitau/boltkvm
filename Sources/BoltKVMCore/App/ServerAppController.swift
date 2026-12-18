@@ -506,13 +506,14 @@ final class ServerAppController: NSObject, NSMenuDelegate {
                     "--port", String(port),
                     "--virtual-display", "builtin",
                     "--virtual-display-size", displaySize]
-        // Codec pass-through. "prores" stays flagless (the CLI default — argv
-        // compatible with every pre-hybrid build); every explicitly selected
-        // codec must reach the helper, including the opt-in T9/T-gpu-raw modes
-        // (`server.codec` has no panel picker; UserDefaults is the switch).
-        if codec == "hevc" || codec == "hybrid" || codec == "hybrid-prores" || codec == "gpu-raw" || codec == "auto-hybrid-prores" {
-            args += ["--codec", codec]
-        }
+        // Codec pass-through is unconditional (0.30.1 补充修复): the old
+        // "omit when equal to the CLI default" optimization silently ignored
+        // a stored codec whenever the helper default moved (0.30.1 switched
+        // it to auto-hybrid-prores — a stored "prores" then ran auto-hybrid
+        // with no way to notice). Explicit argv beats default inference;
+        // single-user deploys upgrade both ends together, so the old
+        // pre-hybrid argv-compat concern is obsolete.
+        args += ["--codec", codec]
         if audio { args += ["--audio"] }
         if !clipboard { args += ["--no-clipboard"] }
         if clipboardMaxMB != 512 {

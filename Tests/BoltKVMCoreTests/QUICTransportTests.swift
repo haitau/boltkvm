@@ -950,11 +950,14 @@ final class QUICTransportTests: XCTestCase {
         }
         XCTAssertEqual(Array(base.dropFirst(transportIndex)), ["--transport", "auto"],
                        "--transport 只能与 auto 成对收尾")
-        XCTAssertFalse(base.contains("--codec"), "默认 prores 不需要 codec 旗标")
+        guard let proresCodecIndex = base.firstIndex(of: "--codec") else {
+            return XCTFail("prores 偏好也必须显式透传 --codec（helper 默认已是 auto-hybrid-prores，省略会静默跑错编码器）")
+        }
+        XCTAssertEqual(base[proresCodecIndex + 1], "prores")
         XCTAssertFalse(base.contains("--audio"))
         XCTAssertFalse(base.contains("--no-clipboard"))
 
-        for codec in ["hevc", "hybrid", "hybrid-prores", "gpu-raw"] {
+        for codec in ["hevc", "hybrid", "hybrid-prores", "gpu-raw", "auto-hybrid-prores"] {
             let args = ServerAppController.helperArguments(
                 streamWidth: 3840, streamHeight: 2160, port: 7474,
                 codec: codec, audio: true, clipboard: false,
