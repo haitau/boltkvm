@@ -48,6 +48,7 @@
 - **CI QUIC 回环超时修复（2026-12-10/11，三层递进）**：① `QUICListener` 连接处理器改为 `await engine.adopt(...)` 并在关闭时清理未交付引擎（`d2b5b5d`）；② `adopt` 处理器改等一次性 `AdoptGate` 避免取消滞后（`9b56228`）；③ 根因收口：`NetworkListener` 默认 `newConnectionLimit=1` 放宽至 16（`baca979`）。`ci.yml` 对 runner 高负载偶发超时的用例加 `--skip` 隔离（2026-12-11 用户拍板）：先按「实际失败过的 5 个」逐个隔离，第 8 轮 CI 抖到清单外（testWrongKeyHandshakeRejectedOverQUIC，纯文档提交亦复现），证明逐个点名是打地鼠，改为**按家族隔离**——QUICTransportTests 中全部经 prepareListener/makeAuthenticatedQUICPair 建立真实回环会话的 8 个用例 + helper 真 socket 帧化 1 个。本地 `./scripts/test.sh` 保持全量 344/1/0；确定性 QUIC 逻辑用例（路由/密钥派生/auth gate/归并队列/连接状态机/finish box/合成端点超时）仍在 CI 执行。恢复条件：runner 平稳后移除 skip，或迁 `macos-26-large`/nightly 工作流承载全量。
 
 - **v0.30.0**：三轮审核修复闭环（P1×2+P2×8）+ 双机长验 A 矩阵与夜间三棒全过（[长验报告](../reports/2026-12-16-dual-machine-long-run.md)）；auth 逃生舱移除（持盐部署对 pre-0.17 MAC 无条件拒绝，[ADR-0004](../adr/0004-psk-over-pairing-code.md)）；渲染客户端 `--transport quic` 修复；hybrid 贴片队列上限；auto-hybrid 滞回/分桶统计；冗余清理（[发布记录](../reports/2026-12-18-v0.30.0-release.md)）。
+- **v0.30.1**：auto-hybrid-prores 推为默认编码（Auto 档 / CLI 缺省 / Prefs 缺省三处切换，[ADR-0007](../adr/0007-auto-hybrid-prores-default.md)；[发布记录](../reports/2026-12-18-v0.30.1-release.md)）。
 
 ## 4. 历史记录与已完结计划归档
 
