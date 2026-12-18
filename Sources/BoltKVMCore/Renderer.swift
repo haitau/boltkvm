@@ -809,7 +809,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         enc.endEncoding()
         cmd.present(drawable)
-        cmd.addCompletedHandler { [inFlight, weak self] _ in
+        // Retain the decoded CVPixelBuffer and the CVMetalTexture wrappers until
+        // the GPU has finished sampling them. Without this the local refs die at
+        // the end of draw(): the pixel buffer goes back to VideoToolbox's pool
+        // and can be overwritten while fmain is still reading its planes.
+        cmd.addCompletedHandler { [inFlight, weak self, pb, yRef, cRef] _ in
             if let self {
                 let ms = Double(Int64(Date().timeIntervalSince1970 * 1_000_000) - drawStartedMicros) / 1000
                 self.lock.lock()
@@ -959,6 +963,13 @@ final class Renderer: NSObject, MTKViewDelegate {
         let tiles = tileEntries.flatMap(\.patches)
         let order = Self.hybridPassOrder(captureMicros: pb != nil ? captureMicros : nil,
                                          tileMicros: tiles.isEmpty ? nil : tileMicros)
+        // P1：pb 来自 VideoToolbox 的像素缓冲池，CVMetalTexture 只是包着它
+        // 底层 IOSurface 的病视图。命令提交后若本函数立刻释放 pb/yRef/cRef，
+        // 库可以在 GPU 的 fmain 还在采样色度平面时把缓冲复写——画面会出现
+        // 高饱和洋红/绿色块。所有完成回调都显式捕获这三个引用，GPU 完成后
+        // 才允许释放。
+        var yRef: CVMetalTexture?
+        var cRef: CVMetalTexture?
         // 1. Lossless patches — only when no video frame lands in the same
         // command buffer. Applied on the main thread before the present pass.
         // CPU writes to a .shared/.managed texture race GPU reads of up to
@@ -1006,8 +1017,6 @@ final class Renderer: NSObject, MTKViewDelegate {
                 let fmt = CVPixelBufferGetPixelFormatType(pb)
                 let is10 = fmt == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange || fmt == kCVPixelFormatType_422YpCbCr10BiPlanarFullRange
                 let isFull = fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || fmt == kCVPixelFormatType_422YpCbCr8BiPlanarFullRange || fmt == kCVPixelFormatType_422YpCbCr10BiPlanarFullRange
-                var yRef: CVMetalTexture?
-                var cRef: CVMetalTexture?
                 CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, is10 ? .r16Unorm : .r8Unorm, w, h, 0, &yRef)
                 CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, is10 ? .rg16Unorm : .rg8Unorm, cw, ch, 1, &cRef)
                 if let yTex = yRef.flatMap(CVMetalTextureGetTexture),
@@ -1076,7 +1085,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard let rpd = view.currentRenderPassDescriptor,
               let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
             cmd.present(drawable)
-            cmd.addCompletedHandler { [inFlight, weak self] _ in
+            cmd.addCompletedHandler { [inFlight, weak self, pb, yRef, cRef] _ in
                 inFlight.signal()
                 self?.pumpDeferredRedraw()
                 if pumpPatches { self?.scheduleDraw() }
@@ -1090,7 +1099,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         enc.endEncoding()
         cmd.present(drawable)
-        cmd.addCompletedHandler { [inFlight, weak self] _ in
+        cmd.addCompletedHandler { [inFlight, weak self, pb, yRef, cRef] _ in
             if let self {
                 let ms = Double(Int64(Date().timeIntervalSince1970 * 1_000_000) - drawStartedMicros) / 1000
                 self.lock.lock()
