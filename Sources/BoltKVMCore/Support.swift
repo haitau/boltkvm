@@ -79,6 +79,7 @@ func usage() -> Never {
                      [--virtual-display builtin|external] [--virtual-display-size WxH]
                      [--bind auto|<ipv4>] [--codec prores|hevc|hybrid|hybrid-prores|gpu-raw|auto-hybrid-prores] [--key <psk>|--insecure]
                      [--transport tcp|quic|auto] [--advertise]
+                     #   --codec 默认 auto-hybrid-prores（0.30.1 起，ADR-0007）；prores 为像素完美整帧路径
                      #   --bind auto：bridge* 雷雳优先，无桥回退有线以太网 en*（非 Wi-Fi）
                      #   --transport 默认 tcp（与既有部署逐字节一致）；quic 仅 macOS 26+，
                      #   auto = QUIC 可用且对端广播支持才用，否则回 TCP（双端实测前默认不变）

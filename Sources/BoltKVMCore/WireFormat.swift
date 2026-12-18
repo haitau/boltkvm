@@ -350,8 +350,9 @@ enum VideoCodec: UInt32 {
     /// 脏块，经 LZ4 编码后走现有 `tileFrame`（type 17）线格式；脏区过大/压缩
     /// 字节或耗时超预算/队列吃紧时动态回退 ProRes 422 整帧（与 hybridProRes
     /// 共用客户端混合贴片+ProRes 解码路径）。值 6 为 append-only：旧客户端
-    /// 解不出新 version 会拒收整个 format 包，而该模式只在显式
-    /// `--codec auto-hybrid-prores` 时才协商。
+    /// 解不出新 version 会拒收整个 format 包；0.30.1 起该模式为默认编码
+    /// （ADR-0007），旧客户端须升级双端后使用默认档，或服务端显式
+    /// `--codec prores` 保持旧路径。
     case autoHybridProRes = 6
 
     var usesTiles: Bool { self == .hybrid444 || self == .hybridProRes || self == .autoHybridProRes }

@@ -39,7 +39,7 @@
 --bind <ipv4>                      # 显式指定监听地址（不做回退）
 --transport tcp|quic|auto          # 传输层（默认 tcp；quic 需 macOS 26+；auto 共存监听 TCP+QUIC）
 --advertise                        # 开启 Bonjour 局域网广播（_boltkvm._udp，仅桥/有线链路）
---codec prores|hevc|hybrid|hybrid-prores|gpu-raw|auto-hybrid-prores   # 编码器（默认 prores；hybrid=脏矩形 LZ4 + HEVC 回退；hybrid-prores=回退 ProRes 422；gpu-raw=Metal 裸块直传仅低动态；auto-hybrid-prores=GPU 精确差分 + LZ4 脏块 + ProRes 动态回退，opt-in 原型）
+--codec prores|hevc|hybrid|hybrid-prores|gpu-raw|auto-hybrid-prores   # 编码器（默认 auto-hybrid-prores=GPU 精确差分 + LZ4 脏块 + ProRes 动态回退；prores=像素完美整帧；hybrid=脏矩形 LZ4 + HEVC 回退；hybrid-prores=同脏矩形通路回退 ProRes 422；gpu-raw=Metal 裸块直传仅低动态）
 --audio                            # 开启系统音频采集与转发（48 kHz 双声道，协商 16/24-bit）
 --local-mute                       # 显式静音被控端默认输出（默认不静音）
 --no-clipboard                     # 关闭剪切板同步

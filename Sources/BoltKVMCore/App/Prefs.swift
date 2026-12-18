@@ -189,7 +189,7 @@ enum Prefs {
     }
 
     static var serverCodec: String {
-        get { d.string(forKey: "server.codec") ?? "prores" }
+        get { d.string(forKey: "server.codec") ?? "auto-hybrid-prores" }
         set { d.set(newValue, forKey: "server.codec") }
     }
 

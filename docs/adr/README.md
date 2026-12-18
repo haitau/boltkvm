@@ -10,5 +10,6 @@
 | [0004](0004-psk-over-pairing-code.md) | 用预共享口令而非配对码 | 已接受 |
 | [0005](0005-quic-four-stream-transport.md) | 可选 QUIC 四流传输（macOS 26+，TLS 1.3 单层加密，与 TCP 双栈并存） | 已接受 |
 | [0006](0006-chunked-aead-and-buffer-pool.md) | 硬件 AES-256-GCM 协商与 T12 256 KiB 分片 AEAD + 池化接收缓冲 | 已接受 |
+| [0007](0007-auto-hybrid-prores-default.md) | 默认编码切换为 auto-hybrid-prores（双机长验数据支持） | 已接受（2026-12-18） |
 
 新增 ADR 请沿用 `NNNN-短横线主题.md`，并在上表登记。

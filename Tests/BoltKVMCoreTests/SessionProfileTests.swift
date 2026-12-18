@@ -5,8 +5,8 @@ import XCTest
 final class SessionProfileTests: XCTestCase {
     func testAutoKeepsCurrentDefault() {
         let c = SessionProfileResolver.config(for: .auto)
-        XCTAssertEqual(c.codec, .prores422)
-        XCTAssertEqual(c.codecName, "prores")
+        XCTAssertEqual(c.codec, .autoHybridProRes)
+        XCTAssertEqual(c.codecName, "auto-hybrid-prores")
         XCTAssertEqual(c.quality, "pixel", "Auto 不改变既有 pixel 默认")
     }
 
@@ -77,6 +77,7 @@ final class SessionProfileTests: XCTestCase {
     }
 
     func testDetectProfileFromLegacyPrefs() {
+        XCTAssertEqual(SessionProfileResolver.profile(codec: "auto-hybrid-prores", quality: "pixel"), .auto)
         XCTAssertEqual(SessionProfileResolver.profile(codec: "prores", quality: "pixel"), .auto)
         XCTAssertEqual(SessionProfileResolver.profile(codec: "hybrid-prores", quality: "pixel"), .quality)
         XCTAssertEqual(SessionProfileResolver.profile(codec: "hybrid", quality: "standard"), .latency)
@@ -87,6 +88,7 @@ final class SessionProfileTests: XCTestCase {
     /// 质量菜单直改后重算档位：三档各自的 (codec, quality) 组合都能映射回
     /// 档位 rawValue，供 pickQuality 写入 serverSessionProfile。
     func testProfileAfterQualityChangeMapsRegularCombos() {
+        XCTAssertEqual(SessionProfileResolver.profileAfterQualityChange(codec: "auto-hybrid-prores", quality: "pixel"), "auto")
         XCTAssertEqual(SessionProfileResolver.profileAfterQualityChange(codec: "prores", quality: "pixel"), "auto")
         XCTAssertEqual(SessionProfileResolver.profileAfterQualityChange(codec: "hybrid-prores", quality: "pixel"), "quality")
         XCTAssertEqual(SessionProfileResolver.profileAfterQualityChange(codec: "hybrid", quality: "standard"), "latency")

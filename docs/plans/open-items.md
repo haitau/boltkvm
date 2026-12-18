@@ -9,7 +9,7 @@
 | GUI 客户端防熄屏（T2） | ✅ 已闭环（2026-12-17 实机验收） | `ClientSessionActivityPolicy` 保留 `.userInitiated` / `.latencyCritical`；实机 4 项由用户确认通过（静置自动熄屏、会话不断、唤醒恢复、被控端持续供帧），见 [长验报告](../reports/2026-12-16-dual-machine-long-run.md) A.2.11 |
 | gpu-raw 双机冒烟与拥塞重锚定真触发 | 冒烟已过；夜间窗由 auto-hybrid-prores 替代执行 | A4 双机 tcp 10 分钟过（rawTiles 33947/0 丢、无重锚风暴，[长验报告](../reports/2026-12-16-dual-machine-long-run.md)）；夜间窗以 auto-hybrid-prores 执行（B2）；「拥塞/溢出触发的真机重锚定」因真实桌面动态不足未自然发生，保持开放（低优先——溢出→重锚定已有单测覆盖；触发需高动态窗口或人工干预） |
 | gpu-raw GUI `--render` 窗口级渲染验证 | 未验证 | 测试红线禁止 MTKView/NSWindow，仅离屏纹理逐像素往返 + Metal 编码顺序契约覆盖；需实机 GUI 会话目视确认 `submitRawTiles` 与 ProRes 回退帧同 buffer 排序 |
-| `auto-hybrid-prores` / 统一帧模型 | ✅ 双机验证完成（opt-in）；推默认候选待拍板 | A5 冒烟 + B2 夜间 3h50m 通过：SLO 230/230、p95 14.5ms（较 ProRes 改善约 2×）、tiles 0 丢、滞回防震荡实战有效、账本/统计实战工作（[长验报告](../reports/2026-12-16-dual-machine-long-run.md) §2）。剩余：`--render` 窗口级目视、默认参数调优；推默认属产品决策待用户拍板 |
+| `auto-hybrid-prores` / 统一帧模型 | ✅ 已推为默认（0.30.1，[ADR-0007](../adr/0007-auto-hybrid-prores-default.md)） | A5 冒烟 + B2 夜间 3h50m 通过：SLO 230/230、p95 14.5ms（较 ProRes 改善约 2×）、tiles 0 丢、滞回防震荡实战有效（[长验报告](../reports/2026-12-16-dual-machine-long-run.md) §2）；Auto 档/CLI 缺省/Prefs 缺省三处同步切换，旧存储配置升级不被改写。剩余：`--render` 窗口级目视、默认参数调优 |
 | Unicode committed-text 输入注入 | ✅ 已闭环（2026-12-17 实机） | 用户实机确认一次成字、远端剪贴板不被覆盖（IME 场景随批测覆盖）；同时闭环 2026-10-21 m2 报告遗留缺口 |
 | GUI 编码器/配置收敛 | 已落地 | 被控端面板「会话档位」Auto/Quality/Latency 映射 codec+质量并写回偏好；实验性 codec（hevc/gpu-raw/auto-hybrid-prores）保留 `defaults write` 高级入口 |
 | 剪贴板旧端兼容边界 | 文档已同步 | 内存条目仅发向宣告 Promise 能力的对端，旧 zip/flat 清单路径已删除；双端需 v0.19+ 互传（[user-guide](../user-guide.md) 兼容矩阵）；旧固定盐候选**已彻底移除**（2026-12-18 单人部署决策，逃生舱不再存在，见 [ADR-0004](../adr/0004-psk-over-pairing-code.md)） |

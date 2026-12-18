@@ -1,8 +1,8 @@
 import Foundation
 
 /// 被控端会话档位。把过去只能 `defaults write` 的 codec/quality 组合收敛成
-/// 三个可见选项；Auto 保持项目当前默认（ProRes 422 + 真像素），不悄悄改
-/// 协议默认值。档位只决定传给 helper 的 codec 与虚拟流质量，传输仍由既有
+/// 三个可见选项；Auto 为项目默认（0.30.1 起 auto-hybrid-prores + 真像素，
+/// ADR-0007）。档位只决定传给 helper 的 codec 与虚拟流质量，传输仍由既有
 /// 连接逻辑选择。
 enum SessionProfile: String, CaseIterable, Identifiable, Hashable {
     case auto
@@ -40,7 +40,7 @@ enum SessionProfileResolver {
     static func config(for profile: SessionProfile) -> SessionProfileConfig {
         switch profile {
         case .auto:
-            return SessionProfileConfig(codec: .prores422, codecName: "prores", quality: "pixel")
+            return SessionProfileConfig(codec: .autoHybridProRes, codecName: "auto-hybrid-prores", quality: "pixel")
         case .quality:
             return SessionProfileConfig(codec: .hybridProRes, codecName: "hybrid-prores", quality: "pixel")
         case .latency:
@@ -49,9 +49,11 @@ enum SessionProfileResolver {
     }
 
     /// 从既有偏好反推档位，保证升级后旧配置在面板里显示成它实际所在的档；
-    /// 非常规组合落回 Auto（但不会被自动改写，直到用户主动选档）。
+    /// 旧默认组合（prores+pixel）仍映射 Auto 以保显示连续，重新选档才写入
+    /// 新默认 codec；非常规组合落回 Auto（但不会被自动改写，直到用户主动选档）。
     static func profile(codec: String, quality: String) -> SessionProfile? {
         switch (codec, quality) {
+        case ("auto-hybrid-prores", "pixel"): return .auto
         case ("prores", "pixel"): return .auto
         case ("hybrid-prores", "pixel"): return .quality
         case ("hybrid", "standard"): return .latency

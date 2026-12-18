@@ -218,7 +218,7 @@ public enum CLI {
         let port = UInt16(argInt(args, "--port", 7474))
         let seconds = Double(argInt(args, "--seconds", 0))
         let dump = argValue(args, "--dump", "")
-        let codecName = argValue(args, "--codec", "prores")
+        let codecName = argValue(args, "--codec", "auto-hybrid-prores")
         let codec = parseCodecName(codecName)
         let bindSpec = argValue(args, "--bind", "auto")
         // T10：传输选择。默认 tcp（与既有部署逐字节一致，双端实测完成前
