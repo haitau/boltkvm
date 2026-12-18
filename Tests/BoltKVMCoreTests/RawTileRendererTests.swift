@@ -201,7 +201,7 @@ final class RawTileRendererTests: XCTestCase {
                        "时间戳相等按不旧处理（blit 排在视频 pass 之后）")
         // 平行实现，另一条路的判定不受影响（回归哨兵）。
         XCTAssertEqual(Renderer.hybridPassOrder(captureMicros: 1_000, tileMicros: 2_000),
-                       .videoThenPatches)
+                       .videoThenTileBlit)
         XCTAssertEqual(Renderer.hybridPassOrder(captureMicros: 3_000, tileMicros: 2_000),
                        .videoOnly)
     }
@@ -531,6 +531,128 @@ final class RawTileRendererTests: XCTestCase {
         try commitAndWait(cmd, texture: tex)
         // 只有第一帧落纹理：失败帧零写入、成功帧不受影响。
         try assertTexture(tex, matches: first)
+    }
+
+    // MARK: - LZ4 贴片 GPU blit（2026-12-18 审计 P1）
+
+    private func tilePatch(x: Int, y: Int, width: Int, height: Int, seed: UInt8) -> TilePatch {
+        var bgra = [UInt8](repeating: 0, count: width * height * TileFrameLayout.bytesPerPixel)
+        for yy in 0..<height {
+            for xx in 0..<width {
+                let off = (yy * width + xx) * TileFrameLayout.bytesPerPixel
+                bgra[off + 0] = UInt8((x + xx) & 0xFF) ^ seed
+                bgra[off + 1] = UInt8((y + yy) & 0xFF) &+ seed
+                bgra[off + 2] = UInt8((xx * 3 + yy * 7) & 0xFF) ^ (seed &+ 0x5A)
+                bgra[off + 3] = 0xFF
+            }
+        }
+        return TilePatch(rect: DirtyRect(x: x, y: y, width: width, height: height), bgra: bgra)
+    }
+
+    /// 期望画面：全 0，再按到达顺序把每个合法贴片写进对应矩形。
+    private func expectedPixels(after patches: [TilePatch], width: Int, height: Int) -> [UInt8] {
+        let rowBytes = width * TileFrameLayout.bytesPerPixel
+        var out = [UInt8](repeating: 0, count: rowBytes * height)
+        for p in patches {
+            let r = p.rect
+            guard r.x >= 0, r.y >= 0, r.right <= width, r.bottom <= height,
+                  p.bgra.count == r.area * TileFrameLayout.bytesPerPixel else { continue }
+            for yy in 0..<r.height {
+                let src = yy * p.bytesPerRow
+                let dst = (r.y + yy) * rowBytes + r.x * TileFrameLayout.bytesPerPixel
+                out.replaceSubrange(dst..<(dst + p.bytesPerRow),
+                                    with: p.bgra[src..<(src + p.bytesPerRow)])
+            }
+        }
+        return out
+    }
+
+    /// staging 布局：任意宽度贴片的行跨度与块起点都按 256 字节对齐（blit 的
+    /// sourceBytesPerRow / sourceOffset 约束），越界或长度不符的贴片沿用旧
+    /// replace 路径语义被跳过，且不占 staging。
+    func testTilePatchStagingPlanAlignsRowsAndSkipsInvalidPatches() {
+        let narrow = tilePatch(x: 1, y: 1, width: 5, height: 3, seed: 0x10)   // 20B 行 → 256
+        let wide = tilePatch(x: 13, y: 7, width: 65, height: 2, seed: 0x20)  // 260B 行 → 512
+        let oob = tilePatch(x: 90, y: 90, width: 20, height: 20, seed: 0x30)
+        let short = TilePatch(rect: DirtyRect(x: 0, y: 0, width: 10, height: 10),
+                              bgra: [UInt8](repeating: 0, count: 39))
+        let plan = TilePatchBlitUploader.plan(patches: [narrow, wide, oob, short],
+                                              textureWidth: 100, textureHeight: 100)
+        XCTAssertEqual(plan.placements.map(\.patchIndex), [0, 1])
+        XCTAssertEqual(plan.placements[0].stagingOffset, 0)
+        XCTAssertEqual(plan.placements[0].rowBytes, 256)
+        XCTAssertEqual(plan.placements[0].imageBytes, 256 * 3)
+        XCTAssertEqual(plan.placements[1].stagingOffset, 256 * 3,
+                       "下一贴片的起点必须从对齐后的 imageBytes 之后开始")
+        XCTAssertEqual(plan.placements[1].rowBytes, 512)
+        XCTAssertEqual(plan.placements[1].imageBytes, 512 * 2)
+        XCTAssertEqual(plan.totalBytes, 256 * 3 + 512 * 2)
+        // 恰为 256 倍数的 64 像素整块行不额外膨胀。
+        let aligned = tilePatch(x: 0, y: 0, width: 64, height: 1, seed: 1)
+        let p2 = TilePatchBlitUploader.plan(patches: [aligned], textureWidth: 64, textureHeight: 1)
+        XCTAssertEqual(p2.placements.first?.rowBytes, 256)
+        XCTAssertEqual(p2.totalBytes, 256)
+    }
+
+    /// 真实 Metal 设备上的贴片 blit 往返：任意非对齐宽高矩形逐像素一致、
+    /// 同 command buffer 内多批贴片按编码顺序后者覆盖前者、完成后 staging
+    /// 复用仍正确，且矩形外像素保持不变。
+    func testTilePatchBlitUploaderRoundTripsAndPoolsStaging() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice(),
+                                   "tile patch blit 路径需要真实的 Metal 设备")
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let uploader = TilePatchBlitUploader(device: device)
+        let width = 203, height = 121
+        let tex = try makeBaseTexture(device, width: width, height: height)
+        try zeroTexture(tex)
+
+        let a = tilePatch(x: 1, y: 2, width: 5, height: 3, seed: 0x11)
+        let b = tilePatch(x: 17, y: 9, width: 33, height: 17, seed: 0x22)
+        let c = tilePatch(x: 20, y: 12, width: 80, height: 30, seed: 0x33)   // 与 b 重叠
+        let d = tilePatch(x: 143, y: 41, width: 60, height: 79, seed: 0x44)  // 右缘内侧
+        let e = tilePatch(x: 0, y: 100, width: 203, height: 21, seed: 0x55)  // 下缘贴边
+
+        let cmd1 = try XCTUnwrap(queue.makeCommandBuffer())
+        XCTAssertTrue(uploader.apply(patches: [a, b], to: tex, cmd: cmd1))
+        // 第二批复用同一队列、同一纹理：两批各占一块 staging，blit 按编码
+        // 顺序执行，c 必须覆盖它与 b 的重叠区。
+        XCTAssertTrue(uploader.apply(patches: [c, d, e], to: tex, cmd: cmd1))
+        try commitAndWait(cmd1, texture: tex)
+        let afterFirst = try readBack(tex)
+        XCTAssertEqual(afterFirst, expectedPixels(after: [a, b, c, d, e], width: width, height: height),
+                       "贴片 blit 结果必须与逐像素期望一致")
+
+        // 完成回调已归还 staging：下一批复用池里的 buffer，仍须逐像素正确。
+        let f = tilePatch(x: 50, y: 50, width: 13, height: 7, seed: 0x66)
+        let cmd2 = try XCTUnwrap(queue.makeCommandBuffer())
+        XCTAssertTrue(uploader.apply(patches: [f], to: tex, cmd: cmd2))
+        try commitAndWait(cmd2, texture: tex)
+        let afterSecond = try readBack(tex)
+        XCTAssertEqual(afterSecond, expectedPixels(after: [a, b, c, d, e, f], width: width, height: height))
+    }
+
+    /// staging 分配失败：apply 必须返回 false 且不产生任何写入（调用方据此
+    /// 把整批贴片退回队头重试），同 command buffer 里此前已应用的贴片不受影响。
+    func testTilePatchBlitUploaderFailureWritesNothing() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice(),
+                                   "tile patch blit 路径需要真实的 Metal 设备")
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let uploader = TilePatchBlitUploader(device: device)
+        let width = 128, height = 80
+        let tex = try makeBaseTexture(device, width: width, height: height)
+        try zeroTexture(tex)
+        let first = tilePatch(x: 3, y: 4, width: 21, height: 9, seed: 0x21)
+        let failed = tilePatch(x: 40, y: 20, width: 33, height: 17, seed: 0x77)
+
+        let cmd = try XCTUnwrap(queue.makeCommandBuffer())
+        XCTAssertTrue(uploader.apply(patches: [first], to: tex, cmd: cmd))
+        uploader.testForceStagingFailure = true
+        XCTAssertFalse(uploader.apply(patches: [failed], to: tex, cmd: cmd),
+                       "staging 分配失败必须返回 false（调用方据此 requeue）")
+        uploader.testForceStagingFailure = false
+        try commitAndWait(cmd, texture: tex)
+        XCTAssertEqual(try readBack(tex), expectedPixels(after: [first], width: width, height: height),
+                       "失败批一个字节都不落纹理，已编码的成功批保留")
     }
 
     // MARK: - socketpair helpers（同 SessionPumpTests，避免依赖网络）

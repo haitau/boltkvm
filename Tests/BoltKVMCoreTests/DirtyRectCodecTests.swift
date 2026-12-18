@@ -583,28 +583,27 @@ final class DirtyRectCodecTests: XCTestCase {
 
     // MARK: T6 hybrid render pass order + shared clock offset
 
-    /// 纯函数四分支 + 相等时间戳钉住补丁优先（>=）。
+    /// 纯函数三分支 + 相等时间戳钉住补丁不旧于整帧（>=）：两者走同一个
+    /// command buffer（视频 pass → GPU tile blit → present）。
     func testHybridPassOrderBranches() {
-        // Patch not older than the frame (the common refine case): two-frame
-        // serial — the video pass runs this draw, the patches wait for the
-        // next one (they must not be CPU-replaced under a pass that would
-        // overwrite them).
+        // Patch not older than the frame (the common refine case): ONE command
+        // buffer encodes the video pass and then the tile blit.
         XCTAssertEqual(Renderer.hybridPassOrder(captureMicros: 1_000, tileMicros: 2_000),
-                       .videoThenPatches)
+                       .videoThenTileBlit)
         // Frame strictly newer than the patch (just switched back to the
         // video path): the full-screen pass replaces the stale patches.
         XCTAssertEqual(Renderer.hybridPassOrder(captureMicros: 3_000, tileMicros: 2_000),
                        .videoOnly)
         // Patches only (no video frame this draw).
         XCTAssertEqual(Renderer.hybridPassOrder(captureMicros: nil, tileMicros: 2_000),
-                       .patchesOnly)
+                       .tileBlitOnly)
         // Video only (no patches this draw).
         XCTAssertEqual(Renderer.hybridPassOrder(captureMicros: 1_000, tileMicros: nil),
                        .videoOnly)
         // Equal timestamps count the patch as "not older" (>=): it must not
-        // be applied under the frame's full-screen pass.
+        // be dropped as stale; the blit is encoded after the video pass.
         XCTAssertEqual(Renderer.hybridPassOrder(captureMicros: 5_000, tileMicros: 5_000),
-                       .videoThenPatches)
+                       .videoThenTileBlit)
     }
 
     func testApplyClockOffsetPureFunction() {

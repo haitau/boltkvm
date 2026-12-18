@@ -32,7 +32,7 @@ struct DirtyRect: Equatable, Hashable {
         return DirtyRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
     }
 
-    /// 外扩到 8×8 网格（压缩器与客户端 replace(region:) 都喜欢 8 对齐的行；
+    /// 外扩到 8×8 网格（压缩器与 GPU 贴片 blit 都喜欢 8 对齐的行；
     /// 只会多加未变像素，不丢像素），调用方需再 clamp 防出界。
     func aligned8() -> DirtyRect {
         let x0 = (x / 8) * 8, y0 = (y / 8) * 8
