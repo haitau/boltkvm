@@ -140,6 +140,39 @@ final class HybridReanchorChainTests: XCTestCase {
 
     // MARK: - 全链
 
+    /// 丢帧重锚定不只看 HEVC：hybrid* / auto-hybrid-prores / gpu-raw 的整帧是
+    /// 持久 baseTexture 的锚点，解码队列满或 VT 失败丢掉它后，后续贴片会叠在
+    /// 过期底图上且服务端基线已推进，必须限速请求整帧重锚定。纯 ProRes 帧独立，
+    /// 丢帧不得触发 requestKeyframe。
+    func testDecodeFailureRequestsKeyframeForPersistentBaseCodecs() throws {
+        let cases: [(VideoCodec, Bool)] = [
+            (.autoHybridProRes, true),
+            (.hybridProRes, true),
+            (.gpuRawTile, true),
+            (.prores422, false),
+        ]
+        for (codec, expectsRequest) in cases {
+            let decoder = VideoDecoder()
+            try decoder.configure(StreamFormat(width: 256, height: 128,
+                                               codec: codec, parameterSets: []))
+            var requests = 0
+            decoder.onRequestKeyframe = { requests += 1 }
+            // handleDecoded(status != noErr, imageBuffer: nil) 就是 VT 失败/丢帧
+            // 回调路径（与解码队列满走同一个 noteFrameLost 门）。
+            decoder.handleDecoded(status: -1, flags: VTDecodeInfoFlags(),
+                                  imageBuffer: nil,
+                                  pts: CMTime(value: 1_000, timescale: 1_000_000))
+            XCTAssertEqual(requests, expectsRequest ? 1 : 0,
+                           "\(codec) 丢整帧后 requestKeyframe 次数不对")
+            // 300 ms 限流窗口内再丢一帧不得重复请求。
+            decoder.handleDecoded(status: -1, flags: VTDecodeInfoFlags(),
+                                  imageBuffer: nil,
+                                  pts: CMTime(value: 2_000, timescale: 1_000_000))
+            XCTAssertEqual(requests, expectsRequest ? 1 : 0,
+                           "\(codec) 丢帧重锚定必须受 300 ms 限流")
+        }
+    }
+
     func testTileOverflowReanchorsToVideoFrameAndReentersTiles() throws {
         let stub = CollectTransport()
         let server = Server(width: 256, height: 128, codec: .hybridProRes,

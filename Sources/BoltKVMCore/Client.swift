@@ -64,9 +64,13 @@ final class VideoDecoder {
     var firstPacketAt: UInt64 = 0
     var lastDecodedAt: UInt64 = 0
     private var loggedPixelFormat = false
-    /// HEVC only: ProRes frames are independent, so a dropped frame costs
-    /// nothing, while a lost HEVC P frame breaks the reference chain until the
-    /// next IDR (~1 s at a 60-frame keyframe interval).
+    /// True when a lost frame needs a server-side re-anchor:
+    ///  - HEVC: a lost P frame breaks the reference chain until the next IDR;
+    ///  - hybrid/gpu-raw (ProRes sub-codec): the whole frame is the persistent
+    ///    `baseTexture` anchor. Dropping it lets later lossless patches land
+    ///    on a stale base — the server's differ baseline has already advanced,
+    ///    so only a fresh full frame can repair it.
+    /// A plain ProRes frame is independent, so dropping one costs nothing.
     private var needsKeyframes = false
     private var keyframeRequests = KeyframeRequestPolicy()
     /// T9: true once a format packet negotiated `VideoCodec.hybrid444`. Until
@@ -133,6 +137,8 @@ final class VideoDecoder {
         }
         lock.lock()
         needsKeyframes = f.codec.videoSubCodecIsHEVC
+            || f.codec.usesTiles
+            || f.codec.usesGpuRawTiles
         keyframeRequests = KeyframeRequestPolicy()
         lock.unlock()
         var fmt: CMFormatDescription?
@@ -367,8 +373,7 @@ final class VideoDecoder {
     }
 
     /// gpu-raw 裸块队列溢出：Renderer 丢弃最旧帧会造成缺块，必须请求服务端
-    /// 整帧重锚定。gpu-raw 的子编码是 ProRes，`needsKeyframes == false` 不适用
-    /// 丢帧门控，所以这里显式绕过该标志，只保留同一时间间隔限速。
+    /// 整帧重锚定。显式传入 true，与整帧丢失共用同一个 300 ms 限速器。
     func noteRawTileOverflow(now: UInt64 = DispatchTime.now().uptimeNanoseconds) {
         lock.lock()
         let allowed = keyframeRequests.shouldRequest(now: now, needsKeyframes: true)
