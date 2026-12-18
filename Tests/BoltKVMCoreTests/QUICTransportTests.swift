@@ -3,6 +3,7 @@ import XCTest
 import CryptoKit
 import Darwin
 import Network
+import Security
 
 /// T10 QUIC 多流传输与本机回环验证。
 ///
@@ -1631,5 +1632,16 @@ final class QUICTransportTests: XCTestCase {
         try await Task.sleep(nanoseconds: 30_000_000)
         engine.close()
         await blockedBulk.value
+    }
+
+    /// P0 回归：macOS 的 SecPKCS12Import 默认把临时 QUIC 自签身份写进登录
+    /// 钥匙串（证书+私钥），每次调用新增一份且永不清理。2026-12-18 排查发现
+    /// 登录钥匙串里 725 张 boltkvm-quic 测试证书（其中当次测试产生 18 张），
+    /// 污染链评估的候选池。kSecImportToMemoryOnly 必须保留。
+    func testQUICIdentityImportStaysInProcessMemoryOnly() throws {
+        let options = quicIdentityImportOptions(passphrase: "x")
+        XCTAssertEqual(options[kSecImportExportPassphrase as String] as? String, "x")
+        XCTAssertEqual(options[kSecImportToMemoryOnly as String] as? Bool, true,
+                       "SecPKCS12Import must not write certificates/keys into login.keychain-db")
     }
 }

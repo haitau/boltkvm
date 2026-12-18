@@ -150,13 +150,30 @@ private final class QUICIdentityCache: @unchecked Sendable {
     }
 }
 
-/// 运行时自签证书（openssl → 临时 PKCS#12 → SecPKCS12Import），用完即删，
-/// 不落盘不入库。TLS 1.3 只管链路加密；机器身份由其上的应用层 PSK 握手仲裁。
+/// 运行时自签证书（openssl → 临时 PKCS#12 → SecPKCS12Import），临时文件用完
+/// 即删；导入必须是**仅进程内存**（见 quicIdentityImportOptions）。TLS 1.3 只
+/// 管链路加密；机器身份由其上的应用层 PSK 握手仲裁。
 /// 失败返回 nil，调用方降级（auto 回 TCP，quic 报错退出）。
 func makeQUICIdentity() -> sec_identity_t? {
     QUICIdentityCache.shared.getOrCreate {
         makeFreshQUICIdentity()
     }
+}
+
+/// SecPKCS12Import 的选项。
+///
+/// macOS 上 SecPKCS12Import 的默认行为是把导入的证书**和私钥写进默认（登录）
+/// 钥匙串**，且没有对应清理：每次建 QUIC 身份都会多一张 `boltkvm-quic` 证书。
+/// 每个测试进程 / 每次 QUIC 会话各来一张 → 登录钥匙串里积累了 700+ 张过期
+/// 测试证书，链评估的候选池被它们污染（2026-12-18 排查 22.7 万次失败时发现）。
+/// macOS 15+ 的 kSecImportToMemoryOnly 让导入结果只留在进程内存；本项目最低
+/// 部署目标就是 macOS 15，所以无条件设置。P0 回归见
+/// `QUICTransportTests.testQUICIdentityImportStaysInProcessMemoryOnly`。
+func quicIdentityImportOptions(passphrase: String) -> [String: Any] {
+    [
+        kSecImportExportPassphrase as String: passphrase,
+        kSecImportToMemoryOnly as String: true,
+    ]
 }
 
 private func makeFreshQUICIdentity() -> sec_identity_t? {
@@ -202,7 +219,7 @@ private func makeFreshQUICIdentity() -> sec_identity_t? {
     guard !data.isEmpty else { return nil }
     var items: CFArray?
     let status = SecPKCS12Import(data as CFData,
-                                 [kSecImportExportPassphrase as String: pass] as CFDictionary, &items)
+                                 quicIdentityImportOptions(passphrase: pass) as CFDictionary, &items)
     guard status == errSecSuccess,
           let identity = (items as? [[String: Any]])?.first?[kSecImportItemIdentity as String] as! SecIdentity? else {
         log("quic: SecPKCS12Import failed (\(status))")
