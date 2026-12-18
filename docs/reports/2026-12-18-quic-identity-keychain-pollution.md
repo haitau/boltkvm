@@ -11,13 +11,14 @@
 - 12-18 的 18 张 notBefore 为 12:44:29–12:46:36 UTC = 20:44:29–20:46:36 CST，**与本会话当天修 CI 时敏测试、重复跑 `./scripts/test.sh` 的时间逐秒对得上**，是这些测试运行造成的。
 - 私钥同样残留：登录钥匙串共 781 个 key item，其中 **732 个 label=`Imported Private Key`**（PKCS#12 导入的默认标签）。
 - SDK 头文件 `Security/SecImportExport.h` 注释明确：「The normal behavior of this function is to import items into process memory on iOS, and into the default keychain on macOS」；macOS 15+ 可用 `kSecImportToMemoryOnly` 跳过钥匙串。
-- 用户排查时已删除大量过期证书（22:09 725 张 → 22:11 370 张 → 22:13 18 张，probe 归零）。**删除证书后 732 个 `Imported Private Key` 私钥仍在**（证书删了、key 没删）。截至报告时点剩 18 张 `boltkvm-quic` 证书（即 12-18 当天的 18 张）。
+- 22:09–22:13 之间证书数在并行下降（725 → 370 → 18，probe 归零）：不是本会话删的（应为用户排查时的清理）。**删除证书后 732 个 `Imported Private Key` 私钥仍在**（证书删了、key 没删）。此时本地剩 18 张 `boltkvm-quic` 证书（即 12-18 当天的 18 张）。
+- mini（`ssh mini` 实测 22:15）：`boltkvm-quic` 46 张（Dec 8–18）、`probe` 0，总证书 71 张；另 47 个 `Imported Private Key` 私钥、总 key item 92 个。**mini 同样被污染**。
 
 ## 2. 修复
 
 - `Sources/BoltKVMCore/Transport.swift`：新增 `quicIdentityImportOptions(passphrase:)`，在 `SecPKCS12Import` 选项中加 `kSecImportToMemoryOnly = true`（项目最低部署目标 macOS 15，无需可用性门控）。导入结果只留进程内存，不再写登录钥匙串。修正注释。
 - `Tests/BoltKVMCoreTests/QUICTransportTests.swift`：新增 `testQUICIdentityImportStaysInProcessMemoryOnly`，钉住该选项存在，防止回退。
-- 未删除任何钥匙串项目（用户的清理在并行进行）。
+- 修复提交（`3285aef`）时未删除任何钥匙串项目；清理在随后单独执行，见 §4。
 
 ## 3. 验证【事实】
 
@@ -28,11 +29,16 @@
 | 修复后跑 `testQUICListenerSkipsClosedEngineInReadyQueue`（真实 QUIC 回环、会调 `makeQUICIdentity`） | 通过；登录钥匙串 boltkvm-quic 证书数不变、最新 notBefore 仍是 12:46:36 UTC（没有新增） |
 | 修复后全量测试前后 | boltkvm-quic 证书数 18 → 18（不再新增） |
 
-## 4. 仍待处理（需用户确认后再动钥匙串）
+## 4. 清理执行与验证（2026-12-18 22:15–22:22，仅登录钥匙串）
 
-- 剩余 18 张 `boltkvm-quic` 证书（12-18 20:44–20:46 我跑测试产生的）及其私钥可用 `security delete-identity -Z <SHA-1>` 一并删除。
-- 已删证书对应的 732 个 `Imported Private Key` 私钥是孤儿私钥，`security delete-identity` 已无法按证书匹配；需要按 label 枚举后用 `SecItemDelete` 清掉（先确认没有非本项目导入的 `Imported Private Key`）。
-- 用户自验「过期 vs 签名真坏」的分类：本报告未做签名有效性分类；只确认 725 张里 707 张 created Dec 7–16、已过期，18 张 created Dec 18、未到期（不表示签名正确）。
+**只操作 `~/Library/Keychains/login.keychain-db`，从未指向 `/Library/Keychains/System.keychain`。** 删的都是测试身份/孤儿私钥，未动 Apple 根/中间证书与用户证书。
+
+- 本地：18 张 `boltkvm-quic` 证书用 `security delete-identity -Z <SHA-1>` 删除（连匹配的私钥）；随后剩余 714 个 label=`Imported Private Key` 的孤儿私钥用 `SecItemDelete` 按 label 删除（其中 713 个对应此前已删的 707 张 boltkvm-quic + 6 张 probe 证书，另有 1 个同 label 孤儿无法逐一对应，一并删除）。
+- mini：46 张 `boltkvm-quic` 证书用 `security delete-identity -Z <SHA-1>` 删除，随后剩余 1 个 `Imported Private Key` 孤儿私钥按 label 删除。
+- 清理后：两端 login 证书各 25 张（无 `boltkvm-quic`/`probe`）；本地 `security find-identity -v -p codesigning` 仍为 `BoltKVM Local` valid 1/1，`/Applications/BoltKVM.app` codesign --verify 通过（Authority: BoltKVM Local）；本地 login key 49 个（43 `<key>` + 2 systemdefault + 2 kerberos + BoltKVM Local 私钥），mini 45 个；两端未新增/删系统钥匙串，`security list-keychains` 仍为 login + System。
+- **未动**：login 钥匙串里另外的 25 张证书（Apple 证书/根）原样保留；`BoltKVM Local` 签名身份及其私钥未删（身份与 `codesign --verify` 均正常）。
+
+仍待做：用户自验「过期 vs 签名真坏」的分类。本报告未做签名有效性分类，只确认 725 张里 707 张 created Dec 7–16、已过期，18 张 created Dec 18、未到期（不表示签名正确）。
 
 ## 5. 教训
 
