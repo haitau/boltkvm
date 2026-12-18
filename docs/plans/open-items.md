@@ -7,7 +7,7 @@
 | 事项 | 当前状态 | 说明与触发条件 |
 |---|---|---|
 | GUI 客户端防熄屏（T2） | ✅ 已闭环（2026-12-17 实机验收） | `ClientSessionActivityPolicy` 保留 `.userInitiated` / `.latencyCritical`；实机 4 项由用户确认通过（静置自动熄屏、会话不断、唤醒恢复、被控端持续供帧），见 [长验报告](../reports/2026-12-16-dual-machine-long-run.md) A.2.11 |
-| 默认编码洋红块/行切半修复（2026-12-18 审计） | 代码已修，真机待验 | 三处 P1：TilePatch 改 GPU staging+blit（消除 CPU/GPU 在途纹理竞态）、completion 前强持有 CVPixelBuffer/CVMetalTexture、持久纹理编码丢整帧走 300 ms 限流重锚定；无头 450/0/1 全绿；真机 auto-hybrid-prores 高频终端/6K 压测与现场日志仍待，见 [报告](../reports/2026-12-18-render-tile-race-fixes.md) |
+| 默认编码洋红块/行切半修复（2026-12-18 审计） | 部分真机验证（2026-12-18 夜）；目视仍待 | 三处 P1：TilePatch 改 GPU staging+blit、completion 前强持有 CVPixelBuffer/CVMetalTexture、持久纹理编码丢整帧走 300 ms 限流重锚定；无头全绿。2026-12-18 夜 0.30.1(474) 部署 mini 后：6K auto-hybrid-prores 300 s 动态 pattern（384px 移动方块）60fps、tiles 18036 applied、0 drop、`MTL_DEBUG_LAYER=1` 无 validation error，`stats.win` 60 s encLat p50 8.52/p95 11.83 ms；**屏幕锁定无法目视确认洋红块/行切半，高频终端未做**，见 [夜间报告](../reports/2026-12-18-night-rolling-stats-and-rendering-validation.md) 与 [原报告](../reports/2026-12-18-render-tile-race-fixes.md) |
 | gpu-raw 双机冒烟与拥塞重锚定真触发 | 冒烟已过；夜间窗由 auto-hybrid-prores 替代执行 | A4 双机 tcp 10 分钟过（rawTiles 33947/0 丢、无重锚风暴，[长验报告](../reports/2026-12-16-dual-machine-long-run.md)）；夜间窗以 auto-hybrid-prores 执行（B2）；「拥塞/溢出触发的真机重锚定」因真实桌面动态不足未自然发生，保持开放（低优先——溢出→重锚定已有单测覆盖；触发需高动态窗口或人工干预） |
 | gpu-raw GUI `--render` 窗口级渲染验证 | 未验证 | 测试红线禁止 MTKView/NSWindow，仅离屏纹理逐像素往返 + Metal 编码顺序契约覆盖；需实机 GUI 会话目视确认 `submitRawTiles` 与 ProRes 回退帧同 buffer 排序 |
 | `auto-hybrid-prores` / 统一帧模型 | ✅ 已推为默认（0.30.1，[ADR-0007](../adr/0007-auto-hybrid-prores-default.md)） | A5 冒烟 + B2 夜间 3h50m 通过：SLO 230/230、p95 14.5ms（较 ProRes 改善约 2×）、tiles 0 丢、滞回防震荡实战有效（[长验报告](../reports/2026-12-16-dual-machine-long-run.md) §2）；Auto 档/CLI 缺省/Prefs 缺省三处同步切换，旧存储配置升级不被改写。剩余：`--render` 窗口级目视、默认参数调优 |
@@ -64,6 +64,7 @@
 - **v0.30.0**：三轮审核修复闭环（P1×2+P2×8）+ 双机长验 A 矩阵与夜间三棒全过（[长验报告](../reports/2026-12-16-dual-machine-long-run.md)）；auth 逃生舱移除（持盐部署对 pre-0.17 MAC 无条件拒绝，[ADR-0004](../adr/0004-psk-over-pairing-code.md)）；渲染客户端 `--transport quic` 修复；hybrid 贴片队列上限；auto-hybrid 滞回/分桶统计；冗余清理（[发布记录](../reports/2026-12-18-v0.30.0-release.md)）。
 - **v0.30.1**：auto-hybrid-prores 推为默认编码（Auto 档 / CLI 缺省 / Prefs 缺省三处切换，[ADR-0007](../adr/0007-auto-hybrid-prores-default.md)；[发布记录](../reports/2026-12-18-v0.30.1-release.md)）。
 - **CI 时敏用例修复（2026-12-18）**：v0.30.1 后 CI 三连败（SessionPump 窗计数 3/3、QUIC stale-cleanup 交付 2/3、HelperIPC 重连事件 1/3）均为测试侧墙钟/时序假设，非产品回归；改为注入窗口时钟、放宽等待预算、等待 helper 侧接受连接，不新增 `--skip`，详见 [报告](../reports/2026-12-18-ci-flake-fixes.md)。
+- **服务端滚动窗口统计（2026-12-18 夜，`220f268`）**：2 s 定时 `reportLine`，新增 `stats.win win=2s/60s`（encLat p50/p95/p99、queue、inFlight、qwait/send、dropped）与 `BOLTKVM_STATS_JSONL` 两行/报告；旧累计 `stats captured=` 保留。client 侧 60 s decode/render.win 仍在，跨进程逐帧串联未做。真机 120 s 静态 + 300 s 动态 pattern 已验（60fps、SLO 5/5、无 validation error），详见 [夜间报告](../reports/2026-12-18-night-rolling-stats-and-rendering-validation.md)。QUIC / sendByteCap / hybrid encLat A/B 仍待。
 
 ## 4. 历史记录与已完结计划归档
 
