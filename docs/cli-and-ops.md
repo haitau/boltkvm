@@ -65,6 +65,20 @@
 | `client.clipboardMaxMB` | `int` | `512` | 非文件剪贴板单次上限（MB） |
 | `client.clipboardMaxGB` | `int` | `0` | 文件剪贴板额外上限（GB，`0` 表示按可用磁盘 − 20 GB 收紧） |
 
+## 服务端滚动窗口统计（2026-12-18 起）
+
+`Server.start()` 起每 2 秒用 `DispatchSourceTimer`（挂在 `sendQueue`）调用 `reportLine()`，空闲屏幕也会打点——不再依赖「每 120 帧 / 每 240 捕捉帧」的旧节奏。日志里三种行并存：
+
+- `stats captured=...`：**会话累计**口径（老解析脚本继续可用；`fps`/`encLat` 是自会话开始的平均值，看近期状态时不要用它）。
+- `stats.win win=2s span=<实际跨度>s fps=... mbps=... encLat p50=... p95=... p99=... max=... n=... queue=<待发帧数> inFlight=<在途>/<预算> qwait p50=... p95=... n=... send p50=... p95=... n=... dropped=...`
+- `stats.win win=60s ...`：同一时刻的 60 秒滚动窗口（窗口不足 60 秒时 `span` 为实际跨度）。
+
+字段含义：`encLat` = 采集 `feedTimes` 到编码回调/贴片决策的耗时（ms，nearest-rank 分位数，样本保留 60 秒）；`queue` = `sendQueue` 里已准入但尚未发完的帧数（`pending`）；`inFlight` = 已持有编码许可的帧数 / inFlight 预算（`InFlightGate`）；`qwait` = 入队到 `sendQueue` 真正开始执行的等待；`send` = `connection.send(header:payload:)` 的调用耗时。`encLat` 样本由整帧、hybrid、gpu-raw、auto-hybrid 四条路径统一写入 `recordEncodeLatencyLocked`。控制面 `onStats` 改为最近窗口的 fps/mbps 与窗内 encLat 均值（冷启动仍为 0）。
+
+JSONL（给 soak 脚本）：启动被控端/helper 前设 `BOLTKVM_STATS_JSONL=/path/stats.jsonl`，每次 `reportLine` 追加**两行**（`win_s: 2` 与 `win_s: 60`），字段含 `t, win_s, span_s, captured, encoded, sent, dropped, keyframes, bytes, display_updates, fps, mbps, enc_n, enc_p50_ms, enc_p95_ms, enc_p99_ms, enc_avg_ms, enc_max_ms, queue_depth, queue_bytes, in_flight, in_flight_budget, send_cap, qwait_n, qwait_p50_ms, qwait_p95_ms, send_n, send_p50_ms, send_p95_ms, audio_packets, audio_bytes`。例：`jq -c 'select(.win_s==60)' stats.jsonl | tail -5`。
+
+客户端侧仍是既有的 60 秒窗口行：`decode ... decodeLatency p50/p95`（recv→decode）、`render.win ... p50/p95 ... gpu p50/p95`（呈现/GPU）、`loop.win`。**尚未做**跨进程逐帧串联（服务端 encLat 与客户端 decode/present 是各自独立样本），也暂未把传输层内部的「等待对端读」单独拆出来——`send` 只覆盖 `connection.send` 调用本身。
+
 ## 构建、部署与长跑辅助脚本
 
 ```bash

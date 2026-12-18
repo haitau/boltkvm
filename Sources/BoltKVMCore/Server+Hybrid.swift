@@ -110,11 +110,14 @@ extension Server {
             lock.unlock()
             let header = PacketHeader(type: .tileFrame, flags: 0, ptsMicros: ptsMicros,
                                       payloadLength: UInt32(length))
-            sendQueue.async { [weak self] in
+            enqueueSend { [weak self] in
                 guard let self else { return }
+                let sendStarted = DispatchTime.now().uptimeNanoseconds
                 do {
                     try self.connection.send(header: header, payload: chunk.payload)
+                    let sentAt = DispatchTime.now().uptimeNanoseconds
                     self.lock.lock()
+                    self.recordSendDurationLocked(ms: Double(sentAt - sendStarted) / 1e6, at: sentAt)
                     self.sent += 1
                     pipe.tilesSent += 1
                     pipe.tilesBytes += length
@@ -239,8 +242,8 @@ extension Server {
         var micros = Int64(Date().timeIntervalSince1970 * 1_000_000)
         lock.lock()
         if let feed = feedTimes.removeValue(forKey: Int64(pts.value)) {
-            latencySum += Double(DispatchTime.now().uptimeNanoseconds - feed.host) / 1e6
-            latencyCount += 1
+            let t = DispatchTime.now().uptimeNanoseconds
+            recordEncodeLatencyLocked(ms: Double(t - feed.host) / 1e6, at: t)
             micros = feed.wall
         }
         // Belt-and-braces: a session that is not hybrid444 must never emit

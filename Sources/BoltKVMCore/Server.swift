@@ -93,7 +93,7 @@ final class Server: NSObject, SCStreamOutput {
     var forceKeyframe = false
     let lock = NSLock()
 
-    var inFlight: DispatchSemaphore
+    var inFlight: InFlightGate
     struct FeedStamp { let host: UInt64; let wall: Int64 }
     var feedTimes: [Int64: FeedStamp] = [:]
 
@@ -109,6 +109,19 @@ final class Server: NSObject, SCStreamOutput {
     var keyframes = 0
     var latencySum: Double = 0
     var latencyCount = 0
+    /// Rolling-window samples (timestamped monotonic nanoseconds). Capped so a
+    /// long session cannot grow them without bound.
+    var encodeLatencySamples: [LatencySample] = []
+    var sendQueueWaitSamples: [LatencySample] = []
+    var sendDurationSamples: [LatencySample] = []
+    /// Serialises reportLine() (timer + old cadence call sites + session-end
+    /// report) because it mutates the rolling-window history.
+    let reportLock = NSLock()
+    var statsWindows = ServerStatsWindows()
+    var statsTimer: DispatchSourceTimer?
+    /// When set (env `BOLTKVM_STATS_JSONL=<path>`), reportLine appends one JSON
+    /// object per window per tick for soak scripts.
+    var statsJSONPath: String?
     var pending = 0
     var formatKey: String?
     var closed = false
@@ -205,8 +218,10 @@ final class Server: NSObject, SCStreamOutput {
         // Injectable so the regression tests can drive the `.command` dispatch
         // with a counting closure and never lock a real screen (A-6).
         self.lockScreen = lockScreenHandler
-        self.inFlight = DispatchSemaphore(value: pipeline.inFlightBudget)
+        self.inFlight = InFlightGate(value: pipeline.inFlightBudget)
         self.sendByteCap = pipeline.sendByteCap
+        let statsPath = ProcessInfo.processInfo.environment["BOLTKVM_STATS_JSONL"]
+        self.statsJSONPath = (statsPath?.isEmpty == false) ? statsPath : nil
         super.init()
     }
 
@@ -464,6 +479,7 @@ final class Server: NSObject, SCStreamOutput {
         self.stream = stream
         startTime = DispatchTime.now().uptimeNanoseconds
         log("capture started; waiting for frames")
+        startStatsTimer()
         // Do not pause the controlled Mac's Now Playing app here. The server
         // may be started with --audio while the controller has not selected
         // audio for this host; pausing on capture start would then stop the
@@ -559,6 +575,8 @@ final class Server: NSObject, SCStreamOutput {
         heartbeatTimer = nil
         permissionMonitorTimer?.cancel()
         permissionMonitorTimer = nil
+        statsTimer?.cancel()
+        statsTimer = nil
         if let activity {
             ProcessInfo.processInfo.endActivity(activity)
             self.activity = nil
@@ -609,15 +627,8 @@ final class Server: NSObject, SCStreamOutput {
         }
         let shouldDump = dumpPath != nil && !dumped && captured == 30
         if shouldDump { dumped = true }
-        // gpu-raw: the periodic stats line rides the ProRes encode callback
-        // (`encoded % 120`), which a quiet gpu-raw session barely reaches —
-        // `encoded` only counts anchor/fallback frames. Pump it off the
-        // capture cadence too, or the rawTiles counters stay invisible
-        // until session end (observed 2026-12-15 dual-machine run).
-        let shouldReport = videoPipeline.shouldReportOnCaptureLocked(captured: captured)
         lock.unlock()
         if shouldDump { dumpFrame(pb) }
-        if shouldReport { reportLine() }
 
         videoPipeline.handleFrame(sampleBuffer, pb: pb, pts: pts, on: self)
     }

@@ -115,7 +115,7 @@ extension Server {
             // started as hybrid in the first place.
             let f = StreamFormat(width: captureWidth, height: captureHeight, codec: codec,
                               parameterSets: sets, color: colorMode)
-            sendQueue.async { [weak self] in
+            enqueueSend { [weak self] in
                 guard let self else { return }
                 do {
                     try self.connection.send(packet(type: .format, payload: f.encode()))
@@ -129,8 +129,7 @@ extension Server {
         if dataOK {
             var micros = Int64(Date().timeIntervalSince1970 * 1_000_000)
             if let feed = feedTimes.removeValue(forKey: Int64(pts.value)) {
-                latencySum += Double(now - feed.host) / 1e6
-                latencyCount += 1
+                recordEncodeLatencyLocked(ms: Double(now - feed.host) / 1e6, at: now)
                 micros = feed.wall
             }
             // Notify active strategy (e.g. SCDirtyRectHybridPipeline arms the
@@ -159,14 +158,19 @@ extension Server {
                 } else {
                     let header = PacketHeader(type: .frame, flags: isKey ? 1 : 0,
                                               ptsMicros: micros, payloadLength: UInt32(length))
-                    sendQueue.async { [weak self] in
+                    enqueueSend { [weak self] in
                         guard let self else { return }
+                        let sendStarted = DispatchTime.now().uptimeNanoseconds
                         do {
                             // T4: header and payload are sealed and written
                             // as-is — no header+payload concatenation, no
                             // dropFirst copy on the frame path.
                             try self.connection.send(header: header, payload: data)
-                            self.lock.lock(); self.sent += 1; self.pending -= 1; self.queuedBytes -= length; self.lock.unlock()
+                            let sentAt = DispatchTime.now().uptimeNanoseconds
+                            self.lock.lock()
+                            self.recordSendDurationLocked(ms: Double(sentAt - sendStarted) / 1e6, at: sentAt)
+                            self.sent += 1; self.pending -= 1; self.queuedBytes -= length
+                            self.lock.unlock()
                         } catch {
                             self.lock.lock(); self.pending -= 1; self.queuedBytes -= length; self.closed = true; self.lock.unlock()
                             self.signalDisconnect()
@@ -176,16 +180,11 @@ extension Server {
                 }
             }
         }
-        let currentEncoded = encoded
         lock.unlock()
         inFlight.signal()
         // Notify GPU-baseline strategies whether the anchor/fallback ProRes
         // frame actually entered `sendQueue` (runs after `inFlight.signal()`).
         videoPipeline.completeVideoEncodeAdmission(ptsValue: Int64(pts.value), admitted: gpuFrameAdmitted, on: self)
-
-        if currentEncoded > 0 && currentEncoded % 120 == 0 {
-            reportLine()
-        }
     }
 
     private static func extractParameterSets(_ fmt: CMFormatDescription) -> [Data]? {
@@ -212,27 +211,160 @@ extension Server {
         return sets.isEmpty ? nil : sets
     }
 
+    /// Record one capture→encode latency sample (called under `Server.lock`).
+    func recordEncodeLatencyLocked(ms: Double, at now: UInt64) {
+        latencySum += ms
+        latencyCount += 1
+        encodeLatencySamples.append(LatencySample(at: now, ms: ms))
+        if encodeLatencySamples.count > 4096 {
+            encodeLatencySamples.removeFirst(encodeLatencySamples.count - 4096)
+        }
+    }
+
+    /// Queue-wait samples are capped separately: tile sessions can enqueue many
+    /// chunks per frame, and the ring is only for the percentile read-out.
+    func recordSendQueueWaitLocked(ms: Double, at now: UInt64) {
+        sendQueueWaitSamples.append(LatencySample(at: now, ms: ms))
+        if sendQueueWaitSamples.count > 8192 {
+            sendQueueWaitSamples.removeFirst(sendQueueWaitSamples.count - 8192)
+        }
+    }
+
+    func recordSendDurationLocked(ms: Double, at now: UInt64) {
+        sendDurationSamples.append(LatencySample(at: now, ms: ms))
+        if sendDurationSamples.count > 8192 {
+            sendDurationSamples.removeFirst(sendDurationSamples.count - 8192)
+        }
+    }
+
+    /// Wrap one sendQueue.async so the time a packet spends waiting behind
+    /// earlier sends is observable (`queue wait`), while keeping the serial
+    /// sendQueue ordering the protocol depends on.
+    func enqueueSend(_ work: @escaping () -> Void) {
+        let enqueuedAt = DispatchTime.now().uptimeNanoseconds
+        sendQueue.async { [weak self] in
+            if let self {
+                let startedAt = DispatchTime.now().uptimeNanoseconds
+                self.lock.lock()
+                self.recordSendQueueWaitLocked(ms: Double(startedAt - enqueuedAt) / 1e6, at: startedAt)
+                self.lock.unlock()
+            }
+            work()
+        }
+    }
+
+    /// 2 s rolling report timer. The old reportLine triggers stay for tests and
+    /// for the session-end report; in a running session the timer is the
+    /// canonical cadence (independent of encode count / idle screens).
+    func startStatsTimer() {
+        let t = DispatchSource.makeTimerSource(queue: sendQueue)
+        t.schedule(deadline: .now() + 2, repeating: 2, leeway: .milliseconds(50))
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.lock.lock(); let gone = self.closed; self.lock.unlock()
+            if !gone { self.reportLine() }
+        }
+        t.resume()
+        statsTimer = t
+    }
+
     func reportLine() {
+        // reportLine can be reached from the encode callback, the capture
+        // callback, the timer and the session-end path. Serialise them: the
+        // rolling history is a plain struct mutated below.
+        reportLock.lock()
+        defer { reportLock.unlock() }
+
+        let now = DispatchTime.now().uptimeNanoseconds
         lock.lock()
         let c = captured, e = encoded, s = sent, d = dropped, b = bytes, k = keyframes
         let du = displayUpdates
         let lat = latencyCount > 0 ? latencySum / Double(latencyCount) : 0
-        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startTime) / 1e9
+        let elapsed = Double(now - startTime) / 1e9
         let aPkts = audioPackets, aBytes = audioBytes
         let pipeSnapshot = videoPipeline.snapshotStatsLocked()
+        let encSamples = encodeLatencySamples
+        let qWaitSamples = sendQueueWaitSamples
+        let sendSamples = sendDurationSamples
+        let inFlightNow = inFlight.inFlight
+        let inFlightBudget = inFlight.budget
+        let queueDepth = pending
+        let queueBytesNow = queuedBytes
         lock.unlock()
+
+        var point = ServerStatsPoint(at: now)
+        point.captured = c; point.encoded = e; point.sent = s; point.dropped = d
+        point.bytes = b; point.displayUpdates = du; point.keyframes = k
+        point.audioPackets = aPkts; point.audioBytes = aBytes
+        let short = statsWindows.shortDelta(current: point)
+        let long = statsWindows.windowDelta(60_000_000_000, current: point)
+        statsWindows.record(point)
+
+        let enc2 = LatencySummary.summarize(encSamples, now: now, windowNanos: 2_000_000_000)
+        let enc60 = LatencySummary.summarize(encSamples, now: now, windowNanos: 60_000_000_000)
+        let qw2 = LatencySummary.summarize(qWaitSamples, now: now, windowNanos: 2_000_000_000)
+        let qw60 = LatencySummary.summarize(qWaitSamples, now: now, windowNanos: 60_000_000_000)
+        let sd2 = LatencySummary.summarize(sendSamples, now: now, windowNanos: 2_000_000_000)
+        let sd60 = LatencySummary.summarize(sendSamples, now: now, windowNanos: 60_000_000_000)
+
         let fps = elapsed > 0 ? Double(du) / elapsed : 0
         let mbps = elapsed > 0 ? Double(b) * 8 / elapsed / 1e6 : 0
         let audioLine = audioEnabled ? String(format: " audio=%d pkts/%.1fMbps", aPkts, elapsed > 0 ? Double(aBytes) * 8 / elapsed / 1e6 : 0) : ""
         let pipeStats = videoPipeline.formatStats(snapshot: pipeSnapshot, elapsed: elapsed)
+        // Legacy line: cumulative session values (kept for existing log parsers
+        // and the long-run reports' history). The stats.win lines / JSONL below
+        // are the rolling view and should be used for new analysis.
         log(String(format: "stats captured=%d encoded=%d sent=%d dropped=%d key=%d fps=%.1f bitrate=%.1fMbps encLat=%.2fms%@%@", c, e, s, d, k, fps, mbps, lat, pipeStats.detail, pipeStats.modeSuffix) + audioLine)
-        // T6b: the same numbers onto the control plane, same cadence — no
-        // separate timer, so the stream never pays for the control feed.
-        onStats?(fps, mbps, lat)
+        // T6b: the same numbers onto the control plane. Use the short window
+        // when available so the GUI HUD reflects recent state, not a long-run
+        // average; a fresh instance still reports zeros.
+        if short.spanSeconds > 0 {
+            onStats?(short.fps, short.mbps, enc2.count > 0 ? enc2.avg : 0)
+        } else {
+            onStats?(fps, mbps, lat)
+        }
+
+        func windowLine(_ label: String, _ delta: ServerStatsDelta,
+                        _ enc: LatencySummary, _ qw: LatencySummary, _ sd: LatencySummary) -> String {
+            String(format: "stats.win win=%@ span=%.2fs fps=%.1f mbps=%.1f encLat p50=%.2f p95=%.2f p99=%.2f max=%.2f n=%d queue=%d inFlight=%d/%d qwait p50=%.2f p95=%.2f n=%d send p50=%.2f p95=%.2f n=%d dropped=%d",
+                   label, delta.spanSeconds, delta.fps, delta.mbps,
+                   enc.p50, enc.p95, enc.p99, enc.max, enc.count,
+                   queueDepth, inFlightNow, inFlightBudget,
+                   qw.p50, qw.p95, qw.count, sd.p50, sd.p95, sd.count, delta.dropped)
+        }
+        log(windowLine("2s", short, enc2, qw2, sd2))
+        if long.spanSeconds > 0 { log(windowLine("60s", long, enc60, qw60, sd60)) }
+
+        if let path = statsJSONPath {
+            let wall = Date().timeIntervalSince1970
+            func row(_ win: Int, _ delta: ServerStatsDelta,
+                     _ enc: LatencySummary, _ qw: LatencySummary, _ sd: LatencySummary) -> [String: Any] {
+                [
+                    "t": wall, "win_s": win, "span_s": delta.spanSeconds,
+                    "captured": delta.captured, "encoded": delta.encoded,
+                    "sent": delta.sent, "dropped": delta.dropped,
+                    "keyframes": delta.keyframes, "bytes": delta.bytes,
+                    "display_updates": delta.displayUpdates,
+                    "fps": delta.fps, "mbps": delta.mbps,
+                    "enc_n": enc.count, "enc_p50_ms": enc.p50, "enc_p95_ms": enc.p95,
+                    "enc_p99_ms": enc.p99, "enc_avg_ms": enc.avg, "enc_max_ms": enc.max,
+                    "queue_depth": queueDepth, "queue_bytes": queueBytesNow,
+                    "in_flight": inFlightNow, "in_flight_budget": inFlightBudget,
+                    "send_cap": sendCap,
+                    "qwait_n": qw.count, "qwait_p50_ms": qw.p50, "qwait_p95_ms": qw.p95,
+                    "send_n": sd.count, "send_p50_ms": sd.p50, "send_p95_ms": sd.p95,
+                    "audio_packets": delta.audioPackets, "audio_bytes": delta.audioBytes,
+                ]
+            }
+            appendStatsJSONRow(row(2, short, enc2, qw2, sd2), to: path)
+            appendStatsJSONRow(row(60, long, enc60, qw60, sd60), to: path)
+        }
+
         // A virtual display that came up "asleep" gets ~1-2 fps from
         // ScreenCaptureKit no matter what the remote is doing, which looks like
         // "app 自动降帧" but is a capture-side state. Say which state it is in.
-        if fps < 10, let id = preferredDisplayID, id != 0 {
+        let alertFps = short.spanSeconds > 0 ? short.fps : fps
+        if alertFps < 10, let id = preferredDisplayID, id != 0 {
             let asleep = CGDisplayIsAsleep(id) != 0
             let active = CGDisplayIsActive(id) != 0
             log("capture throttle: display=\(id) active=\(active) asleep=\(asleep) frames=\(c)")
@@ -241,4 +373,20 @@ extension Server {
         if lat > 12 { log("WARNING: encode latency \(String(format: "%.1f", lat))ms exceeds 12ms budget") }
         if e > 0 && Double(d) / Double(e + d) > 0.01 { log("WARNING: drop ratio exceeds 1%") }
     }
+}
+
+/// One JSON object per line; a 2 s and a 60 s row per report tick. Simple
+/// append (open/seek-end/write/close) — a report every 2 s does not need a
+/// persistent handle, and this stays safe if the file is rotated by a soak
+/// script between ticks.
+private func appendStatsJSONRow(_ object: [String: Any], to path: String) {
+    guard JSONSerialization.isValidJSONObject(object),
+          let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return }
+    let fm = FileManager.default
+    if !fm.fileExists(atPath: path) { _ = fm.createFile(atPath: path, contents: nil) }
+    guard let handle = FileHandle(forWritingAtPath: path) else { return }
+    defer { try? handle.close() }
+    _ = try? handle.seekToEnd()
+    try? handle.write(contentsOf: data)
+    try? handle.write(contentsOf: Data([0x0a]))
 }

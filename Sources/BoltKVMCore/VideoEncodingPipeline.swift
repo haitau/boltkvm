@@ -53,10 +53,6 @@ protocol VideoEncodingPipeline: AnyObject {
     /// GPU-baseline pipelines can observe whether an anchor/fallback ProRes
     /// frame actually entered `sendQueue`.
     func completeVideoEncodeAdmission(ptsValue: Int64, admitted: Bool, on server: Server)
-    /// Called under `server.lock` on each captured frame to decide whether
-    /// `reportLine()` should fire off the capture cadence (needed when tile
-    /// paths bypass VT callbacks for long stretches).
-    func shouldReportOnCaptureLocked(captured: Int) -> Bool
     /// Called under `server.lock` to copy counters for `reportLine()`.
     func snapshotStatsLocked() -> VideoPipelineStatsSnapshot
     /// Formats the strategy-specific stats segments outside `server.lock`.
@@ -157,7 +153,6 @@ final class PureVideoPipeline: VideoEncodingPipeline {
     func onKeyframeRequestedLocked() {}
     func onVideoFrameEncodedLocked(nowNanos: UInt64) {}
     func completeVideoEncodeAdmission(ptsValue: Int64, admitted: Bool, on server: Server) {}
-    func shouldReportOnCaptureLocked(captured: Int) -> Bool { false }
     func snapshotStatsLocked() -> VideoPipelineStatsSnapshot { VideoPipelineStatsSnapshot() }
     func formatStats(snapshot: VideoPipelineStatsSnapshot, elapsed: Double) -> (detail: String, modeSuffix: String) {
         ("", snapshot.modeSuffix)
@@ -220,10 +215,6 @@ final class SCDirtyRectHybridPipeline: VideoEncodingPipeline {
 
     func completeVideoEncodeAdmission(ptsValue: Int64, admitted: Bool, on server: Server) {}
 
-    func shouldReportOnCaptureLocked(captured: Int) -> Bool {
-        dirtyState.mode == .tiles && captured % 240 == 0
-    }
-
     func snapshotStatsLocked() -> VideoPipelineStatsSnapshot {
         var snap = VideoPipelineStatsSnapshot()
         snap.tilesSent = tilesSent
@@ -280,10 +271,6 @@ final class GpuRawPipeline: VideoEncodingPipeline {
 
     func completeVideoEncodeAdmission(ptsValue: Int64, admitted: Bool, on server: Server) {
         admissionGate.completeAdmission(ptsValue: ptsValue, admitted: admitted, on: server)
-    }
-
-    func shouldReportOnCaptureLocked(captured: Int) -> Bool {
-        captured % 240 == 0
     }
 
     func snapshotStatsLocked() -> VideoPipelineStatsSnapshot {
@@ -355,10 +342,6 @@ final class AutoHybridProResPipeline: VideoEncodingPipeline {
 
     func completeVideoEncodeAdmission(ptsValue: Int64, admitted: Bool, on server: Server) {
         admissionGate.completeAdmission(ptsValue: ptsValue, admitted: admitted, on: server)
-    }
-
-    func shouldReportOnCaptureLocked(captured: Int) -> Bool {
-        captured % 240 == 0
     }
 
     func snapshotStatsLocked() -> VideoPipelineStatsSnapshot {

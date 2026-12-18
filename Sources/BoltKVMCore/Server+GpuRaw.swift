@@ -90,8 +90,8 @@ extension Server {
             var micros = Int64(Date().timeIntervalSince1970 * 1_000_000)
             lock.lock()
             if let feed = feedTimes.removeValue(forKey: Int64(pts.value)) {
-                latencySum += Double(DispatchTime.now().uptimeNanoseconds - feed.host) / 1e6
-                latencyCount += 1
+                let t = DispatchTime.now().uptimeNanoseconds
+                recordEncodeLatencyLocked(ms: Double(t - feed.host) / 1e6, at: t)
                 micros = feed.wall
             }
             lock.unlock()
@@ -127,13 +127,16 @@ extension Server {
             lock.unlock()
             let header = PacketHeader(type: .rawTileFrame, flags: 0, ptsMicros: ptsMicros,
                                       payloadLength: UInt32(length))
-            sendQueue.async { [weak self] in
+            enqueueSend { [weak self] in
                 guard let self else { return }
+                let sendStarted = DispatchTime.now().uptimeNanoseconds
                 do {
                     try self.connection.send(header: header, payload: chunk)
+                    let sentAt = DispatchTime.now().uptimeNanoseconds
                     let tiles = (length - RawTileLayout.headerBytes)
                         / (RawTileLayout.coordBytes + RawTileLayout.tileByteCount)
                     self.lock.lock()
+                    self.recordSendDurationLocked(ms: Double(sentAt - sendStarted) / 1e6, at: sentAt)
                     self.sent += 1
                     pipe.rawTilesSent += tiles
                     pipe.rawTilesBytes += length
