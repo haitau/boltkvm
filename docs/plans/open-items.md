@@ -26,6 +26,19 @@
 | 物理拔雷雳线实时落有线口整链验证 | 待人工窗口 | `--bind auto` 有线回退已落地并验证传输/认证 E2E；物理拔线实测待一次性人工拔插窗口（[有线回退报告](../reports/2026-12-06-wired-lan-fallback.md)） |
 | R-5 基础款芯片（M1/M2/M3）ProRes 探针实测 | blocked（无硬件） | 探针失败回退路径已代码审查覆盖，待获得无 ProRes 引擎的基础款机器补测 |
 
+### 1.1 下一批待实现（2026-12-18 评审确认，按优先级）
+
+> 来源：[2026-12-18 VideoEncodingPipeline 抽取评审](../reports/2026-12-18-pipeline-extraction-review.md) §4。现状与明细见 §1 同名行；此处记录优先级与完成口径，不重复描述。
+
+| 优先级 | 事项 | 完成口径 |
+|---|---|---|
+| P1 | 6K QUIC 视频面丢帧（§1「QUIC 视频面高码率丢帧归因与调优」） | 6K ProRes 0.6–2 Gbps 洪峰下 QUIC 视频丢帧率从 17.6% 降到接近同负载 TCP 基线（~2%），render P50 回到预算内；留 TCP/QUIC 同负载对照与原始 stats 行 |
+| P1 | `sendByteCap` 8 MiB 对 6K 偏小（§1「`sendByteCap` 6K 适配评估」） | 给出 8 MiB → 16 MiB 或按 codec/分辨率自适应的实测对比（dropped / encLat / p95）并落地、文档同步；不得只凭估算改常量 |
+| P2 | GUI `--render` 窗口级目视（§1「gpu-raw GUI `--render` 窗口级渲染验证」） | 真机 GUI 会话目视确认 `submitRawTiles` 与 ProRes 回退帧同 buffer 排序正确；顺带覆盖本轮 `partitionTiles` 的贴片/整帧排序（hybrid* / auto-hybrid-prores），留截图/记录 |
+| P2 | 8 小时完整窗口（§1「T12 双端实跑收益复测」「夜间长跑窗口」） | 单次连续 ≥8h：0 非预期断连、RSS 增长 <20%、SLO 不劣于既有基线；一份报告 + 原始 monitor/stats 日志 |
+
+当前仍缺真机覆盖：hybrid444 / hybridProRes 的 `forceVideoMode` 路径与 gpu-raw（本轮只跑了默认 auto-hybrid-prores + TCP 10 分钟冒烟；贴片溢出→重锚定由无头全链用例覆盖）。
+
 ## 2. 暂不实现或受限于外部条件的事项
 
 | 事项 | 当前状态 | 原因与触发条件 |

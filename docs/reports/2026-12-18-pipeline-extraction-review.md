@@ -58,6 +58,7 @@
 
 ## 4. 仍未验证 / 建议
 
+- 上述剩余风险（6K QUIC 丢帧、`sendByteCap` 6K 适配、GUI `--render` 目视、8h 完整窗口）已登记为 [open-items §1.1](../plans/open-items.md) 的「下一批待实现」。
 - 已做默认路径（auto-hybrid-prores + TCP）双机 10 分钟冒烟（§3）；仍未真机验证：hybrid444 / hybridProRes 的 `forceVideoMode` 路径、gpu-raw、GUI `--render` 窗口目视与 8 小时窗口。`2026-12-16` 长验的 p95 14.5 ms 仍是改动前数据。
 - 贴片队列溢出在 10 分钟冒烟中未自然触发；该链路目前由 `HybridReanchorChainTests` 无头覆盖。
 - nightly 工作流目前只是仓库里的定义；不 push 则 CI 的 9 项仍是盲区。
