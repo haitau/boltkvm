@@ -67,3 +67,4 @@
 | 2026-12-16 | [audit-fixes-review](2026-12-16-audit-fixes-review.md) | 审计修复链三轮审核（`0c8e1b4..1be7108`，11 提交） | 全量 423/0/1 全绿 + selftest/cryptotest PASS；无 P0 无安全问题；二轮 AUDIT 六项修复逐项复核属实；待修：P1×2（菜单裸 key、auto-hybrid 缺 inFlight 排空）+ P2×8 |
 | 2026-12-18 | [v0.30.0-release](2026-12-18-v0.30.0-release.md) | v0.30.0 发布记录（审计闭环 + 双机长验通过 + 单人部署简化版） | 439/0/1 全绿 + selftest/cryptotest PASS；双机长验 A 矩阵 6 轮 + 夜间三棒全过（B1/B2 SLO 全命中）；BREAKING：pre-0.17 互认逃生舱移除，双端须 ≥0.17.0 |
 | 2026-12-18 | [v0.30.1-release](2026-12-18-v0.30.1-release.md) | v0.30.1 发布记录（默认编码切换版） | auto-hybrid-prores 推为默认（ADR-0007：Auto 档/CLI/Prefs 三处切换，旧存储不改写）；439/0/1 全绿 |
+| 2026-12-18 | [pipeline-extraction-review](2026-12-18-pipeline-extraction-review.md) | VideoEncodingPipeline 抽取评审与收尾 | 方向正确但交付不完整：测试编译失败（删了 `GpuRawEncodeBox` 仍被用例引用）、提取遗漏、协议默认实现削弱约束；已收尾并复跑 445/0/1、selftest/cryptotest PASS；未做真机验证 |
