@@ -1,6 +1,6 @@
 # 未完成事项与已知问题
 
-> 更新日期：2026-12-18（双机长验 A+B 全过后闭环）。本清单聚焦**当前开放项**、**长期外部约束**与 **v0.19.0–v0.20.4 近期演进**；v0.10–v0.18.0 期间已完成的核心工程事项、历史排查备忘（B1–B20）、夜间处理（A-1–A-7）与外部评审记录已归档至 [`archive/history-2026-10-12.md`](archive/history-2026-10-12.md)。
+> 更新日期：2026-12-18（双机长验 A+B 全过后闭环）。本清单聚焦**当前开放项**、**长期外部约束**与 **v0.19.0–v0.30.0 近期演进**；v0.10–v0.18.0 期间已完成的核心工程事项、历史排查备忘（B1–B20）、夜间处理（A-1–A-7）与外部评审记录已归档至 [`archive/history-2026-10-12.md`](archive/history-2026-10-12.md)。
 
 ## 1. 当前开放项（截至 2026-12-16）
 
@@ -37,7 +37,7 @@
 | macOS 大版本升级后 TCC 回归 | 按需执行 | 待系统升级时使用 `boltkvm doctor` 验证 |
 | 蓝牙耳机物理断电/重连后音频恢复 | 修复后已用默认输出来回切换验证 | 需按原始步骤实际关闭耳机再连接复核；等价触发见 [B18 报告](../reports/2026-10-26-audio-route-and-fullscreen-chrome.md) |
 
-## 3. 近期演进汇总（v0.19.0–v0.20.4）
+## 3. 近期演进汇总（v0.19.0–v0.30.0）
 
 - **0.19.0（T1–T11）**：传输安全与零拷贝热路径、认证缓存与固定盐默认拒绝、全屏 HUD、门控虚拟屏热切、UDS 控制面、硬件光标同步、脏矩形混合编码（`--codec hybrid`）、QUIC 四流与 Bonjour 发现（`--transport quic/auto`，默认仍 TCP）、Promise 懒拉取剪贴板与流式文件传输（[M3 Spike 报告](../reports/2026-12-07-m3-spikes.md)）。
 - **v0.20.0**：TCP `writev` 零拷贝、硬件 AES-256-GCM 协商（4 MiB 帧 8.66×）、QUIC TLS 1.3 单层去重、主控端三面板迁 SwiftUI（[发布记录](../reports/2026-12-10-v0.20.0-release.md)、[门禁报告](../reports/2026-12-08-perf-slimming-gate.md)、[ADR-0005](../adr/0005-quic-four-stream-transport.md)）。
@@ -46,6 +46,8 @@
 - **v0.20.3**：修复 Promise 懒拉取 Offer 声明字节与实际传送不符导致的大条目（>256 KiB）粘贴必失败，双端大文本 E2E 双向验证（[发布记录](../reports/2026-12-11-v0.20.3-release.md)、[修复报告](../reports/2026-12-11-clipboard-promise-overflow.md)）；同日完成远程卡顿归因（QUIC 视频面 / ProRes 编码预算 / mini 资源）并落地 TCP + hybrid 运行基线（[归因报告](../reports/2026-12-11-quic-video-lag-triage.md)）。
 - **v0.20.4**：全屏胶囊 HUD 触发带收窄为与定宽胶囊同宽的居中区域，顶边左右两侧不再误弹胶囊、不拦截远端菜单栏点击；悬停安全区同步收窄（[发布记录](../reports/2026-12-14-v0.20.4-release.md)）。
 - **CI QUIC 回环超时修复（2026-12-10/11，三层递进）**：① `QUICListener` 连接处理器改为 `await engine.adopt(...)` 并在关闭时清理未交付引擎（`d2b5b5d`）；② `adopt` 处理器改等一次性 `AdoptGate` 避免取消滞后（`9b56228`）；③ 根因收口：`NetworkListener` 默认 `newConnectionLimit=1` 放宽至 16（`baca979`）。`ci.yml` 对 runner 高负载偶发超时的用例加 `--skip` 隔离（2026-12-11 用户拍板）：先按「实际失败过的 5 个」逐个隔离，第 8 轮 CI 抖到清单外（testWrongKeyHandshakeRejectedOverQUIC，纯文档提交亦复现），证明逐个点名是打地鼠，改为**按家族隔离**——QUICTransportTests 中全部经 prepareListener/makeAuthenticatedQUICPair 建立真实回环会话的 8 个用例 + helper 真 socket 帧化 1 个。本地 `./scripts/test.sh` 保持全量 344/1/0；确定性 QUIC 逻辑用例（路由/密钥派生/auth gate/归并队列/连接状态机/finish box/合成端点超时）仍在 CI 执行。恢复条件：runner 平稳后移除 skip，或迁 `macos-26-large`/nightly 工作流承载全量。
+
+- **v0.30.0**：三轮审核修复闭环（P1×2+P2×8）+ 双机长验 A 矩阵与夜间三棒全过（[长验报告](../reports/2026-12-16-dual-machine-long-run.md)）；auth 逃生舱移除（持盐部署对 pre-0.17 MAC 无条件拒绝，[ADR-0004](../adr/0004-psk-over-pairing-code.md)）；渲染客户端 `--transport quic` 修复；hybrid 贴片队列上限；auto-hybrid 滞回/分桶统计；冗余清理（[发布记录](../reports/2026-12-18-v0.30.0-release.md)）。
 
 ## 4. 历史记录与已完结计划归档
 

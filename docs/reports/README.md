@@ -65,3 +65,4 @@
 | 2026-12-14 | [v0.20.4-release](2026-12-14-v0.20.4-release.md) | v0.20.4 发布记录（全屏胶囊触发区域收窄版） | 触发带收窄为居中胶囊同宽；顶边两端不再误弹/不拦截远端菜单栏点击；344 tests 全绿；用户实机手感确认；双端部署 |
 | 2026-12-15 | [gpu-raw-tile](2026-12-15-gpu-raw-tile.md) | gpu-raw：GPU 裸块直传（Metal diff + `rawTileFrame` + 客户端 Blit） | 4K diff+打包 1.1–1.6 ms（M5 Pro 实测）；382 tests 为当时快照（现 397 个测试函数）+ gputest/selftest/cryptotest/回环 e2e；二轮 AUDIT 2×P1+1×P2 已修复并反向验证；已随审计修复链本地提交（`1042190`–`8ddde49`） |
 | 2026-12-16 | [audit-fixes-review](2026-12-16-audit-fixes-review.md) | 审计修复链三轮审核（`0c8e1b4..1be7108`，11 提交） | 全量 423/0/1 全绿 + selftest/cryptotest PASS；无 P0 无安全问题；二轮 AUDIT 六项修复逐项复核属实；待修：P1×2（菜单裸 key、auto-hybrid 缺 inFlight 排空）+ P2×8 |
+| 2026-12-18 | [v0.30.0-release](2026-12-18-v0.30.0-release.md) | v0.30.0 发布记录（审计闭环 + 双机长验通过 + 单人部署简化版） | 439/0/1 全绿 + selftest/cryptotest PASS；双机长验 A 矩阵 6 轮 + 夜间三棒全过（B1/B2 SLO 全命中）；BREAKING：pre-0.17 互认逃生舱移除，双端须 ≥0.17.0 |
