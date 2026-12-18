@@ -46,7 +46,7 @@ git push origin v0.20.3   # 换成实际版本
 3. 运行 `selftest` 与 `cryptotest`；
 4. 执行 `Packaging/build-app.sh` 组装应用并上传为构建产物（Artifact）。
 
-CI 运行全部确定性 XCTest 套件（本地 `./scripts/test.sh` 全量执行，v0.30.1 基线 439+ 项测试函数；没有音频输出设备的 runner 会跳过音频回归项，见 [音频设备报告](reports/2026-10-26-audio-no-output-device.md)）。受共享 `macos-26` runner 高负载调度抖动影响，`ci.yml` 当前按家族临时 `--skip` 9 个真实回环/真 socket 时敏用例（QUIC 回环 8 项 + helper 帧化 1 项，见 [open-items](plans/open-items.md)）；这 9 项由独立的 **`.github/workflows/nightly-loopback.yml`** 每日低峰定时复跑并支持 `workflow_dispatch` 发版前手动触发，避免长期退化为盲区，本地开发机仍全量执行。
+CI 运行全部确定性 XCTest 套件（本地 `./scripts/test.sh` 全量执行，v0.30.1 基线 446 项测试函数；没有音频输出设备的 runner 会跳过音频回归项，见 [音频设备报告](reports/2026-10-26-audio-no-output-device.md)）。受共享 `macos-26` runner 高负载调度抖动影响，`ci.yml` 当前按家族临时 `--skip` 9 个真实回环/真 socket 时敏用例（QUIC 回环 8 项 + helper 帧化 1 项，见 [open-items](plans/open-items.md)）；这 9 项由独立的 **`.github/workflows/nightly-loopback.yml`** 每日低峰定时复跑并支持 `workflow_dispatch` 发版前手动触发，避免长期退化为盲区，本地开发机仍全量执行。
 
 ## 开发环境与工具链
 
