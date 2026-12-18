@@ -25,6 +25,7 @@
    - `Server.stop()` 须严格遵循「先置 `stoppingCapture` 并停 `SCStream` → 同步排空 `captureQueue`/`audioQueue` → 再释放 differ/VT/定时器」顺序；
    - 长周期任务必须使用 `DispatchSourceTimer` 并在 `stop()` 中显式 `cancel()`，禁止在全局并发队列上 `Thread.sleep`。
 5. **协议与编码对称性**：`PacketType`、`VideoCodec`、`RemoteAction` 枚举原始值**只追加不重排**；新增或修改贴片/裸块编码路径时，须在客户端 `Renderer` 同步补齐在途整帧分区（防迟到整帧覆盖新贴片）与队列溢出限流 `requestKeyframe` 重锚定护栏。
+6. **临时证书 / bench 严禁写登录钥匙串**：bench、probe、压测等自签证书导入（`boltkvm-quic` / `boltkvm-quic-bench` / `probe`）必须走独立临时 keychain（`security create-keychain` + `security import -k <临时>`，收尾 `security delete-keychain`），或在进程内用 `SecPKCS12Import` 的 `kSecImportToMemoryOnly`（macOS 15+）；不得写入 `login.keychain-db`。跑完核对 `security find-certificate -a -p -c boltkvm-quic ~/Library/Keychains/login.keychain-db | grep -c 'BEGIN CERTIFICATE'` 为 0；清理时必须证书与私钥一起删（`security delete-identity` 或按 label `SecItemDelete`），只删证书会留下孤儿私钥。2026-12-18 已发生 725 张 boltkvm-quic 证书污染链评估候选池（见 `docs/reports/2026-12-18-quic-identity-keychain-pollution.md`）。
 
 ## Git
 

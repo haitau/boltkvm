@@ -43,3 +43,9 @@
 ## 5. 教训
 
 `SecPKCS12Import` 的 macOS 默认行为是入库；「临时文件删除」不等于「钥匙串项删除」。今后测试涉及钥匙串/信任评估时，跑后要核对登录钥匙串条目数（`security find-certificate -a` / `security find-key -a`）。另：只删证书不会删对应私钥。
+
+## 6. 防止再污染（dsh 侧收口）
+
+- `boltkvm-quic-bench` 那 11 张来自 2026-12-07 的历史临时探针 `tools/quic-bench.swift`（报告 [2026-12-07-m3-spikes.md](2026-12-07-m3-spikes.md) §1：脚本「未常驻仓库」，现已不在仓库）。它同样把自签身份导进了 login keychain，只是 CN 不同。
+- `AGENTS.md` 新增红线 6：bench / probe / 压测的临时证书必须用**独立临时 keychain**（`security create-keychain` + `security import -k …`，收尾 `security delete-keychain`）或进程内 `kSecImportToMemoryOnly`，不得写入 `login.keychain-db`；跑完核对 `security find-certificate -a -p -c boltkvm-quic ~/Library/Keychains/login.keychain-db | grep -c 'BEGIN CERTIFICATE'` 为 0；清理时证书与私钥一起删。
+- 23:30 夜间任务 prompt 也补上了同一句钥匙串卫生约束（真机测试前后各核对一次）。
