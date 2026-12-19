@@ -15,13 +15,13 @@
 | GUI 编码器/配置收敛 | 已落地 | 被控端面板「会话档位」Auto/Quality/Latency 映射 codec+质量并写回偏好；实验性 codec（hevc/gpu-raw/auto-hybrid-prores）保留 `defaults write` 高级入口 |
 | 剪贴板旧端兼容边界 | 文档已同步 | 内存条目仅发向宣告 Promise 能力的对端，旧 zip/flat 清单路径已删除；双端需 v0.19+ 互传（[user-guide](../user-guide.md) 兼容矩阵）；旧固定盐候选**已彻底移除**（2026-12-18 单人部署决策，逃生舱不再存在，见 [ADR-0004](../adr/0004-psk-over-pairing-code.md)） |
 | 本轮审计修复边界 | ✅ 已闭环（双机 A 矩阵 + 夜间 B 轮全过） | 2026-12-16 6 个本地提交覆盖剪贴板多根流整批提交、Promise 指纹/重复粘贴、密钥保存失败、`Server.stop()` 先停采集再拆资源、裸块溢出重锚定、FPS 口径、QUIC readyQueue 清理；三轮审核待修清单已全部落地（全量 439/0），结论与取舍见 [2026-12-16 审核报告](../reports/2026-12-16-audit-fixes-review.md) §3/§6；双机长验按 [清单](dual-machine-long-run-checklist.md) 执行 |
-| T12 双端实跑收益复测 | 部分完成（3.9h 曲线无增长）；8h 完整窗口待排 | B1 夜间 RSS 46→96MB 稳态后 3.5h 零增长、会话结束回落（[长验报告](../reports/2026-12-16-dual-machine-long-run.md) §2）；8h 完整窗口与新旧混连互操作仍待排 |
+| T12 双端实跑收益复测 | 8h 完整窗口已完成（2026-12-20）；新旧混连仍待 | B1 夜间 RSS 46→96MB 稳态后 3.5h 零增长、会话结束回落（[长验报告](../reports/2026-12-16-dual-machine-long-run.md) §2）；**2026-12-19/20 8h auto-hybrid 60fps 动态长跑**：client RSS 122.5→139.0MB（+13.5%，后 6h 平台）、server 425.8→183.8MB（−57%）、0 重连、SLO 480/480，见 [8h 报告](../reports/2026-12-20-auto-hybrid-8h-soak.md)；新旧混连互操作仍待排 |
 | QUIC 视频面高码率丢帧归因与调优 | 待实机窗口 | 6K ProRes 洪峰（0.6–2 Gbps）下 QUIC 丢帧率 17.6% vs TCP 8.6%，19h 长会话 render P50 62.7 ms / 1009 次 SLO 告警；同负载 TCP 仅 ~2% 丢帧（[归因报告](../reports/2026-12-11-quic-video-lag-triage.md) §1） |
 | hybrid video 子模式编码成本 | 待查 | 6K HEVC encLat 32–43 ms（高于 ProRes 的 16.4 ms，疑似 BGRA 输入转换）且 `inFlight=1` 下动态期丢帧率偏高；tiles 路径 ~3 ms 已达标（同上报告 §5） |
 | `sendByteCap` 6K 适配评估 | 待排期 | 8 MiB 上限对均帧 ~5 MB 的 6K ProRes 仅容 1–2 帧在途，拥塞丢帧触发过早（同上报告 §2） |
 | GUI 编码器选项 | 三档已覆盖 / 实验项保留高级入口 | 常用组合走面板档位；gpu-raw/auto-hybrid-prores 仍需 `defaults write io.github.boltkvm server.codec <值>` + 重启 helper |
 | 实验 C（6K 原生 Hybrid444 vs ProRes 422） | 部分完成 | 2026-12-11 用户实机切 hybrid：打字 tiles P50 ~3 ms、码率降 ~20 倍，主观"好不少"；动态 video 路径见上项。三场景系统对比仍待窗口（[门禁报告](../reports/2026-12-08-perf-slimming-gate.md) §3–§4） |
-| 夜间长跑窗口（0.20.x） | 待排期 | 0.20.1 已完成 65s 6K 压测（410.9 MB / 0 Swap）；完整 8 小时夜间长跑待排期 |
+| 夜间长跑窗口 | ✅ 2026-12-20 8h 完成（0.30.1 / 474） | 2026-12-19 19:57→12-20 03:57 6K `auto-hybrid-prores`/tcp 60fps 动态 pattern 8h：0 重连、SLO 480/480、client RSS +13.5%、server −57%，见 [8h 报告](../reports/2026-12-20-auto-hybrid-8h-soak.md)；历史 0.20.1 的 65s 6K 压测 410.9MB / 0 Swap 仍在 |
 | CI 时敏用例 `--skip` 恢复 | 已建立 nightly 门禁，观察中 | `ci.yml` 对 `macos-26` runner 高负载抖动的 **11 个时敏用例按家族临时 `--skip`**（QUIC 真实回环 10 个 + helper 真 socket 帧化 1 个；本地 `./scripts/test.sh` 全量执行，当前 457 项，锁屏时 9 skip = 1 音频 env + 8 InputChrome，解锁 GUI 时仅 1 音频 skip）；`.github/workflows/nightly-loopback.yml` 每日低峰复跑与手动触发这 11 项（需 push 到默认分支后生效），待 runner 平稳或迁 `macos-26-large` 后再合回 `ci.yml`。v0.30.1 后 CI 三连败的 3 条中，SessionPump 窗计数与 HelperIPC 重连事件已确定性修复；QUIC stale-cleanup 交付把等待预算 2s→8s 并去掉 elapsed<2 断言后，**2026-12-19 push 的 CI 冷启动首轮仍 8s 超时**，连同同族漏隔离的 `testQUICListenerSkipsClosedEngineInReadyQueue`（pendingReadyCount 5s 内为 0）一并补入 skip，名单 9→11，见 [报告](../reports/2026-12-18-ci-flake-fixes.md) §7 |
 | R-2 HEVC 低延迟完整管线 | 待双端窗口 | 客户端丢帧→IDR 恢复已落地（P50 30 ms，[测量报告](../reports/2026-12-04-r1-r2-r6-measurements.md)）；`EnableLowLatencyRateControl` + 1 帧在途管线待搭 |
 | 物理拔雷雳线实时落有线口整链验证 | 待人工窗口 | `--bind auto` 有线回退已落地并验证传输/认证 E2E；物理拔线实测待一次性人工拔插窗口（[有线回退报告](../reports/2026-12-06-wired-lan-fallback.md)） |
@@ -36,7 +36,7 @@
 | P1 | 6K QUIC 视频面丢帧（§1「QUIC 视频面高码率丢帧归因与调优」） | 6K ProRes 0.6–2 Gbps 洪峰下 QUIC 视频丢帧率从 17.6% 降到接近同负载 TCP 基线（~2%），render P50 回到预算内；留 TCP/QUIC 同负载对照与原始 stats 行 |
 | P1 | `sendByteCap` 8 MiB 对 6K 偏小（§1「`sendByteCap` 6K 适配评估」） | 给出 8 MiB → 16 MiB 或按 codec/分辨率自适应的实测对比（dropped / encLat / p95）并落地、文档同步；不得只凭估算改常量 |
 | P2 | GUI `--render` 窗口级目视（§1「gpu-raw GUI `--render` 窗口级渲染验证」） | 真机 GUI 会话目视确认 `submitRawTiles` 与 ProRes 回退帧同 buffer 排序正确；顺带覆盖本轮 `partitionTiles` 的贴片/整帧排序（hybrid* / auto-hybrid-prores），留截图/记录 |
-| P2 | 8 小时完整窗口（§1「T12 双端实跑收益复测」「夜间长跑窗口」） | 单次连续 ≥8h：0 非预期断连、RSS 增长 <20%、SLO 不劣于既有基线；一份报告 + 原始 monitor/stats 日志 |
+| P2 | 8 小时完整窗口（§1「T12 双端实跑收益复测」「夜间长跑窗口」） | ✅ 2026-12-20 完成：28800.79s、0 非预期断连、client RSS +13.5%、SLO 480/480（100%），[报告](../reports/2026-12-20-auto-hybrid-8h-soak.md) + 原始日志。注：60fps 动态 + 屏幕亮的 render p95 36.7ms 高于 14.5ms 静置基线（不同负载），未宣称同条件不劣；另见 §3 2026-12-20 |
 
 当前仍缺真机覆盖：hybrid444 / hybridProRes 的 `forceVideoMode` 路径与 gpu-raw（本轮只跑了默认 auto-hybrid-prores + TCP 10 分钟冒烟；贴片溢出→重锚定由无头全链用例覆盖）。
 
