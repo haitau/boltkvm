@@ -93,6 +93,21 @@ final class RollingMetricsTests: XCTestCase {
         XCTAssertEqual(gate.inFlight, 0)
     }
 
+    /// 2026-12-20 8h soak: auto-hybrid encoded=19 (ProRes only), dropped=4
+    /// produced 14401 false "drop ratio exceeds 1%" warnings because tiles were
+    /// not in the denominator. Use display updates and the short window.
+    func testDropRatioWarningCountsTileUpdatesInDenominator() {
+        XCTAssertFalse(dropRatioExceedsOnePercent(dropped: 0, updates: 2_000_000))
+        // Old denominator: 4/(19+4) > 1% despite 1.7M display updates.
+        XCTAssertFalse(dropRatioExceedsOnePercent(dropped: 4, updates: 1_727_969))
+        // A real 4-drop burst inside a 120-update window is >1%.
+        XCTAssertTrue(dropRatioExceedsOnePercent(dropped: 4, updates: 120))
+        // Exactly 1% is not "exceeds 1%".
+        XCTAssertFalse(dropRatioExceedsOnePercent(dropped: 1, updates: 99))
+        XCTAssertTrue(dropRatioExceedsOnePercent(dropped: 2, updates: 99))
+        XCTAssertTrue(dropRatioExceedsOnePercent(dropped: 1, updates: 0))
+    }
+
     /// reportLine: one onStats callback per call (legacy hook), plus one 2 s and
     /// one 60 s JSONL row with the rolling fields the soak analysis needs.
     func testReportLineAppendsTwoWindowJSONLRowsAndKeepsLegacyHook() throws {

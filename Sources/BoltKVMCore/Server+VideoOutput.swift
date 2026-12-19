@@ -371,7 +371,12 @@ extension Server {
             if asleep { wakeDisplay() }
         }
         if lat > 12 { log("WARNING: encode latency \(String(format: "%.1f", lat))ms exceeds 12ms budget") }
-        if e > 0 && Double(d) / Double(e + d) > 0.01 { log("WARNING: drop ratio exceeds 1%") }
+        // auto-hybrid 的 `encoded` 只计 ProRes 整帧，不能当丢帧比例分母；
+        // 用短窗的 displayUpdates（tile 成功入队 + 整帧编码成功）并只看短窗，
+        // 避免启动 4 丢后累计比例永久 >1%（2026-12-20 8h 长跑 14401 行误报）。
+        if dropRatioExceedsOnePercent(dropped: short.dropped, updates: short.displayUpdates) {
+            log("WARNING: drop ratio exceeds 1%")
+        }
     }
 }
 

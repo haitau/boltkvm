@@ -148,3 +148,16 @@ final class InFlightGate: @unchecked Sendable {
         semaphore.signal()
     }
 }
+
+/// 1% drop-ratio warning predicate. The denominator must count every display
+/// update (tile updates included), not just VideoToolbox frames: in
+/// auto-hybrid mode `encoded` only counts ProRes anchor/fallback frames, so a
+/// 4-drop startup transient over 19 encoded frames looked like >1% forever and
+/// printed a warning every 2 s for the whole 8h soak (14401 false alarms,
+/// 2026-12-20). Returns true only when dropped > 0 and dropped/(updates+dropped)
+/// strictly exceeds 1%.
+func dropRatioExceedsOnePercent(dropped: Int, updates: Int) -> Bool {
+    let total = updates + dropped
+    guard dropped > 0, total > 0 else { return false }
+    return Double(dropped) / Double(total) > 0.01
+}

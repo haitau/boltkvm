@@ -77,7 +77,7 @@
 
 | 计数 | 说明 |
 |---|---|
-| 14401 × `WARNING: drop ratio exceeds 1%` | **旧分母 bug**：`reportLine` 用 `d/(e+d)`，但 auto-hybrid 的 `encoded` 只计 ProRes 整帧（到点前 19）；累计 `dropped=4`（启动瞬态）→ 4/(19+4) 永远 >1%，现在 2 s 定时报告导致每 2 s 一条。非真实丢帧（逐窗 `stats.win dropped=0` 全程）。**待另开修复**，不应把这条当运行期丢帧。 |
+| 14401 × `WARNING: drop ratio exceeds 1%` | **旧分母 bug**：`reportLine` 用 `d/(e+d)`，但 auto-hybrid 的 `encoded` 只计 ProRes 整帧（到点前 19）；累计 `dropped=4`（启动瞬态）→ 4/(19+4) 永远 >1%，现在 2 s 定时报告导致每 2 s 一条。非真实丢帧（逐窗 `stats.win dropped=0` 全程）。**已随后修复**：`dropRatioExceedsOnePercent(dropped:updates:)` 用 `displayUpdates` 做分母且只看短窗（并加测试）；本报告原始日志里的 14401 条仍是旧代码产物。 |
 | 1 × `WARNING: decode latency P95 120.0ms exceeds 33ms budget` | 15 个整帧解码样本（>98% 输出走无 VT 解码的 tile 路），阈值 33 ms 是整帧解码预算；见 §3。 |
 | error / failed / panic | 0（客户端 `decode ... failed=0`；server 无 error/failed/panic 行）。 |
 
