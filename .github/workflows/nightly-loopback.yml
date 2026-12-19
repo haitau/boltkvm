@@ -1,6 +1,6 @@
 name: Nightly Loopback & Socket Tests
 
-# Runs the 9 real-loopback QUIC / real-socket helper IPC tests that are
+# Runs the 11 real-loopback QUIC / real-socket helper IPC tests that are
 # quarantined from per-PR CI (`ci.yml`) due to shared macos-26 runner load
 # jitter. Keeping them on a daily off-peak schedule + manual workflow_dispatch
 # prevents the core QUIC loopback & socket-framing regression surface from
@@ -28,7 +28,7 @@ jobs:
       - name: Toolchain
         run: swift --version && sw_vers
 
-      - name: Quarantined loopback & socket tests (9 cases)
+      - name: Quarantined loopback & socket tests (11 cases)
         run: >
           ./scripts/test.sh
-          --filter 'testQUICListenerSurvivesSessionCloseAndAcceptsReconnect|testQUICStreamErrorPreservesOriginalErrorAndLogsStructuredContext|testQUICConcurrentControlSendersKeepNonceOrder|testQUICLoopbackFourStreamsConcurrent|testHalfPacketAndBurstOverRealSocketStayFramed|testBulkFloodDoesNotHeadOfLineBlockControl|testMultiStreamIdleLanesSurviveAndFatalCloseExitsFast|testWrongKeyHandshakeRejectedOverQUIC|testClientConnectorCompletesQUICHandshake'
+          --filter 'testQUICListenerSurvivesSessionCloseAndAcceptsReconnect|testQUICStreamErrorPreservesOriginalErrorAndLogsStructuredContext|testQUICConcurrentControlSendersKeepNonceOrder|testQUICLoopbackFourStreamsConcurrent|testHalfPacketAndBurstOverRealSocketStayFramed|testBulkFloodDoesNotHeadOfLineBlockControl|testMultiStreamIdleLanesSurviveAndFatalCloseExitsFast|testWrongKeyHandshakeRejectedOverQUIC|testClientConnectorCompletesQUICHandshake|testQUICListenerSkipsClosedEngineInReadyQueue|testQUICListenerDoesNotStarveConnectionArrivingDuringStaleCleanup'
