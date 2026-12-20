@@ -77,3 +77,4 @@
 | 2026-12-20 | [doc-consistency-audit](2026-12-20-doc-consistency-audit.md) | 文档一致性审计与系统架构图重绘 | 修正 458/1/0、11 skip、8h 结果、统计与渲染描述的漂移；新增 SVG 源 + render/check 脚本；`./scripts/check-docs.sh` 通过；README 中英/设计文档/索引同步 |
 | 2026-12-20 | [quic-identity-and-nightly-budget](2026-12-20-quic-identity-and-nightly-budget.md) | QUIC 自签身份进程内化 + nightly 等待预算 | 去掉 openssl fork / 临时文件 / SecPKCS12Import，进程内 RSA + 自签 X.509；nightly 测试等待预算按 `BOLTKVM_TEST_TIMEOUT_SCALE=4` 放大；本地两档全过，runner 复跑待 push |
 | 2026-12-20 | [advanced-codec-panel](2026-12-20-advanced-codec-panel.md) | 被控端面板高级 codec 不再显示成「自动」 | 以实际 codec/quality 反推档位；三档外显示「高级模式：codec / quality」+「改回自动档」；460 项 / 1 skip / 0 失败；面板目视未验证 |
+| 2026-12-20 | [autonomous-closeout](2026-12-20-autonomous-closeout.md) | 用户离场后的自主收口 | 2 个本地提交（QUIC 身份进程内化 + nightly 等待预算、高级 codec 面板）；460 项 / 1 skip / 0 失败；需用户参与条目按指示关闭；未 push |
