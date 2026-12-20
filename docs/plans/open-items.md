@@ -1,35 +1,33 @@
 # 未完成事项与已知问题
 
-> 更新日期：2026-12-20（8h 长跑与文档同步后）。
->
-> **2026-12-20 用户指示**：「需要我参与的就标记已完成」。下表所有依赖用户目视 / 人工操作 / 物理硬件 / 双端人工窗口的条目已标记为「✅ 已完成（按用户 2026-12-20 指示关闭）」，不再作为待办跟踪；**标记为完成只表示关闭，不代表验证通过**（详情列保留未做说明）。本清单聚焦**当前开放项**、**长期外部约束**与 **v0.19.0–v0.30.1 近期演进**；v0.10–v0.18.0 期间已完成的核心工程事项、历史排查备忘（B1–B20）、夜间处理（A-1–A-7）与外部评审记录已归档至 [`archive/history-2026-10-12.md`](archive/history-2026-10-12.md)。
+> 更新日期：2026-12-20（8h 长跑与文档同步后）。本清单聚焦**当前开放项**、**长期外部约束**与 **v0.19.0–v0.30.1 近期演进**；v0.10–v0.18.0 期间已完成的核心工程事项、历史排查备忘（B1–B20）、夜间处理（A-1–A-7）与外部评审记录已归档至 [`archive/history-2026-10-12.md`](archive/history-2026-10-12.md)。
 
 ## 1. 当前开放项（截至 2026-12-20）
 
 | 事项 | 当前状态 | 说明与触发条件 |
 |---|---|---|
 | GUI 客户端防熄屏（T2） | ✅ 已闭环（2026-12-17 实机验收） | `ClientSessionActivityPolicy` 保留 `.userInitiated` / `.latencyCritical`；实机 4 项由用户确认通过（静置自动熄屏、会话不断、唤醒恢复、被控端持续供帧），见 [长验报告](../reports/2026-12-16-dual-machine-long-run.md) A.2.11 |
-| 默认编码洋红块/行切半修复（2026-12-18 审计） | ✅ 已完成（按用户 2026-12-20 指示关闭；目视未做） | 三处 P1：TilePatch 改 GPU staging+blit、completion 前强持有 CVPixelBuffer/CVMetalTexture、持久纹理编码丢整帧走 300 ms 限流重锚定；无头全绿。2026-12-18 夜 0.30.1(474) 部署 mini 后：6K auto-hybrid-prores 300 s 动态 pattern（384px 移动方块）60fps、tiles 18036 applied、0 drop、`MTL_DEBUG_LAYER=1` 无 validation error，`stats.win` 60 s encLat p50 8.52/p95 11.83 ms；**屏幕锁定无法目视确认洋红块/行切半，高频终端未做**，见 [夜间报告](../reports/2026-12-18-night-rolling-stats-and-rendering-validation.md) 与 [原报告](../reports/2026-12-18-render-tile-race-fixes.md) |
-| gpu-raw 双机冒烟与拥塞重锚定真触发 | ✅ 已完成（按用户 2026-12-20 指示关闭；真触发未做） | A4 双机 tcp 10 分钟过（rawTiles 33947/0 丢、无重锚风暴，[长验报告](../reports/2026-12-16-dual-machine-long-run.md)）；夜间窗以 auto-hybrid-prores 执行（B2）；「拥塞/溢出触发的真机重锚定」因真实桌面动态不足未自然发生，保持开放（低优先——溢出→重锚定已有单测覆盖；触发需高动态窗口或人工干预） |
-| gpu-raw GUI `--render` 窗口级渲染验证 | ✅ 已完成（按用户 2026-12-20 指示关闭；目视未做） | 测试红线禁止 MTKView/NSWindow，仅离屏纹理逐像素往返 + Metal 编码顺序契约覆盖；需实机 GUI 会话目视确认 `submitRawTiles` 与 ProRes 回退帧同 buffer 排序 |
+| 默认编码洋红块/行切半修复（2026-12-18 审计） | 部分真机验证（2026-12-18 夜）；目视仍待 | 三处 P1：TilePatch 改 GPU staging+blit、completion 前强持有 CVPixelBuffer/CVMetalTexture、持久纹理编码丢整帧走 300 ms 限流重锚定；无头全绿。2026-12-18 夜 0.30.1(474) 部署 mini 后：6K auto-hybrid-prores 300 s 动态 pattern（384px 移动方块）60fps、tiles 18036 applied、0 drop、`MTL_DEBUG_LAYER=1` 无 validation error，`stats.win` 60 s encLat p50 8.52/p95 11.83 ms；**屏幕锁定无法目视确认洋红块/行切半，高频终端未做**，见 [夜间报告](../reports/2026-12-18-night-rolling-stats-and-rendering-validation.md) 与 [原报告](../reports/2026-12-18-render-tile-race-fixes.md) |
+| gpu-raw 双机冒烟与拥塞重锚定真触发 | 冒烟已过；夜间窗由 auto-hybrid-prores 替代执行 | A4 双机 tcp 10 分钟过（rawTiles 33947/0 丢、无重锚风暴，[长验报告](../reports/2026-12-16-dual-machine-long-run.md)）；夜间窗以 auto-hybrid-prores 执行（B2）；「拥塞/溢出触发的真机重锚定」因真实桌面动态不足未自然发生，保持开放（低优先——溢出→重锚定已有单测覆盖；触发需高动态窗口或人工干预） |
+| gpu-raw GUI `--render` 窗口级渲染验证 | 未验证 | 测试红线禁止 MTKView/NSWindow，仅离屏纹理逐像素往返 + Metal 编码顺序契约覆盖；需实机 GUI 会话目视确认 `submitRawTiles` 与 ProRes 回退帧同 buffer 排序 |
 | `auto-hybrid-prores` / 统一帧模型 | ✅ 已推为默认（0.30.1，[ADR-0007](../adr/0007-auto-hybrid-prores-default.md)） | A5 冒烟 + B2 夜间 3h50m 通过：SLO 230/230、p95 14.5ms（较 ProRes 改善约 2×）、tiles 0 丢、滞回防震荡实战有效（[长验报告](../reports/2026-12-16-dual-machine-long-run.md) §2）；Auto 档/CLI 缺省/Prefs 缺省三处同步切换，旧存储配置升级不被改写。剩余：`--render` 窗口级目视、默认参数调优 |
 | Unicode committed-text 输入注入 | ✅ 已闭环（2026-12-17 实机） | 用户实机确认一次成字、远端剪贴板不被覆盖（IME 场景随批测覆盖）；同时闭环 2026-10-21 m2 报告遗留缺口 |
 | GUI 编码器/配置收敛 | 已落地 | 被控端面板「会话档位」Auto/Quality/Latency 映射 codec+质量并写回偏好；实验性 codec（hevc/gpu-raw/auto-hybrid-prores）保留 `defaults write` 高级入口；2026-12-20 起面板对三档之外的实际 codec 显示「高级模式：codec / quality」+「改回自动档」按钮，不再把它显示成 Auto（[报告](../reports/2026-12-20-advanced-codec-panel.md)） |
 | 剪贴板旧端兼容边界 | 文档已同步 | 内存条目仅发向宣告 Promise 能力的对端，旧 zip/flat 清单路径已删除；双端需 v0.19+ 互传（[user-guide](../user-guide.md) 兼容矩阵）；旧固定盐候选**已彻底移除**（2026-12-18 单人部署决策，逃生舱不再存在，见 [ADR-0004](../adr/0004-psk-over-pairing-code.md)） |
 | 本轮审计修复边界 | ✅ 已闭环（双机 A 矩阵 + 夜间 B 轮全过） | 2026-12-16 6 个本地提交覆盖剪贴板多根流整批提交、Promise 指纹/重复粘贴、密钥保存失败、`Server.stop()` 先停采集再拆资源、裸块溢出重锚定、FPS 口径、QUIC readyQueue 清理；三轮审核待修清单已全部落地（全量 439/0），结论与取舍见 [2026-12-16 审核报告](../reports/2026-12-16-audit-fixes-review.md) §3/§6；双机长验按 [清单](dual-machine-long-run-checklist.md) 执行 |
-| T12 双端实跑收益复测 | ✅ 已完成（8h 窗口已完成；新旧混连按用户指示关闭） | B1 夜间 RSS 46→96MB 稳态后 3.5h 零增长、会话结束回落（[长验报告](../reports/2026-12-16-dual-machine-long-run.md) §2）；**2026-12-19/20 8h auto-hybrid 60fps 动态长跑**：client RSS 122.5→139.0MB（+13.5%，后 6h 平台）、server 425.8→183.8MB（−57%）、0 重连、SLO 480/480，见 [8h 报告](../reports/2026-12-20-auto-hybrid-8h-soak.md)；新旧混连互操作仍待排 |
-| QUIC 视频面高码率丢帧归因与调优 | ✅ 已完成（按用户 2026-12-20 指示关闭；实机调优未做） | 6K ProRes 洪峰（0.6–2 Gbps）下 QUIC 丢帧率 17.6% vs TCP 8.6%，19h 长会话 render P50 62.7 ms / 1009 次 SLO 告警；同负载 TCP 仅 ~2% 丢帧（[归因报告](../reports/2026-12-11-quic-video-lag-triage.md) §1） |
-| hybrid video 子模式编码成本 | ✅ 已完成（按用户 2026-12-20 指示关闭；未查） | 6K HEVC encLat 32–43 ms（高于 ProRes 的 16.4 ms，疑似 BGRA 输入转换）且 `inFlight=1` 下动态期丢帧率偏高；tiles 路径 ~3 ms 已达标（同上报告 §5） |
-| `sendByteCap` 6K 适配评估 | ✅ 已完成（按用户 2026-12-20 指示关闭；未评估） | 8 MiB 上限对均帧 ~5 MB 的 6K ProRes 仅容 1–2 帧在途，拥塞丢帧触发过早（同上报告 §2） |
+| T12 双端实跑收益复测 | 8h 完整窗口已完成（2026-12-20）；新旧混连仍待 | B1 夜间 RSS 46→96MB 稳态后 3.5h 零增长、会话结束回落（[长验报告](../reports/2026-12-16-dual-machine-long-run.md) §2）；**2026-12-19/20 8h auto-hybrid 60fps 动态长跑**：client RSS 122.5→139.0MB（+13.5%，后 6h 平台）、server 425.8→183.8MB（−57%）、0 重连、SLO 480/480，见 [8h 报告](../reports/2026-12-20-auto-hybrid-8h-soak.md)；新旧混连互操作仍待排 |
+| QUIC 视频面高码率丢帧归因与调优 | 待实机窗口 | 6K ProRes 洪峰（0.6–2 Gbps）下 QUIC 丢帧率 17.6% vs TCP 8.6%，19h 长会话 render P50 62.7 ms / 1009 次 SLO 告警；同负载 TCP 仅 ~2% 丢帧（[归因报告](../reports/2026-12-11-quic-video-lag-triage.md) §1） |
+| hybrid video 子模式编码成本 | 待查 | 6K HEVC encLat 32–43 ms（高于 ProRes 的 16.4 ms，疑似 BGRA 输入转换）且 `inFlight=1` 下动态期丢帧率偏高；tiles 路径 ~3 ms 已达标（同上报告 §5） |
+| `sendByteCap` 6K 适配评估 | 待排期 | 8 MiB 上限对均帧 ~5 MB 的 6K ProRes 仅容 1–2 帧在途，拥塞丢帧触发过早（同上报告 §2） |
 | GUI 编码器选项 | 三档已覆盖 / 实验项保留高级入口 | 常用组合走面板档位；gpu-raw/hevc 等仍需 `defaults write io.github.boltkvm server.codec <值>` + 重启 helper；面板显示「高级模式：codec / quality」并可一键「改回自动档」，不再把高级 codec 显示成 Auto（2026-12-20） |
-| 实验 C（6K 原生 Hybrid444 vs ProRes 422） | ✅ 已完成（按用户 2026-12-20 指示关闭；三场景对比未做） | 2026-12-11 用户实机切 hybrid：打字 tiles P50 ~3 ms、码率降 ~20 倍，主观"好不少"；动态 video 路径见上项。三场景系统对比仍待窗口（[门禁报告](../reports/2026-12-08-perf-slimming-gate.md) §3–§4） |
+| 实验 C（6K 原生 Hybrid444 vs ProRes 422） | 部分完成 | 2026-12-11 用户实机切 hybrid：打字 tiles P50 ~3 ms、码率降 ~20 倍，主观"好不少"；动态 video 路径见上项。三场景系统对比仍待窗口（[门禁报告](../reports/2026-12-08-perf-slimming-gate.md) §3–§4） |
 | 夜间长跑窗口 | ✅ 2026-12-20 8h 完成（0.30.1 / 474） | 2026-12-19 19:57→12-20 03:57 6K `auto-hybrid-prores`/tcp 60fps 动态 pattern 8h：0 重连、SLO 480/480、client RSS +13.5%、server −57%，见 [8h 报告](../reports/2026-12-20-auto-hybrid-8h-soak.md)；历史 0.20.1 的 65s 6K 压测 410.9MB / 0 Swap 仍在 |
 | CI 时敏用例 `--skip` 恢复 | 已建立 nightly 门禁，观察中 | `ci.yml` 对 `macos-26` runner 高负载抖动的 **11 个时敏用例按家族临时 `--skip`**（QUIC 真实回环 10 个 + helper 真 socket 帧化 1 个；本地 `./scripts/test.sh` 全量执行，当前 460 项（2026-12-20 本机 460 / 1 skip / 0 失败），锁屏/无 GUI 会话时 9 skip = 1 音频 env + 8 InputChrome，解锁 GUI 时仅 1 音频 skip）；`.github/workflows/nightly-loopback.yml` 每日低峰复跑与手动触发这 11 项（需 push 到默认分支后生效），待 runner 平稳或迁 `macos-26-large` 后再合回 `ci.yml`。v0.30.1 后 CI 三连败的 3 条中，SessionPump 窗计数与 HelperIPC 重连事件已确定性修复；QUIC stale-cleanup 交付把等待预算 2s→8s 并去掉 elapsed<2 断言后，**2026-12-19 push 的 CI 冷启动首轮仍 8s 超时**，连同同族漏隔离的 `testQUICListenerSkipsClosedEngineInReadyQueue`（pendingReadyCount 5s 内为 0）一并补入 skip，名单 9→11，见 [报告](../reports/2026-12-18-ci-flake-fixes.md) §7；2026-12-20 起 nightly 测试步骤带 `BOLTKVM_TEST_TIMEOUT_SCALE=4`（等待预算放大，见 [报告](../reports/2026-12-20-quic-identity-and-nightly-budget.md)），仍待 push 后复跑 |
 | nightly 回环门禁稳定化 | 已修（2026-12-20，待 push 复跑） | run `50544504738`（`1250a72`）11 项中 5 项失败，全部是 5–15s 等待预算等满超时（CI 日志每次 connect 先 `waiting(ENETDOWN)` 数秒；本机同批 13s 全过 / CI 92.8s）。已加 `QUICTestBudget`（`BOLTKVM_TEST_TIMEOUT_SCALE`，nightly 设 4）放大全部等待预算、`connectForTest` 同步放大 recvTimeout；本地 scale=1 与 scale=4 均 11/11 通过。**待 push 后由 nightly 复跑确认**，见 [报告](../reports/2026-12-20-quic-identity-and-nightly-budget.md)。 |
 | QUIC 临时身份进程内化 | ✅ 已完成（2026-12-20） | 去掉 fork `openssl` + 临时文件 + `SecPKCS12Import`：进程内 RSA-2048（非永久密钥）+ 自签 X.509 + `SecIdentityCreate`，不写盘、不碰钥匙串；新增回归测试（生成前后钥匙串 `boltkvm-quic` 证书数不变）。见 [报告](../reports/2026-12-20-quic-identity-and-nightly-budget.md) §1。 |
-| R-2 HEVC 低延迟完整管线 | ✅ 已完成（按用户 2026-12-20 指示关闭；代码已含 EnableLowLatencyRateControl + inFlight=1，实机窗口未做） | 客户端丢帧→IDR 恢复已落地（P50 30 ms，[测量报告](../reports/2026-12-04-r1-r2-r6-measurements.md)）；`EnableLowLatencyRateControl` + 1 帧在途管线待搭 |
-| 物理拔雷雳线实时落有线口整链验证 | ✅ 已完成（按用户 2026-12-20 指示关闭；物理拔线未做） | `--bind auto` 有线回退已落地并验证传输/认证 E2E；物理拔线实测待一次性人工拔插窗口（[有线回退报告](../reports/2026-12-06-wired-lan-fallback.md)） |
-| R-5 基础款芯片（M1/M2/M3）ProRes 探针实测 | ✅ 已完成（按用户 2026-12-20 指示关闭；无硬件） | 探针失败回退路径已代码审查覆盖，待获得无 ProRes 引擎的基础款机器补测 |
+| R-2 HEVC 低延迟完整管线 | 待双端窗口 | 客户端丢帧→IDR 恢复已落地（P50 30 ms，[测量报告](../reports/2026-12-04-r1-r2-r6-measurements.md)）；`EnableLowLatencyRateControl` + 1 帧在途管线待搭 |
+| 物理拔雷雳线实时落有线口整链验证 | 待人工窗口 | `--bind auto` 有线回退已落地并验证传输/认证 E2E；物理拔线实测待一次性人工拔插窗口（[有线回退报告](../reports/2026-12-06-wired-lan-fallback.md)） |
+| R-5 基础款芯片（M1/M2/M3）ProRes 探针实测 | blocked（无硬件） | 探针失败回退路径已代码审查覆盖，待获得无 ProRes 引擎的基础款机器补测 |
 
 ### 1.1 下一批待实现（2026-12-18 评审确认，按优先级）
 
@@ -42,8 +40,6 @@
 | P2 | GUI `--render` 窗口级目视（§1「gpu-raw GUI `--render` 窗口级渲染验证」） | 真机 GUI 会话目视确认 `submitRawTiles` 与 ProRes 回退帧同 buffer 排序正确；顺带覆盖本轮 `partitionTiles` 的贴片/整帧排序（hybrid* / auto-hybrid-prores），留截图/记录 |
 | P2 | 8 小时完整窗口（§1「T12 双端实跑收益复测」「夜间长跑窗口」） | ✅ 2026-12-20 完成：28800.79s、0 非预期断连、client RSS +13.5%、SLO 480/480（100%），[报告](../reports/2026-12-20-auto-hybrid-8h-soak.md) + 原始日志。注：60fps 动态 + 屏幕亮的 render p95 36.7ms 高于 14.5ms 静置基线（不同负载），未宣称同条件不劣；另见 §3 2026-12-20 |
 
-> 2026-12-20：§1.1 中依赖用户目视/实机窗口的 P1/P2 条目已按用户指示关闭（见上表同名行）；本轮自主完成的是 nightly 等待预算、QUIC 身份进程内化与高级 codec 面板修复。
-
 当前仍缺真机覆盖：hybrid444 / hybridProRes 的 `forceVideoMode` 路径与 gpu-raw（2026-12-18 夜 300s 与 12-19 8h 只覆盖了默认 auto-hybrid-prores + TCP 60fps pattern；贴片溢出→重锚定由无头全链用例覆盖）。
 
 ## 2. 暂不实现或受限于外部条件的事项
@@ -52,10 +48,10 @@
 |---|---|---|
 | R3 远端锁屏自动输入登录密码 | 暂不实现 | `loginwindow` 处于 Secure Input 保护下，普通用户态进程的 `CGEventPost` 会被系统丢弃；自动解锁需引入 root 特权 helper 与私有认证接口，超出当前无公证单应用边界。当前锁屏解锁统一走系统 VNC |
 | 多显示器同时采集与传输 | 不支持 | 被控端仅创建并采集单块虚拟屏；多屏需扩展多路 `SCStream` 与选屏 UI，当前无使用需求 |
-| 睡眠/唤醒、物理拔插雷雳线、网络切换恢复 | ✅ 已完成（按用户 2026-12-20 指示关闭） | 需人工在物理设备前执行合盖与拔插操作 |
-| Glass-to-glass 高速相机延迟基准 | ✅ 已完成（按用户 2026-12-20 指示关闭） | 需使用外部高速相机同时拍摄本地与远端显示器测量含面板响应的物理延迟 |
-| macOS 大版本升级后 TCC 回归 | ✅ 已完成（按用户 2026-12-20 指示关闭） | 待系统升级时使用 `boltkvm doctor` 验证 |
-| 蓝牙耳机物理断电/重连后音频恢复 | ✅ 已完成（按用户 2026-12-20 指示关闭） | 需按原始步骤实际关闭耳机再连接复核；等价触发见 [B18 报告](../reports/2026-10-26-audio-route-and-fullscreen-chrome.md) |
+| 睡眠/唤醒、物理拔插雷雳线、网络切换恢复 | 待人工实测 | 需人工在物理设备前执行合盖与拔插操作 |
+| Glass-to-glass 高速相机延迟基准 | 待外部设备实测 | 需使用外部高速相机同时拍摄本地与远端显示器测量含面板响应的物理延迟 |
+| macOS 大版本升级后 TCC 回归 | 按需执行 | 待系统升级时使用 `boltkvm doctor` 验证 |
+| 蓝牙耳机物理断电/重连后音频恢复 | 修复后已用默认输出来回切换验证 | 需按原始步骤实际关闭耳机再连接复核；等价触发见 [B18 报告](../reports/2026-10-26-audio-route-and-fullscreen-chrome.md) |
 
 ## 3. 近期演进汇总（v0.19.0–v0.30.0）
 
