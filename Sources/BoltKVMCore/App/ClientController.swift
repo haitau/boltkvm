@@ -185,14 +185,13 @@ final class ClientController: NSWindowController, NSWindowDelegate {
             self.statsText = text
             self.refreshToolbarStatus()
         }
-        // Server → client operational notices (e.g. input-injection permission
-        // lost on the remote): put them where the user actually looks — the
-        // status line — until the next state/stats refresh replaces them.
+        // 状态行提示：服务器 notice（如被控端输入注入权限失效）与本地剪贴板
+        // 失败共用 —— 放在用户会看的状态行，直到下一次 state/stats 刷新覆盖。
         session?.onNotice = { [weak self] text in
             guard let self else { return }
             self.stateText = text
             self.refreshToolbarStatus()
-            log("server notice: \(text)")
+            log("notice: \(text)")
         }
         // T7: 远端光标同步接线。provider 由本控制器回答「指针在不在远端画面
         // 里、有没有悬在 HUD 上」；mouseMoved 监视器保证进出画面的瞬间刷新。

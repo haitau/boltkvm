@@ -1192,4 +1192,21 @@ final class ClipboardTests: XCTestCase {
         XCTAssertGreaterThan(ClipboardSync.diskReserve, 0)
         XCTAssertEqual(ClipboardSync.promiseMarker, 0xC1)
     }
+
+    /// 剪贴板失败必须通过 onFailure 回调给 UI（不再只写日志）。
+    func testClipboardFailureCallbackFiresOnMalformedOffer() throws {
+        let (a, b) = try makeSocketPair()
+        defer { a.close(); b.close() }
+        let sync = ClipboardSync(transport: a, enabled: false)
+        let got = expectation(description: "onFailure called")
+        nonisolated(unsafe) var message: String?
+        sync.onFailure = { text in
+            message = text
+            got.fulfill()
+        }
+        // promiseMarker + Kind.offer，但载荷不足 → rejected malformed offer
+        sync.handleClipboard(Data([ClipboardSync.promiseMarker, PromiseFrame.Kind.offer.rawValue, 0]))
+        wait(for: [got], timeout: 2)
+        XCTAssertEqual(message, "收到无法解析的剪贴板数据")
+    }
 }

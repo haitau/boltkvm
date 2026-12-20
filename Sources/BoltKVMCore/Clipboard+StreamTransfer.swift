@@ -11,14 +11,14 @@ extension ClipboardSync {
     func sendStreamOffer(_ urls: [URL]) {
         guard let built = Self.buildStreamManifest(urls: urls) else { return }
         guard StreamManifest.isSafe(built.manifest, maxTransferBytes: maxTransferBytes) else {
-            log("clipboard: refused folder copy; manifest rejected by safety checks")
+            log("clipboard: refused folder copy; manifest rejected by safety checks"); onFailure?("文件夹清单未通过安全校验，未发送")
             return
         }
         let json: Data
         do { json = try JSONEncoder().encode(built.manifest) } catch { return }
         let id = allocTransferID()
         do { try sendBegin(id, json: json) }
-        catch { log("clipboard: file offer failed: \(error)"); return }
+        catch { log("clipboard: file offer failed: \(error)"); onFailure?("发送失败：\(error.localizedDescription)"); return }
         promisedItems.removeAll()
         promisedItems[id] = PromisedItem(source: .stream(manifest: built.manifest,
                                                          manifestData: json, roots: built.roots))
@@ -44,7 +44,7 @@ extension ClipboardSync {
         for (index, entry) in manifest.entries.enumerated() where !entry.isDirectory {
             guard let url = Self.localURL(for: entry.path, roots: roots),
                   let handle = try? FileHandle(forReadingFrom: url) else {
-                log("clipboard: source unreadable for \(entry.path); aborting transfer \(id)")
+                log("clipboard: source unreadable for \(entry.path); aborting transfer \(id)"); onFailure?("源文件不可读，已中止传输")
                 sendFileAbort(id); return
             }
             try? handle.close()
@@ -77,7 +77,7 @@ extension ClipboardSync {
             let json = payload.subdata(in: (payload.startIndex + 9)..<(payload.startIndex + 9 + length))
             let stream = StreamManifest.decode(json)
             guard let stream, StreamManifest.isSafe(stream, maxTransferBytes: maxTransferBytes) else {
-                log("clipboard: rejected unsafe or unsupported file manifest")
+                log("clipboard: rejected unsafe or unsupported file manifest"); onFailure?("文件清单未通过安全校验，已忽略")
                 sendFileAbort(id); return
             }
             if let existing = incomingStreams[id] { existing.activate(); return }  // 激活，幂等
@@ -97,7 +97,7 @@ extension ClipboardSync {
             // P1：每个到达的字节块都是进度，续期粘贴等待的无进度 deadline。
             for waiter in streamWaiters[id] ?? [] { waiter.renew(seconds: Self.fileFetchStallSeconds) }
             if stream.didFail {
-                log("clipboard: stream transfer \(id) failed; aborting")
+                log("clipboard: stream transfer \(id) failed; aborting"); onFailure?("文件传输失败")
                 sendFileAbort(id); completeStream(id: id, urls: nil)
             }
         case FilePhase.end.rawValue:
@@ -107,7 +107,7 @@ extension ClipboardSync {
                 log("clipboard: stream transfer applied, \(urls.count) item(s) in \(stream.destination.path)")
                 completeStream(id: id, urls: urls)
             } else {
-                log("clipboard: stream transfer failed verification; nothing pasted")
+                log("clipboard: stream transfer failed verification; nothing pasted"); onFailure?("文件校验失败，未粘贴")
                 stream.abort(); completeStream(id: id, urls: nil)
             }
         case FilePhase.request.rawValue:
@@ -115,7 +115,7 @@ extension ClipboardSync {
         case FilePhase.abort.rawValue:
             incomingStreams[id]?.abort()
             completeStream(id: id, urls: nil)   // P1：无论流是否已注册，秒级唤醒粘贴 Waiter
-            log("clipboard: peer aborted the file transfer")
+            log("clipboard: peer aborted the file transfer"); onFailure?("对方中止了文件传输")
         default:
             log("clipboard: unknown file phase \(phase)")
         }

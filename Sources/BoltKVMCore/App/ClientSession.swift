@@ -155,9 +155,8 @@ final class ClientSession: @unchecked Sendable {
     var requestedConfig: SessionConfig?
     /// Real stream size, reported once the server describes its format.
     var onFormat: ((Int, Int, ColorMode) -> Void)?
-    /// Server → client operational notice (`.notice`): e.g. input-injection
-    /// permission lost on the remote, surfaced in the client's status line.
-    /// Delivered on the main thread.
+    /// 状态行提示：服务器 `.notice`（如被控端输入注入权限失效）与本地剪贴板
+    /// 失败（`ClipboardSync.onFailure`）共用，客户端状态行显示。主线程投递。
     var onNotice: ((String) -> Void)?
     /// 缺密钥分支的测试注入点：nil（默认）= 走真实解析（`secret` 参数 →
     /// $BOLTKVM_KEY → ~/.boltkvm-key）；非 nil 时它的返回值替代真实解析
@@ -293,7 +292,18 @@ final class ClientSession: @unchecked Sendable {
                         self.installAudioRouteCallbacks(player, connection: c)
                         log("audio: wire format \(fmt == .int24 ? "int24" : "int16") at 48 kHz")
                     }
-                    link.onClipboardCreated = { [weak self] sync in self?.clipboard = sync }
+                    link.onClipboardCreated = { [weak self] sync in
+                        guard let self else { return }
+                        self.clipboard = sync
+                        // 剪贴板失败不再只写日志：接到状态行提示（与服务器
+                        // notice 同一条通道），过期会话的迟到回调丢弃。
+                        sync.onFailure = { [weak self] message in
+                            DispatchQueue.main.async { [weak self] in
+                                guard let self, self.isCurrent(gen) else { return }
+                                self.onNotice?("剪贴板：" + message)
+                            }
+                        }
+                    }
                     link.onAuthenticated = { derivedKey in
                         // 指纹前缀与服务端广播的 TXT `fp` 同源（见
                         // ClientConnector.onAuthenticated）：归到匹配的保存主机上，

@@ -97,7 +97,7 @@ extension ClipboardSync {
         if uti == Self.fileURLType {
             guard let slot else { return }
             guard let urls = waitStreamMaterialize(id: slot.transferID) else {
-                log("clipboard: lazy fetch of transfer \(slot.transferID) failed or timed out")
+                log("clipboard: lazy fetch of transfer \(slot.transferID) failed or timed out"); onFailure?("粘贴失败：拉取超时或失败")
                 return
             }
             guard slot.rootIndex < urls.count else { return }
@@ -105,7 +105,7 @@ extension ClipboardSync {
         } else {
             guard let id, let bundleData = waitPromiseData(id: id),
                   let bundle = ClipboardBundle.decode(bundleData) else {
-                log("clipboard: lazy fetch of transfer \(id.map(String.init) ?? "?") failed or timed out")
+                log("clipboard: lazy fetch of transfer \(id.map(String.init) ?? "?") failed or timed out"); onFailure?("粘贴失败：拉取超时或失败")
                 return
             }
             if let entry = bundle.entries.first(where: { $0.uti == uti }) {

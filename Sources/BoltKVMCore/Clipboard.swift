@@ -77,6 +77,10 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
     /// 对端可能仍来拉取的条目；新复制取代全部旧承诺（粘贴板项已被替换）。
     var promisedItems: [UInt32: PromisedItem] = [:]
     var onSent: ((String) -> Void)?
+    /// 面向用户的失败提示（剪贴板队列线程/主线程回调）：GUI 接到状态行显示。
+    /// 只报用户能感知的失败（发送失败、粘贴超时、数据异常、超限），不报跳过
+    /// 的 Universal Clipboard / 隐藏类型等正常过滤。
+    var onFailure: ((String) -> Void)?
 
     init(transport: SessionTransport, enabled: Bool, maxItemBytes: Int = ClipboardSync.defaultMaxItemBytes,
          maxTransferBytes: Int64 = 0) {
@@ -273,11 +277,11 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
                 log("clipboard: \(doneLog)")
                 if let doneSent { self?.onSent?(doneSent) }
             } catch {
-                log("clipboard: file end send failed: \(error)")
+                log("clipboard: file end send failed: \(error)"); self?.onFailure?("文件传输结束帧发送失败")
                 self?.sendFileAbort(id)
             }
         }, onError: { [weak self] error in
-            log("clipboard: file send failed: \(error)")
+            log("clipboard: file send failed: \(error)"); self?.onFailure?("文件传输失败：\(error.localizedDescription)")
             self?.sendFileAbort(id)
         })
     }
@@ -298,7 +302,7 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
     func sendItemPromise(entries: [ClipboardBundle.Entry], label: String) {
         let bundleBytes = ClipboardBundle(entries: entries).encode()
         guard bundleBytes.count <= maxItemBytes else {
-            log("clipboard: skipped \(label); \(bundleBytes.count) B exceeds the \(maxItemBytes >> 20) MB item limit")
+            log("clipboard: skipped \(label); \(bundleBytes.count) B exceeds the \(maxItemBytes >> 20) MB item limit"); onFailure?("条目超过 \(maxItemBytes >> 20) MB 上限，未发送")
             return
         }
         let contentHash = Self.hash(bundleBytes)
@@ -319,7 +323,7 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
             inline: entries.filter { $0.data.count <= Self.promiseInlineBytes },
             contentSHA256: Self.contentDigest(bundleBytes))
         do { try conn.send(packet(type: .clipboard, payload: offer.encode())) }
-        catch { log("clipboard: offer send failed: \(error)"); return }
+        catch { log("clipboard: offer send failed: \(error)"); onFailure?("发送失败：\(error.localizedDescription)"); return }
         lastSentHash = contentHash
         // 这次复制取代更早的承诺：对端粘贴板刚被替换，旧的永不会被请求。
         promisedItems.removeAll()
@@ -371,7 +375,7 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
         case PromiseFrame.Kind.offer.rawValue:
             guard let offer = PromiseFrame.Offer.decode(payload),
                   offer.totalBytes >= 0, offer.totalBytes <= Int64(maxItemBytes) else {
-                log("clipboard: rejected malformed offer"); return
+                log("clipboard: rejected malformed offer"); onFailure?("收到无法解析的剪贴板数据"); return
             }
             peerPromiseCapable = true   // Offer 本身即证明对端会说 promise 方言
             applyOffer(offer)
@@ -380,7 +384,7 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
             fulfilDataPromise(payload.readUInt32BE(payload.startIndex + 2))
         case PromiseFrame.Kind.data.rawValue:
             guard let frame = PromiseFrame.decodeData(payload) else {
-                log("clipboard: rejected malformed promise data"); return
+                log("clipboard: rejected malformed promise data"); onFailure?("收到无法解析的剪贴板数据"); return
             }
             appendPromiseData(frame)
         case PromiseFrame.Kind.cancel.rawValue:
@@ -399,7 +403,7 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
     private func appendPromiseData(_ frame: PromiseFrame.DataChunk) {
         guard frame.total >= 0, frame.total <= Int64(maxItemBytes), frame.offset >= 0,
               frame.offset <= frame.total, frame.chunk.count <= frame.total - frame.offset else {
-            log("clipboard: rejected out-of-bounds promise data (transfer \(frame.id))")
+            log("clipboard: rejected out-of-bounds promise data (transfer \(frame.id))"); onFailure?("剪贴板数据越界，已忽略")
             return
         }
         guard let promise = pendingDataPromises[frame.id] else {
@@ -407,7 +411,7 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
             return
         }
         guard promise.append(frame.chunk) else {
-            log("clipboard: promise \(frame.id) overflowed its declared size; cancelling")
+            log("clipboard: promise \(frame.id) overflowed its declared size; cancelling"); onFailure?("剪贴板数据超出声明大小，已取消")
             pendingDataPromises[frame.id] = nil
             deliver(id: frame.id, &dataWaiters, nil as Data?)
             sendCancel(frame.id)
