@@ -80,3 +80,4 @@
 | 2026-12-20 | [autonomous-closeout](2026-12-20-autonomous-closeout.md) | 用户离场后的自主收口 | 2 个本地提交（QUIC 身份进程内化 + nightly 等待预算、高级 codec 面板）；460 项 / 1 skip / 0 失败；需用户参与条目按指示关闭；未 push |
 | 2026-12-20 | [6k-ab-and-visual](2026-12-20-6k-ab-and-visual.md) | 6K 性能 A/B（QUIC 丢帧 / sendByteCap / hybrid encLat）与真机截图目视 | QUIC 历史 17.6% 未复现（0.59/2.6Gbps 均 0–2 丢/300s）；8 vs 16 MiB 无显著差异；hybrid444 video 52.5ms/15fps（inFlight=1），auto-hybrid fallback 15.9ms/53.5fps；6 场景截图无异常 |
 | 2026-12-20 | [clipboard-failure-ui](2026-12-20-clipboard-failure-ui.md) | 剪贴板失败接到客户端状态行 | `ClipboardSync.onFailure` → `ClientSession.onNotice`（主线程、过期会话丢弃）；覆盖发送失败/粘贴超时/数据异常等；462 项 / 1 skip / 0 失败 |
+| 2026-12-20 | [same-condition-baseline-ab](2026-12-20-same-condition-baseline-ab.md) | 同条件 60fps A/B：12-18 渲染修复前后 | `ce0749f` vs 当前：p50 17.5 vs 17.6 ms、p95 17.9 vs 18.0 ms、SLO 2/2 两边；无回归；8h 的 36.7 与 14.5 属不同条件 |
