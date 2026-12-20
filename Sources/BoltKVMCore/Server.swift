@@ -219,12 +219,23 @@ final class Server: NSObject, SCStreamOutput {
         // with a counting closure and never lock a real screen (A-6).
         self.lockScreen = lockScreenHandler
         self.inFlight = InFlightGate(value: pipeline.inFlightBudget)
-        self.sendByteCap = pipeline.sendByteCap
+        self.sendByteCap = Self.effectiveSendByteCap(default: pipeline.sendByteCap)
         let statsPath = ProcessInfo.processInfo.environment["BOLTKVM_STATS_JSONL"]
         self.statsJSONPath = (statsPath?.isEmpty == false) ? statsPath : nil
         super.init()
     }
 
+    /// sendByteCap 的实测阀门：`BOLTKVM_SEND_BYTE_CAP_MB` 覆盖策略默认值
+    /// （不设/非法 → 用默认）。6K 帧 ~5.4 MB 时 8 MiB 只容 1 帧在途；用它做
+    /// 8 vs 16 MiB 的 A/B，不重新编译各策略。
+    static func effectiveSendByteCap(default defaultValue: Int,
+                                     environment: [String: String] = ProcessInfo.processInfo.environment) -> Int {
+        guard let raw = environment["BOLTKVM_SEND_BYTE_CAP_MB"],
+              let mb = Int(raw), mb > 0, mb <= 1024 else { return defaultValue }
+        return mb << 20
+    }
+
+    /// Which screen `start()` may capture. Extracted as a pure decision so the
     /// Which screen `start()` may capture. Extracted as a pure decision so the
     /// tests can pin the T1 guard without ScreenCaptureKit: the fallback to the
     /// largest display is only legal when `allowFallbackDisplay` says so.
