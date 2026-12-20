@@ -75,3 +75,4 @@
 | 2026-12-18 | [quic-identity-keychain-pollution](2026-12-18-quic-identity-keychain-pollution.md) | QUIC 临时身份污染登录钥匙串 | `SecPKCS12Import` 默认入库致 725 张 boltkvm-quic + 6 probe 证书与 732 个私钥残留；改 `kSecImportToMemoryOnly`；本机 + mini 清理并核对 `BoltKVM Local` 签名仍有效 |
 | 2026-12-20 | [auto-hybrid-8h-soak](2026-12-20-auto-hybrid-8h-soak.md) | 6K auto-hybrid-prores/tcp 8h 动态长跑 | 28800.79s、SLO 480/480、0 重连、client RSS +13.5%、server −57%、运行期 0 丢；render p95 36.7 ms（60fps 动态，负载不同于 14.5 ms 静置基线） |
 | 2026-12-20 | [doc-consistency-audit](2026-12-20-doc-consistency-audit.md) | 文档一致性审计与系统架构图重绘 | 修正 458/1/0、11 skip、8h 结果、统计与渲染描述的漂移；新增 SVG 源 + render/check 脚本；`./scripts/check-docs.sh` 通过；README 中英/设计文档/索引同步 |
+| 2026-12-20 | [quic-identity-and-nightly-budget](2026-12-20-quic-identity-and-nightly-budget.md) | QUIC 自签身份进程内化 + nightly 等待预算 | 去掉 openssl fork / 临时文件 / SecPKCS12Import，进程内 RSA + 自签 X.509；nightly 测试等待预算按 `BOLTKVM_TEST_TIMEOUT_SCALE=4` 放大；本地两档全过，runner 复跑待 push |

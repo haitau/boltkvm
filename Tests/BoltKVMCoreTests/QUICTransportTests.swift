@@ -35,6 +35,22 @@ private func sequencedPayload(_ seq: Int64, extra: Int = 0) -> Data {
     return body
 }
 
+/// 测试等待预算。GitHub 共享 `macos-26` runner 的回环 QUIC 冷启动实测可慢到
+/// 十几秒（2026-12-19 nightly run 50544504738：11 条里 5 条在 5–15 s 预算上
+/// 超时；本机同批 13 s 全过，日志里每次 connect 都先 waiting(ENETDOWN) 数秒）。
+/// 等待预算按环境变量 `BOLTKVM_TEST_TIMEOUT_SCALE` 放大；本地默认 1（口径
+/// 不变），nightly 工作流设 4。只放大「等多久」，不改变任何行为断言。
+enum QUICTestBudget {
+    static let scale: Double = {
+        guard let raw = ProcessInfo.processInfo.environment["BOLTKVM_TEST_TIMEOUT_SCALE"],
+              let value = Double(raw), value.isFinite, value > 0 else { return 1 }
+        return min(value, 16)
+    }()
+    static func seconds(_ base: Double) -> Double { base * scale }
+    static func intSeconds(_ base: Double) -> Int { Int((base * scale).rounded(.up)) }
+    static func deadline(_ base: Double) -> DispatchTime { .now() + base * scale }
+}
+
 final class QUICTransportTests: XCTestCase {
     private let testSecret = "t10-quic-loopback-key"
 
@@ -44,10 +60,19 @@ final class QUICTransportTests: XCTestCase {
     /// 的捕获口径与本文件既有测试一致。
     private func handshakeServerSide(conn: SessionTransport) -> (config: SessionConfig?, error: Error?) {
         do {
-            return (try authenticateServer(conn: conn, secret: testSecret, timeoutSeconds: 5), nil)
+            return (try authenticateServer(conn: conn, secret: testSecret, timeoutSeconds: QUICTestBudget.intSeconds(5)), nil)
         } catch {
             return (nil, error)
         }
+    }
+
+    /// 测试用 connect：建连超时与接收超时都按 QUICTestBudget 放大（服务端
+    /// adopt 在慢 runner 上可超过默认 10 s recvTimeout）。
+    private func connectForTest(port: UInt16) throws -> QUICTransport {
+        let client = try QUICTransport.connect(host: "127.0.0.1", port: port,
+                                               timeoutSeconds: QUICTestBudget.seconds(6))
+        client.setRecvTimeout(QUICTestBudget.intSeconds(10))
+        return client
     }
 
     /// 客户端半边：pump 跑到断线/到点为止；返回抛出的错误（对端收场关闭
@@ -140,21 +165,21 @@ final class QUICTransportTests: XCTestCase {
         nonisolated(unsafe) var serverError: Error?
         DispatchQueue.global().async {
             do {
-                guard let t = try handle.waitConnection(timeoutSeconds: 10) else {
+                guard let t = try handle.waitConnection(timeoutSeconds: QUICTestBudget.seconds(10)) else {
                     serverError = POSIXError(.ETIMEDOUT)
                     serverSem.signal()
                     return
                 }
                 serverTransport = t
                 // 服务端走生产握手代码（与 TCP 路径同一份 authenticateServer）。
-                _ = try authenticateServer(conn: t, secret: self.testSecret, timeoutSeconds: 5)
+                _ = try authenticateServer(conn: t, secret: self.testSecret, timeoutSeconds: QUICTestBudget.intSeconds(5))
             } catch {
                 serverError = error
             }
             serverSem.signal()
         }
 
-        let client = try QUICTransport.connect(host: "127.0.0.1", port: port)
+        let client = try connectForTest(port: port)
         var succeeded = false
         defer {
             if !succeeded {
@@ -164,7 +189,7 @@ final class QUICTransportTests: XCTestCase {
             }
         }
         try completeClientHandshake(client)
-        XCTAssertEqual(serverSem.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(serverSem.wait(timeout: QUICTestBudget.deadline(10)), .success)
         XCTAssertNil(serverError, "server handshake failed: \(String(describing: serverError))")
         guard let server = serverTransport else {
             throw POSIXError(.ECONNRESET)
@@ -268,7 +293,7 @@ final class QUICTransportTests: XCTestCase {
             }
         }
 
-        XCTAssertEqual(clientSendGroup.wait(timeout: .now() + 20), .success,
+        XCTAssertEqual(clientSendGroup.wait(timeout: QUICTestBudget.deadline(20)), .success,
                        "client four-stream send must finish promptly")
         lock.lock()
         let echoCount = echoes
@@ -282,7 +307,7 @@ final class QUICTransportTests: XCTestCase {
         client.close()
         server.close()
         handle.close()
-        _ = serverGroup.wait(timeout: .now() + 5)
+        _ = serverGroup.wait(timeout: QUICTestBudget.deadline(5))
     }
 
     /// T8 口径的队头阻塞检查：Bulk 流打满（连续 64 KiB 帧 flood）时，
@@ -341,7 +366,7 @@ final class QUICTransportTests: XCTestCase {
         // Control pings：4 ms 一发，等回显测 RTT。
         DispatchQueue.global(qos: .userInitiated).async { [weak client] in
             guard let client else { return }
-            _ = floodStarted.wait(timeout: .now() + 5)
+            _ = floodStarted.wait(timeout: QUICTestBudget.deadline(5))
             for _ in 0..<pings {
                 if stop.isSet { break }
                 let body = sequencedPayload(0)
@@ -358,7 +383,7 @@ final class QUICTransportTests: XCTestCase {
             stop.set()
         }
 
-        let deadline = DispatchTime.now().uptimeNanoseconds + 30_000_000_000
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(30_000_000_000 * QUICTestBudget.scale)
         while rtts.count < pings, DispatchTime.now().uptimeNanoseconds < deadline {
             usleep(50_000)
         }
@@ -380,7 +405,7 @@ final class QUICTransportTests: XCTestCase {
         client.close()
         server.close()
         handle.close()
-        _ = serverGroup.wait(timeout: .now() + 5)
+        _ = serverGroup.wait(timeout: QUICTestBudget.deadline(5))
     }
 
     /// 测试 A（T2 任务单）：同一 QUICListenerHandle 上连续完成 2 次完整循环
@@ -402,22 +427,22 @@ final class QUICTransportTests: XCTestCase {
             nonisolated(unsafe) var serverError: Error?
             DispatchQueue.global().async {
                 do {
-                    guard let t = try handle.waitConnection(timeoutSeconds: 10) else {
+                    guard let t = try handle.waitConnection(timeoutSeconds: QUICTestBudget.seconds(10)) else {
                         serverError = POSIXError(.ETIMEDOUT)
                         serverSem.signal()
                         return
                     }
                     serverTransport = t
-                    _ = try authenticateServer(conn: t, secret: self.testSecret, timeoutSeconds: 5)
+                    _ = try authenticateServer(conn: t, secret: self.testSecret, timeoutSeconds: QUICTestBudget.intSeconds(5))
                 } catch {
                     serverError = error
                 }
                 serverSem.signal()
             }
 
-            let client = try QUICTransport.connect(host: "127.0.0.1", port: port)
+            let client = try connectForTest(port: port)
             try completeClientHandshake(client)
-            XCTAssertEqual(serverSem.wait(timeout: .now() + 10), .success)
+            XCTAssertEqual(serverSem.wait(timeout: QUICTestBudget.deadline(10)), .success)
             XCTAssertNil(serverError, "round \(round) server handshake failed: \(String(describing: serverError))")
             let server = try XCTUnwrap(serverTransport, "round \(round) must produce a server transport")
             XCTAssertTrue(server.hasSessionCipher, "round \(round): server must have session ciphers")
@@ -450,10 +475,10 @@ final class QUICTransportTests: XCTestCase {
         defer { handle.close() }
         let port = try XCTUnwrap(handle.boundPort)
 
-        let client = try QUICTransport.connect(host: "127.0.0.1", port: port)
+        let client = try connectForTest(port: port)
         // 客户端完成握手前先让服务端引擎就位（四流标签登记完即可见，认证
         // 不是出队前提）。客户端连上后四条流已打开，服务端 adopt 会登记它们。
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = Date().addingTimeInterval(QUICTestBudget.seconds(5))
         if #available(macOS 26.0, *) {
             while Date() < deadline, (handle as? QUICListener)?.pendingReadyCount == 0 {
                 Thread.sleep(forTimeInterval: 0.02)
@@ -466,7 +491,7 @@ final class QUICTransportTests: XCTestCase {
         client.close()
         Thread.sleep(forTimeInterval: 0.3)
 
-        let got = try handle.waitConnection(timeoutSeconds: 0.5)
+        let got = try handle.waitConnection(timeoutSeconds: QUICTestBudget.seconds(0.5))
         XCTAssertNil(got, "已关闭/EOF 的排队引擎不得作为新连接交付")
         if #available(macOS 26.0, *), let listener = handle as? QUICListener {
             XCTAssertEqual(listener.pendingReadyCount, 0, "死引擎必须从 readyQueue 清理")
@@ -476,12 +501,12 @@ final class QUICTransportTests: XCTestCase {
         let serverSem = DispatchSemaphore(value: 0)
         nonisolated(unsafe) var serverTransport: QUICTransport?
         DispatchQueue.global().async {
-            serverTransport = try? handle.waitConnection(timeoutSeconds: 10)
+            serverTransport = try? handle.waitConnection(timeoutSeconds: QUICTestBudget.seconds(10))
             serverSem.signal()
         }
-        let client2 = try QUICTransport.connect(host: "127.0.0.1", port: port)
+        let client2 = try connectForTest(port: port)
         defer { client2.close() }
-        XCTAssertEqual(serverSem.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(serverSem.wait(timeout: QUICTestBudget.deadline(10)), .success)
         XCTAssertNotNil(serverTransport, "清理后新连接必须能正常被接受")
         serverTransport?.close()
     }
@@ -501,13 +526,13 @@ final class QUICTransportTests: XCTestCase {
         // 会在 readyQueue 已有新连接时仍然睡满整个 timeout 并返回 nil。CI
         // runner 上单次 QUIC 握手本身可能超过 2 s（曾实测 2.13 s），旧断言
         // elapsed < 2 实际测的是 runner 速度，而不是被吞信号。
-        let waitTimeout: Double = 8
+        let waitTimeout: Double = QUICTestBudget.seconds(8)
 
         for round in 1...5 {
             // 制造一条已入队但对端已断开的死引擎（陈旧 signal 计数 = 1）。
-            let stale = try QUICTransport.connect(host: "127.0.0.1", port: port)
+            let stale = try connectForTest(port: port)
             if #available(macOS 26.0, *) {
-                let deadline = Date().addingTimeInterval(5)
+                let deadline = Date().addingTimeInterval(QUICTestBudget.seconds(5))
                 while Date() < deadline, (handle as? QUICListener)?.pendingReadyCount == 0 {
                     Thread.sleep(forTimeInterval: 0.01)
                 }
@@ -525,9 +550,9 @@ final class QUICTransportTests: XCTestCase {
                 sem.signal()
             }
             // 与 waitConnection 的清理窗口并发到达的新有效连接。
-            let fresh = try QUICTransport.connect(host: "127.0.0.1", port: port)
+            let fresh = try connectForTest(port: port)
             defer { fresh.close() }
-            XCTAssertEqual(sem.wait(timeout: .now() + waitTimeout + 4), .success,
+            XCTAssertEqual(sem.wait(timeout: .now() + waitTimeout + QUICTestBudget.seconds(4)), .success,
                            "round \(round): waitConnection 未返回")
             let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e9
             XCTAssertNil(acceptError, "round \(round): \(String(describing: acceptError))")
@@ -584,7 +609,7 @@ final class QUICTransportTests: XCTestCase {
                 try? client.send(packet(type: .input, flags: 0, ptsMicros: 0, payload: body))
             }
         }
-        XCTAssertEqual(finished.wait(timeout: .now() + 30), .success)
+        XCTAssertEqual(finished.wait(timeout: QUICTestBudget.deadline(30)), .success)
         XCTAssertNil(readError, "reader failed: \(String(describing: readError))")
         XCTAssertEqual(payloads.count, total,
                        "duplicate payloads: a nonce was reused through the QUIC transport")
@@ -632,7 +657,7 @@ final class QUICTransportTests: XCTestCase {
         // 静默 3 s 后会话必须仍存活：往 .bulk 发一帧，onClipboard 必须收到。
         let bulkMark = Data("bulk-after-3s-idle".utf8)
         try server.send(packet(type: .clipboard, payload: bulkMark))
-        XCTAssertEqual(clipboardSem.wait(timeout: .now() + 5), .success,
+        XCTAssertEqual(clipboardSem.wait(timeout: QUICTestBudget.deadline(5)), .success,
                        "audio/bulk 空闲 3 s 后会话必须仍存活（bulk 帧可投递）")
         XCTAssertEqual(clipboardPayload, bulkMark)
         XCTAssertEqual(pumpDone.wait(timeout: .now()), .timedOut,
@@ -641,10 +666,10 @@ final class QUICTransportTests: XCTestCase {
         // 致命断开：对端关连接，pump.run() 必须在 1 秒内以错误退出。
         let closedAt = DispatchTime.now().uptimeNanoseconds
         server.close()
-        XCTAssertEqual(pumpDone.wait(timeout: .now() + 5), .success,
+        XCTAssertEqual(pumpDone.wait(timeout: QUICTestBudget.deadline(5)), .success,
                        "对端断开后 pump.run() 必须退出（不挂死）")
         let elapsed = Double(pumpExitedAt - closedAt) / 1e9
-        XCTAssertLessThan(elapsed, 1.0,
+        XCTAssertLessThan(elapsed, QUICTestBudget.seconds(1.0),
                           "fatal close must tear the pump down within 1 s (took \(String(format: "%.3f", elapsed))s)")
         XCTAssertNotNil(pumpError, "pump must exit with error (ECONNRESET), not success")
         client.close()
@@ -666,9 +691,9 @@ final class QUICTransportTests: XCTestCase {
         nonisolated(unsafe) var serverOtherError: Error?
         DispatchQueue.global().async {
             do {
-                guard let t = try handle.waitConnection(timeoutSeconds: 10) else { return }
+                guard let t = try handle.waitConnection(timeoutSeconds: QUICTestBudget.seconds(10)) else { return }
                 do {
-                    _ = try authenticateServer(conn: t, secret: self.testSecret, timeoutSeconds: 3)
+                    _ = try authenticateServer(conn: t, secret: self.testSecret, timeoutSeconds: QUICTestBudget.intSeconds(3))
                 } catch let e as POSIXError where e.code == .EACCES {
                     serverRejected = true
                     t.close()
@@ -681,13 +706,13 @@ final class QUICTransportTests: XCTestCase {
             serverSem.signal()
         }
 
-        let client = try QUICTransport.connect(host: "127.0.0.1", port: port)
+        let client = try connectForTest(port: port)
         defer { client.close() }
         let (header, payload) = try client.recvFrame()
         XCTAssertEqual(header.type, .authChallenge)
         // 错密钥应答（与 TCP 路径同一套握手助手）。
         _ = try respondToAuthChallenge(conn: client, payload: payload, secret: "wrong-key-entirely")
-        XCTAssertEqual(serverSem.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(serverSem.wait(timeout: QUICTestBudget.deadline(10)), .success)
         XCTAssertTrue(serverRejected, "server must reject the wrong key with EACCES")
         XCTAssertNil(serverOtherError, "unexpected server error: \(String(describing: serverOtherError))")
         // 客户端后续任何读取都以断线收场：连接已被服务端关掉。
@@ -802,7 +827,7 @@ final class QUICTransportTests: XCTestCase {
                 try? sender.send(packet(type: .input, flags: 0, ptsMicros: 0, payload: body))
             }
         }
-        XCTAssertEqual(finished.wait(timeout: .now() + 30), .success)
+        XCTAssertEqual(finished.wait(timeout: QUICTestBudget.deadline(30)), .success)
         XCTAssertNil(readError, "reader failed: \(String(describing: readError))")
         XCTAssertEqual(payloads.count, total, "duplicate payloads: a nonce was reused through the transport")
     }
@@ -1069,7 +1094,7 @@ final class QUICTransportTests: XCTestCase {
         nonisolated(unsafe) var serverError: Error?
         DispatchQueue.global().async {
             do {
-                guard let server = try handle.waitConnection(timeoutSeconds: 15) else {
+                guard let server = try handle.waitConnection(timeoutSeconds: QUICTestBudget.seconds(15)) else {
                     serverError = POSIXError(.ETIMEDOUT)
                     serverSem.signal()
                     return
@@ -1085,7 +1110,7 @@ final class QUICTransportTests: XCTestCase {
             }
         }
 
-        let client = try QUICTransport.connect(host: "127.0.0.1", port: port)
+        let client = try connectForTest(port: port)
         let requested = SessionConfig(width: 1280, height: 720, quality: 0, color: .standard)
         let connector = ClientConnector(transport: client, options: ClientConnectOptions(
             secret: testSecret, requestedConfig: requested,
@@ -1102,15 +1127,15 @@ final class QUICTransportTests: XCTestCase {
 
         let pumpSem = DispatchSemaphore(value: 0)
         DispatchQueue.global().async {
-            _ = self.runClientPump(pump, deadlineSeconds: 25)
+            _ = self.runClientPump(pump, deadlineSeconds: UInt64(QUICTestBudget.seconds(25)))
             pumpSem.signal()
         }
 
-        XCTAssertEqual(serverSem.wait(timeout: .now() + 30), .success)
+        XCTAssertEqual(serverSem.wait(timeout: QUICTestBudget.deadline(30)), .success)
         XCTAssertNil(serverError, "server handshake failed: \(String(describing: serverError))")
         XCTAssertEqual(serverConfig?.width, 1280)
         XCTAssertEqual(serverConfig?.audio, .int24)
-        XCTAssertEqual(pumpSem.wait(timeout: .now() + 30), .success)
+        XCTAssertEqual(pumpSem.wait(timeout: QUICTestBudget.deadline(30)), .success)
         XCTAssertTrue(connector.receivedChallenge)
         XCTAssertTrue(connector.authenticated)
         XCTAssertTrue(client.hasSessionCipher)
@@ -1174,16 +1199,16 @@ final class QUICTransportTests: XCTestCase {
         try transport.send(timeSyncRequest())
         let pumpSem = DispatchSemaphore(value: 0)
         DispatchQueue.global().async {
-            _ = self.runClientPump(pump, deadlineSeconds: 25)
+            _ = self.runClientPump(pump, deadlineSeconds: UInt64(QUICTestBudget.seconds(25)))
             pumpSem.signal()
         }
 
-        XCTAssertEqual(serverSem.wait(timeout: .now() + 30), .success)
+        XCTAssertEqual(serverSem.wait(timeout: QUICTestBudget.deadline(30)), .success)
         XCTAssertNil(serverError, "server handshake failed: \(String(describing: serverError))")
         XCTAssertEqual(serverConfig?.width, 640)
         XCTAssertEqual(serverConfig?.audio, .int16, "wantsAudio == false 不得升 24-bit")
         XCTAssertNil(negotiated, "wantsAudio == false 不得建音频接收端")
-        XCTAssertEqual(pumpSem.wait(timeout: .now() + 30), .success)
+        XCTAssertEqual(pumpSem.wait(timeout: QUICTestBudget.deadline(30)), .success)
         XCTAssertTrue(connector.receivedChallenge)
         XCTAssertTrue(connector.authenticated)
         XCTAssertTrue(transport.hasSessionCipher)
@@ -1634,14 +1659,35 @@ final class QUICTransportTests: XCTestCase {
         await blockedBulk.value
     }
 
-    /// P0 回归：macOS 的 SecPKCS12Import 默认把临时 QUIC 自签身份写进登录
-    /// 钥匙串（证书+私钥），每次调用新增一份且永不清理。2026-12-18 排查发现
-    /// 登录钥匙串里 725 张 boltkvm-quic 测试证书（其中当次测试产生 18 张），
-    /// 污染链评估的候选池。kSecImportToMemoryOnly 必须保留。
-    func testQUICIdentityImportStaysInProcessMemoryOnly() throws {
-        let options = quicIdentityImportOptions(passphrase: "x")
-        XCTAssertEqual(options[kSecImportExportPassphrase as String] as? String, "x")
-        XCTAssertEqual(options[kSecImportToMemoryOnly as String] as? Bool, true,
-                       "SecPKCS12Import must not write certificates/keys into login.keychain-db")
+    /// P0 回归：QUIC 自签身份必须在**进程内**生成（非永久 RSA 密钥 + 自签
+    /// X.509 + SecIdentityCreate），不 fork openssl、不写临时文件，更不能把
+    /// 证书/私钥写进登录钥匙串。2026-12-18 发现 SecPKCS12Import 默认会写登录
+    /// 钥匙串（725 张 boltkvm-quic 证书污染链评估候选池）。
+    func testQUICIdentityIsCreatedInProcessWithoutKeychainWrite() throws {
+        let before = keychainQUICCertificateCount()
+        let identity = try XCTUnwrap(makeInProcessSecIdentity(), "in-process identity must be created")
+        let after = keychainQUICCertificateCount()
+        XCTAssertEqual(before, after, "creating the QUIC identity must not add certificates to the keychain")
+        var cert: SecCertificate?
+        XCTAssertEqual(SecIdentityCopyCertificate(identity, &cert), errSecSuccess)
+        XCTAssertEqual(SecCertificateCopySubjectSummary(try XCTUnwrap(cert)) as String?,
+                       "boltkvm-quic")
+        // 公开的 sec_identity_t 也必须能由它创建（TLS 层实际消费的类型）。
+        XCTAssertNotNil(sec_identity_create(identity))
+    }
+
+    /// 默认钥匙串搜索列表里 label=boltkvm-quic 的证书数（旧实现每次导入 +1）。
+    private func keychainQUICCertificateCount() -> Int? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassCertificate,
+            kSecAttrLabel as String: "boltkvm-quic",
+            kSecMatchLimit as String: kSecMatchLimitAll,
+            kSecReturnAttributes as String: true,
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return 0 }
+        guard status == errSecSuccess else { return nil }
+        return (result as? [Any])?.count ?? 0
     }
 }

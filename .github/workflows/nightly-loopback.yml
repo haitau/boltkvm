@@ -29,6 +29,12 @@ jobs:
         run: swift --version && sw_vers
 
       - name: Quarantined loopback & socket tests (11 cases)
+        # 共享 runner 的回环 QUIC 冷启动可慢到十几秒（每次 connect 先 waiting
+        # ENETDOWN 数秒；2026-12-19 run 50544504738 有 5 条在 5–15s 预算上
+        # 超时，本机同批 13s 全过）。测试等待预算按此系数放大（默认 1），
+        # 不改变任何行为断言。
+        env:
+          BOLTKVM_TEST_TIMEOUT_SCALE: "4"
         run: >
           ./scripts/test.sh
           --filter 'testQUICListenerSurvivesSessionCloseAndAcceptsReconnect|testQUICStreamErrorPreservesOriginalErrorAndLogsStructuredContext|testQUICConcurrentControlSendersKeepNonceOrder|testQUICLoopbackFourStreamsConcurrent|testHalfPacketAndBurstOverRealSocketStayFramed|testBulkFloodDoesNotHeadOfLineBlockControl|testMultiStreamIdleLanesSurviveAndFatalCloseExitsFast|testWrongKeyHandshakeRejectedOverQUIC|testClientConnectorCompletesQUICHandshake|testQUICListenerSkipsClosedEngineInReadyQueue|testQUICListenerDoesNotStarveConnectionArrivingDuringStaleCleanup'

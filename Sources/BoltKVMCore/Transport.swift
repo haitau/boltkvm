@@ -128,7 +128,7 @@ func deriveStreamKeys(sessionKey: SymmetricKey, streamClass: StreamClass,
 }
 
 /// 进程内自签证书缓存（2 天有效期内缓存 24 小时）：服务端重启重试或
-/// 单测多次 `prepareListener` 不必反复拉起两次 openssl 子进程，缩短监听就绪窗口。
+/// 单测多次 `prepareListener` 不必每次重生成 RSA 密钥与自签证书。
 private final class QUICIdentityCache: @unchecked Sendable {
     static let shared = QUICIdentityCache()
     private let lock = NSLock()
@@ -150,82 +150,14 @@ private final class QUICIdentityCache: @unchecked Sendable {
     }
 }
 
-/// 运行时自签证书（openssl → 临时 PKCS#12 → SecPKCS12Import），临时文件用完
-/// 即删；导入必须是**仅进程内存**（见 quicIdentityImportOptions）。TLS 1.3 只
-/// 管链路加密；机器身份由其上的应用层 PSK 握手仲裁。
+/// 运行时自签证书：进程内生成 RSA 密钥 + 自签 X.509（见
+/// QUICSelfSignedIdentity.swift）——不写磁盘、不碰钥匙串、不 fork openssl。
+/// TLS 1.3 只管链路加密；机器身份由其上的应用层 PSK 握手仲裁。
 /// 失败返回 nil，调用方降级（auto 回 TCP，quic 报错退出）。
 func makeQUICIdentity() -> sec_identity_t? {
     QUICIdentityCache.shared.getOrCreate {
-        makeFreshQUICIdentity()
+        makeInProcessQUICIdentity()
     }
-}
-
-/// SecPKCS12Import 的选项。
-///
-/// macOS 上 SecPKCS12Import 的默认行为是把导入的证书**和私钥写进默认（登录）
-/// 钥匙串**，且没有对应清理：每次建 QUIC 身份都会多一张 `boltkvm-quic` 证书。
-/// 每个测试进程 / 每次 QUIC 会话各来一张 → 登录钥匙串里积累了 700+ 张过期
-/// 测试证书，链评估的候选池被它们污染（2026-12-18 排查 22.7 万次失败时发现）。
-/// macOS 15+ 的 kSecImportToMemoryOnly 让导入结果只留在进程内存；本项目最低
-/// 部署目标就是 macOS 15，所以无条件设置。P0 回归见
-/// `QUICTransportTests.testQUICIdentityImportStaysInProcessMemoryOnly`。
-func quicIdentityImportOptions(passphrase: String) -> [String: Any] {
-    [
-        kSecImportExportPassphrase as String: passphrase,
-        kSecImportToMemoryOnly as String: true,
-    ]
-}
-
-private func makeFreshQUICIdentity() -> sec_identity_t? {
-    let openssl = ["/usr/bin/openssl", "/opt/homebrew/bin/openssl", "/usr/local/bin/openssl"]
-        .first { FileManager.default.isExecutableFile(atPath: $0) }
-    guard let openssl else {
-        log("quic: openssl CLI not found; QUIC transport unavailable")
-        return nil
-    }
-    let dir = NSTemporaryDirectory() + "boltkvm-quic-cert-\(Int.random(in: 100_000...999_999))"
-    let key = dir + "/key.pem", crt = dir + "/cert.pem", p12 = dir + "/bundle.p12"
-    let pass = "boltkvm-quic-identity"
-
-    func run(_ args: [String], step: String) -> Bool {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: openssl)
-        p.arguments = args
-        let errPipe = Pipe()
-        p.standardError = errPipe
-        p.standardOutput = FileHandle.nullDevice
-        do { try p.run() } catch {
-            log("quic: openssl \(step) spawn failed: \(error)")
-            return false
-        }
-        p.waitUntilExit()
-        if p.terminationStatus != 0 {
-            let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            log("quic: openssl \(step) exited \(p.terminationStatus): \(err.suffix(300))")
-        }
-        return p.terminationStatus == 0
-    }
-
-    let created = (try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)) != nil
-    defer { try? FileManager.default.removeItem(atPath: dir) }
-    guard created,
-          run(["req", "-x509", "-newkey", "rsa:2048", "-nodes",
-               "-keyout", key, "-out", crt, "-days", "2",
-               "-subj", "/CN=boltkvm-quic", "-sha256"], step: "req"),
-          run(["pkcs12", "-export", "-inkey", key, "-in", crt,
-               "-out", p12, "-passout", "pass:\(pass)", "-name", "boltkvm-quic"], step: "pkcs12")
-    else { return nil }
-    let data = (try? Data(contentsOf: URL(fileURLWithPath: p12))) ?? Data()
-    guard !data.isEmpty else { return nil }
-    var items: CFArray?
-    let status = SecPKCS12Import(data as CFData,
-                                 quicIdentityImportOptions(passphrase: pass) as CFDictionary, &items)
-    guard status == errSecSuccess,
-          let identity = (items as? [[String: Any]])?.first?[kSecImportItemIdentity as String] as! SecIdentity? else {
-        log("quic: SecPKCS12Import failed (\(status))")
-        return nil
-    }
-    return sec_identity_create(identity)
 }
 
 // MARK: - QUICTransport（无门控门面）
