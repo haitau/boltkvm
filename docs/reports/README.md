@@ -78,3 +78,4 @@
 | 2026-12-20 | [quic-identity-and-nightly-budget](2026-12-20-quic-identity-and-nightly-budget.md) | QUIC 自签身份进程内化 + nightly 等待预算 | 去掉 openssl fork / 临时文件 / SecPKCS12Import，进程内 RSA + 自签 X.509；nightly 测试等待预算按 `BOLTKVM_TEST_TIMEOUT_SCALE=4` 放大；本地两档全过，runner 复跑待 push |
 | 2026-12-20 | [advanced-codec-panel](2026-12-20-advanced-codec-panel.md) | 被控端面板高级 codec 不再显示成「自动」 | 以实际 codec/quality 反推档位；三档外显示「高级模式：codec / quality」+「改回自动档」；460 项 / 1 skip / 0 失败；面板目视未验证 |
 | 2026-12-20 | [autonomous-closeout](2026-12-20-autonomous-closeout.md) | 用户离场后的自主收口 | 2 个本地提交（QUIC 身份进程内化 + nightly 等待预算、高级 codec 面板）；460 项 / 1 skip / 0 失败；需用户参与条目按指示关闭；未 push |
+| 2026-12-20 | [6k-ab-and-visual](2026-12-20-6k-ab-and-visual.md) | 6K 性能 A/B（QUIC 丢帧 / sendByteCap / hybrid encLat）与真机截图目视 | QUIC 历史 17.6% 未复现（0.59/2.6Gbps 均 0–2 丢/300s）；8 vs 16 MiB 无显著差异；hybrid444 video 52.5ms/15fps（inFlight=1），auto-hybrid fallback 15.9ms/53.5fps；6 场景截图无异常 |
