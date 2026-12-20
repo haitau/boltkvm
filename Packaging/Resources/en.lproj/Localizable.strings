@@ -166,3 +166,6 @@
 "server.panel.profile.auto.detail" = "ProRes 422 at native pixel size — the safe default.";
 "server.panel.profile.quality.detail" = "Lossless dirty-rect tiles with ProRes 422 fallback (4:4:4).";
 "server.panel.profile.latency.detail" = "LZ4 dirty-rect tiles with HEVC fallback and a capped stream width.";
+"server.panel.profile.advanced" = "Advanced mode: %@ (set via defaults)";
+"server.panel.profile.advanced.detail" = "This codec/quality pair is not one of the three profiles, so the panel no longer labels it Auto.";
+"server.panel.profile.reset" = "Use Auto profile";

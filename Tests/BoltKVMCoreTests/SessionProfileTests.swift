@@ -119,4 +119,42 @@ final class SessionProfileTests: XCTestCase {
         XCTAssertNil(d.object(forKey: "server.sessionProfile"),
                      "写 nil 必须移除键，面板才能回退到 codec/quality 推断")
     }
+
+    /// 面板展示口径：高级 codec 不得被显示成 Auto；三档组合仍映射回档位。
+    func testDisplayDoesNotPretendAdvancedCodecIsAuto() {
+        let advanced = SessionProfileResolver.display(codec: "gpu-raw", quality: "pixel")
+        XCTAssertNil(advanced.profile)
+        XCTAssertEqual(advanced.advancedLabel, "gpu-raw / pixel")
+
+        let auto = SessionProfileResolver.display(codec: "auto-hybrid-prores", quality: "pixel")
+        XCTAssertEqual(auto.profile, .auto)
+        XCTAssertNil(auto.advancedLabel)
+    }
+
+    /// 面板 reload 读到高级 codec 时显示高级模式摘要；「改回自动档」写回默认组合。
+    func testModelShowsAdvancedCodecInsteadOfAutoAndCanReset() {
+        let d = UserDefaults.standard
+        let keys = ["server.codec", "server.quality", "server.sessionProfile"]
+        var saved: [String: Any?] = [:]
+        for key in keys { saved[key] = d.object(forKey: key) }
+        defer {
+            for (key, value) in saved {
+                if let value { d.set(value, forKey: key) } else { d.removeObject(forKey: key) }
+            }
+        }
+
+        d.set("gpu-raw", forKey: "server.codec")
+        d.set("pixel", forKey: "server.quality")
+        d.set("auto", forKey: "server.sessionProfile")   // 过期档位不得盖过实际 codec
+        let model = ServerSettingsModel(server: nil)
+        model.reload()
+        XCTAssertEqual(model.advancedCodecLabel, "gpu-raw / pixel",
+                       "高级 codec 不能显示成 Auto")
+        model.resetToAutoProfile()
+        XCTAssertNil(model.advancedCodecLabel)
+        XCTAssertEqual(model.sessionProfile, .auto)
+        XCTAssertEqual(Prefs.serverCodec, "auto-hybrid-prores")
+        XCTAssertEqual(Prefs.serverQuality, "pixel")
+        XCTAssertEqual(Prefs.serverSessionProfile, "auto")
+    }
 }

@@ -167,3 +167,6 @@
 "server.panel.profile.auto.detail" = "ProRes 422 + 原生像素，稳妥默认。";
 "server.panel.profile.quality.detail" = "无损脏矩形贴片 + ProRes 422 回退（4:4:4）。";
 "server.panel.profile.latency.detail" = "LZ4 脏矩形贴片 + HEVC 回退，并限制流宽度。";
+"server.panel.profile.advanced" = "高级模式：%@（由 defaults 设置）";
+"server.panel.profile.advanced.detail" = "当前 codec/quality 组合不在三档内，面板不再把它显示成「自动」。";
+"server.panel.profile.reset" = "改回自动档";

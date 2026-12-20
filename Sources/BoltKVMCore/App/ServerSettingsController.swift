@@ -19,6 +19,9 @@ final class ServerSettingsModel: ObservableObject {
     @Published var resolutionKeys: [String] = []
     @Published var resolutionSelection = ""
     @Published var sessionProfile: SessionProfile = .auto
+    /// 实际 codec/quality 不在三档内时的摘要（如 "gpu-raw / pixel"）；非 nil 时
+    /// 面板显示高级模式而不是 Auto（避免误导）。nil = 三档之一。
+    @Published var advancedCodecLabel: String?
     @Published var portText = ""
 
     weak var server: ServerAppController?
@@ -58,13 +61,12 @@ final class ServerSettingsModel: ObservableObject {
         }
         resolutionKeys = options.map { "\($0.0)x\($0.1)" }
         resolutionSelection = current
-        if let stored = Prefs.serverSessionProfile,
-           let profile = SessionProfile(rawValue: stored) {
-            sessionProfile = profile
-        } else {
-            sessionProfile = SessionProfileResolver.profile(
-                codec: Prefs.serverCodec, quality: Prefs.serverQuality) ?? .auto
-        }
+        // 以实际生效的 codec/quality 为准反推档位（写回路径保证二者一致；
+        // 只信可能过期的 serverSessionProfile 会把 defaults 高级 codec 显示成 Auto）。
+        let display = SessionProfileResolver.display(
+            codec: Prefs.serverCodec, quality: Prefs.serverQuality)
+        sessionProfile = display.profile ?? .auto
+        advancedCodecLabel = display.advancedLabel
         portText = String(Prefs.serverPort)
         updateStatus(server?.statusText ?? "", connected: server?.clientConnected == true,
                      needsPermission: server?.needsScreenRecording == true)
@@ -92,7 +94,15 @@ final class ServerSettingsModel: ObservableObject {
         Prefs.serverSessionProfile = sessionProfile.rawValue
         Prefs.serverCodec = profile.codecName
         Prefs.serverQuality = profile.quality
+        advancedCodecLabel = nil
         server?.restartForSettings()
+    }
+
+    /// 高级 codec（defaults 设置）不在三档内：面板提供显式的「改回自动档」，
+    /// 由用户主动点击才会覆盖 codec/quality。
+    func resetToAutoProfile() {
+        sessionProfile = .auto
+        profileChanged()
     }
 
     /// 分辨率/端口改动：只写这两个字段，绝不覆写 sessionProfile/codec/quality。
@@ -266,16 +276,26 @@ struct ServerSettingsView: View {
                     .buttonStyle(.bordered)
             }
             LabeledRow(label: L.t("server.panel.profile")) {
-                Picker("", selection: $model.sessionProfile) {
-                    ForEach(SessionProfile.allCases) { profile in
-                        Text(L.t(profile.localizationKey)).tag(profile)
+                if let advanced = model.advancedCodecLabel {
+                    Text(L.f("server.panel.profile.advanced", advanced))
+                        .font(.system(size: 12))
+                        .frame(width: 240, alignment: .leading)
+                    Button(L.t("server.panel.profile.reset")) { model.resetToAutoProfile() }
+                        .buttonStyle(.bordered)
+                } else {
+                    Picker("", selection: $model.sessionProfile) {
+                        ForEach(SessionProfile.allCases) { profile in
+                            Text(L.t(profile.localizationKey)).tag(profile)
+                        }
                     }
+                    .labelsHidden()
+                    .frame(width: 240)
+                    .onChange(of: model.sessionProfile) { model.profileChanged() }
                 }
-                .labelsHidden()
-                .frame(width: 240)
-                .onChange(of: model.sessionProfile) { model.profileChanged() }
             }
-            Text(L.t(model.sessionProfile.detailKey))
+            Text(model.advancedCodecLabel == nil
+                 ? L.t(model.sessionProfile.detailKey)
+                 : L.t("server.panel.profile.advanced.detail"))
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

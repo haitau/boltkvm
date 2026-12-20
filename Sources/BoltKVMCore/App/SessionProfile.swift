@@ -61,6 +61,16 @@ enum SessionProfileResolver {
         }
     }
 
+    /// 面板展示口径：实际 codec/quality 不在三档内（gpu-raw、hevc 或混搭
+    /// quality 等 `defaults` 高级入口）时返回「高级模式」摘要，面板不得把
+    /// 它显示成 Auto（用户会误以为当前就是 auto-hybrid-prores）。
+    static func display(codec: String, quality: String) -> (profile: SessionProfile?, advancedLabel: String?) {
+        if let profile = profile(codec: codec, quality: quality) {
+            return (profile, nil)
+        }
+        return (nil, "\(codec) / \(quality)")
+    }
+
     /// 质量菜单直改 standard/pixel 后重算档位：与 `profile(codec:quality:)`
     /// 同一映射，能落进三档就返回 rawValue（面板继续显示真实档位）；
     /// 非常规组合（gpu-raw 等高级 codec）返回 nil，调用方据此清除显式

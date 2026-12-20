@@ -46,7 +46,7 @@ git push origin v0.20.3   # 换成实际版本
 3. 运行 `selftest` 与 `cryptotest`；
 4. 执行 `Packaging/build-app.sh` 组装应用并上传为构建产物（Artifact）。
 
-CI 运行全部确定性 XCTest 套件（本地 `./scripts/test.sh` 全量执行；2026-12-20 当前基线 **458 项 / 1 skip / 0 失败**，没有音频输出设备的机器会跳过 1 条音频回归项，无 GUI 会话（锁屏）时另有 8 条 `InputChromeRoutingTests` 因无法设 key window 而 skip — 见 [音频设备报告](reports/2026-10-26-audio-no-output-device.md) 与 [open-items](plans/open-items.md)）。受共享 `macos-26` runner 高负载调度抖动影响，`ci.yml` 当前按家族临时 `--skip` **11 个**真实回环/真 socket 时敏用例（QUIC 真实回环 10 项 + helper 帧化 1 项，名单见 [open-items](plans/open-items.md)）；这 11 项由独立的 **`.github/workflows/nightly-loopback.yml`** 每日低峰定时复跑并支持 `workflow_dispatch` 发版前手动触发，避免长期退化为盲区，本地开发机仍全量执行。**注意 nightly 门禁本身目前也未稳定**：2026-12-20 的 run `50544504738` 有 3 项失败（详见 open-items），尚待根因收口。
+CI 运行全部确定性 XCTest 套件（本地 `./scripts/test.sh` 全量执行；2026-12-20 当前基线 **460 项 / 1 skip / 0 失败**，没有音频输出设备的机器会跳过 1 条音频回归项，无 GUI 会话（锁屏）时另有 8 条 `InputChromeRoutingTests` 因无法设 key window 而 skip — 见 [音频设备报告](reports/2026-10-26-audio-no-output-device.md) 与 [open-items](plans/open-items.md)）。受共享 `macos-26` runner 高负载调度抖动影响，`ci.yml` 当前按家族临时 `--skip` **11 个**真实回环/真 socket 时敏用例（QUIC 真实回环 10 项 + helper 帧化 1 项，名单见 [open-items](plans/open-items.md)）；这 11 项由独立的 **`.github/workflows/nightly-loopback.yml`** 每日低峰定时复跑并支持 `workflow_dispatch` 发版前手动触发，避免长期退化为盲区，本地开发机仍全量执行。nightly 测试步骤带 `BOLTKVM_TEST_TIMEOUT_SCALE=4`（放大等待预算，不改行为断言）：2026-12-19 run `50544504738` 的 5 条失败全是等待预算超时，本地 scale=1/4 均 11/11 通过，待 push 后复跑确认（详见 [报告](reports/2026-12-20-quic-identity-and-nightly-budget.md)）。
 
 ## 开发环境与工具链
 
