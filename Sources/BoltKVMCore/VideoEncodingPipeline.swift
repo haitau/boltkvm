@@ -4,22 +4,21 @@ import CoreVideo
 
 /// Snapshot of strategy-specific counters taken under `Server.lock` and
 /// formatted outside the lock by `VideoEncodingPipeline.formatStats`.
-struct VideoPipelineStatsSnapshot {
-    var tilesSent = 0
-    var tilesDropped = 0
-    var tilesBytes = 0
-    var rawTilesSent = 0
-    var rawTilesDropped = 0
-    var rawTilesBytes = 0
-    var gpuRawProResFrames = 0
-    var autoProResFrames = 0
-    var autoAnchorFrames = 0
-    var autoNoChangeFrames = 0
-    var autoFrameID: UInt64 = 0
-    var autoBaselineID: UInt64 = 0
-    var autoFallbackCounts: [String: Int] = [:]
-    var autoFallbackSuppressed = 0
-    var modeSuffix = ""
+///
+/// 每策略只带自己的计数器（不再是把所有策略字段并集在一起的扁平 struct）：
+/// 新策略加字段时不会被迫扩到其他策略的命名空间里。
+enum VideoPipelineStatsSnapshot {
+    /// PureVideoPipeline（hevc / prores422）：没有策略特有计数器。
+    case none
+    /// SCDirtyRectHybridPipeline（hybrid444 / hybridProRes）。
+    case hybrid(tilesSent: Int, tilesDropped: Int, tilesBytes: Int, modeSuffix: String)
+    /// GpuRawPipeline。
+    case gpuRaw(rawTilesSent: Int, rawTilesDropped: Int, rawTilesBytes: Int, proResFrames: Int)
+    /// AutoHybridProResPipeline。
+    case autoHybrid(tilesSent: Int, tilesDropped: Int, tilesBytes: Int,
+                    proResFrames: Int, anchorFrames: Int, noChangeFrames: Int,
+                    frameID: UInt64, baselineID: UInt64,
+                    fallbackCounts: [String: Int], fallbackSuppressed: Int)
 }
 
 /// Strategy protocol encapsulating per-codec video encoding state, frame
@@ -153,9 +152,9 @@ final class PureVideoPipeline: VideoEncodingPipeline {
     func onKeyframeRequestedLocked() {}
     func onVideoFrameEncodedLocked(nowNanos: UInt64) {}
     func completeVideoEncodeAdmission(ptsValue: Int64, admitted: Bool, on server: Server) {}
-    func snapshotStatsLocked() -> VideoPipelineStatsSnapshot { VideoPipelineStatsSnapshot() }
+    func snapshotStatsLocked() -> VideoPipelineStatsSnapshot { .none }
     func formatStats(snapshot: VideoPipelineStatsSnapshot, elapsed: Double) -> (detail: String, modeSuffix: String) {
-        ("", snapshot.modeSuffix)
+        ("", "")
     }
     func stop(on server: Server) {}
 }
@@ -216,19 +215,18 @@ final class SCDirtyRectHybridPipeline: VideoEncodingPipeline {
     func completeVideoEncodeAdmission(ptsValue: Int64, admitted: Bool, on server: Server) {}
 
     func snapshotStatsLocked() -> VideoPipelineStatsSnapshot {
-        var snap = VideoPipelineStatsSnapshot()
-        snap.tilesSent = tilesSent
-        snap.tilesDropped = tilesDropped
-        snap.tilesBytes = tilesBytes
-        snap.modeSuffix = dirtyState.mode == .tiles ? " tiles" : " video"
-        return snap
+        .hybrid(tilesSent: tilesSent, tilesDropped: tilesDropped, tilesBytes: tilesBytes,
+                modeSuffix: dirtyState.mode == .tiles ? " tiles" : " video")
     }
 
     func formatStats(snapshot: VideoPipelineStatsSnapshot, elapsed: Double) -> (detail: String, modeSuffix: String) {
+        guard case let .hybrid(tilesSent, tilesDropped, tilesBytes, modeSuffix) = snapshot else {
+            return ("", "")
+        }
         let tileLine = String(format: " tiles=%d sent/%d dropped/%.1fMbps",
-                              snapshot.tilesSent, snapshot.tilesDropped,
-                              elapsed > 0 ? Double(snapshot.tilesBytes) * 8 / elapsed / 1e6 : 0)
-        return (tileLine, snapshot.modeSuffix)
+                              tilesSent, tilesDropped,
+                              elapsed > 0 ? Double(tilesBytes) * 8 / elapsed / 1e6 : 0)
+        return (tileLine, modeSuffix)
     }
 
     func stop(on server: Server) {
@@ -274,21 +272,19 @@ final class GpuRawPipeline: VideoEncodingPipeline {
     }
 
     func snapshotStatsLocked() -> VideoPipelineStatsSnapshot {
-        var snap = VideoPipelineStatsSnapshot()
-        snap.rawTilesSent = rawTilesSent
-        snap.rawTilesDropped = rawTilesDropped
-        snap.rawTilesBytes = rawTilesBytes
-        snap.gpuRawProResFrames = proResFrames
-        snap.modeSuffix = " gpu-raw"
-        return snap
+        .gpuRaw(rawTilesSent: rawTilesSent, rawTilesDropped: rawTilesDropped,
+                rawTilesBytes: rawTilesBytes, proResFrames: proResFrames)
     }
 
     func formatStats(snapshot: VideoPipelineStatsSnapshot, elapsed: Double) -> (detail: String, modeSuffix: String) {
+        guard case let .gpuRaw(rawTilesSent, rawTilesDropped, rawTilesBytes, proResFrames) = snapshot else {
+            return ("", "")
+        }
         let rawLine = String(format: " rawTiles=%d sent/%d dropped/%.1fMbps proresFallback=%d",
-                             snapshot.rawTilesSent, snapshot.rawTilesDropped,
-                             elapsed > 0 ? Double(snapshot.rawTilesBytes) * 8 / elapsed / 1e6 : 0,
-                             snapshot.gpuRawProResFrames)
-        return (rawLine, snapshot.modeSuffix)
+                             rawTilesSent, rawTilesDropped,
+                             elapsed > 0 ? Double(rawTilesBytes) * 8 / elapsed / 1e6 : 0,
+                             proResFrames)
+        return (rawLine, " gpu-raw")
     }
 
     func stop(on server: Server) {
@@ -345,31 +341,28 @@ final class AutoHybridProResPipeline: VideoEncodingPipeline {
     }
 
     func snapshotStatsLocked() -> VideoPipelineStatsSnapshot {
-        var snap = VideoPipelineStatsSnapshot()
-        snap.tilesSent = tilesSent
-        snap.tilesDropped = tilesDropped
-        snap.tilesBytes = tilesBytes
-        snap.autoProResFrames = proResFrames
-        snap.autoAnchorFrames = anchorFrames
-        snap.autoNoChangeFrames = noChangeFrames
-        snap.autoFrameID = frameLedger.nextFrameID &- 1
-        snap.autoBaselineID = frameLedger.baselineID
-        snap.autoFallbackCounts = fallbackCounts
-        snap.autoFallbackSuppressed = suppressedFallbackLogs
-        snap.modeSuffix = " auto-hybrid-prores"
-        return snap
+        .autoHybrid(tilesSent: tilesSent, tilesDropped: tilesDropped, tilesBytes: tilesBytes,
+                    proResFrames: proResFrames, anchorFrames: anchorFrames,
+                    noChangeFrames: noChangeFrames,
+                    frameID: frameLedger.nextFrameID &- 1, baselineID: frameLedger.baselineID,
+                    fallbackCounts: fallbackCounts,
+                    fallbackSuppressed: suppressedFallbackLogs)
     }
 
     func formatStats(snapshot: VideoPipelineStatsSnapshot, elapsed: Double) -> (detail: String, modeSuffix: String) {
+        guard case let .autoHybrid(tilesSent, tilesDropped, tilesBytes, proResFrames, anchorFrames,
+                                   noChangeFrames, frameID, baselineID, fallbackCounts,
+                                   fallbackSuppressed) = snapshot else {
+            return ("", "")
+        }
         let tileLine = String(format: " tiles=%d sent/%d dropped/%.1fMbps",
-                              snapshot.tilesSent, snapshot.tilesDropped,
-                              elapsed > 0 ? Double(snapshot.tilesBytes) * 8 / elapsed / 1e6 : 0)
+                              tilesSent, tilesDropped,
+                              elapsed > 0 ? Double(tilesBytes) * 8 / elapsed / 1e6 : 0)
         let autoLine = String(format: " autoProRes=%d anchor=%d noChange=%d frames=%d baseline=%d",
-                              snapshot.autoProResFrames, snapshot.autoAnchorFrames,
-                              snapshot.autoNoChangeFrames, snapshot.autoFrameID, snapshot.autoBaselineID)
-        let autoFallbackLine = " " + Server.AutoHybridPolicy.fallbackStatsLine(counts: snapshot.autoFallbackCounts)
-            + " autoFallbackSuppressed=\(snapshot.autoFallbackSuppressed)"
-        return (tileLine + autoLine + autoFallbackLine, snapshot.modeSuffix)
+                              proResFrames, anchorFrames, noChangeFrames, frameID, baselineID)
+        let autoFallbackLine = " " + Server.AutoHybridPolicy.fallbackStatsLine(counts: fallbackCounts)
+            + " autoFallbackSuppressed=\(fallbackSuppressed)"
+        return (tileLine + autoLine + autoFallbackLine, " auto-hybrid-prores")
     }
 
     func stop(on server: Server) {

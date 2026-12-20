@@ -83,3 +83,4 @@
 | 2026-12-20 | [same-condition-baseline-ab](2026-12-20-same-condition-baseline-ab.md) | 同条件 60fps A/B：12-18 渲染修复前后 | `ce0749f` vs 当前：p50 17.5 vs 17.6 ms、p95 17.9 vs 18.0 ms、SLO 2/2 两边；无回归；8h 的 36.7 与 14.5 属不同条件 |
 | 2026-12-20 | [transport-renderer-split](2026-12-20-transport-renderer-split.md) | Transport / Renderer 模块拆分 | 纯搬移：Transport→QUICEngine/QUICListener 3 文件；Renderer→RendererUploaders/RenderSession 3 文件；唯一可见性调整 init(engine:) internal；462/1/0 通过 |
 | 2026-12-20 | [t12-mixed-version-interop](2026-12-20-t12-mixed-version-interop.md) | T12 新旧混连互操作实测 | v0.20.0 ↔ 当前 main 双向 TCP 6K ProRes：auth ok、解码 53/54 帧 0 失败、渲染 53 帧；分片 AEAD 双向回退到整帧成立 |
+| 2026-12-20 | [stats-snapshot-per-strategy](2026-12-20-stats-snapshot-per-strategy.md) | VideoPipelineStatsSnapshot 改每策略枚举 | 15 字段并集 struct → enum(.none/.hybrid/.gpuRaw/.autoHybrid)；输出不变；462/1/0 通过；同帧 capture→recv/decode/present 口径核实已存在 |
