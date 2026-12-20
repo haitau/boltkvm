@@ -922,6 +922,11 @@ final class Renderer: NSObject, MTKViewDelegate {
     private func recordFrameMetrics(captureMicros: Int64, decodedMicros: Int64, drawStartedMicros: Int64) {
         let nowMicros = Int64(Date().timeIntervalSince1970 * 1_000_000)
         let latency = Double(nowMicros - captureMicros) / 1000.0
+        // present 事件用本地 captureMicros（= 服务端 pts - offset）；join 脚本用
+        // 同一帧 recv 事件里的 offset_us 换算回服务端 pts。
+        FrameTrace.shared.record("client", "present", pts: captureMicros, [
+            "present_ms": latency, "local": true,
+        ])
         lock.lock()
         if captureMicros > 0 && latency > 0 && latency < 10_000 {
             latencies.append(latency)

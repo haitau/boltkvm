@@ -128,10 +128,15 @@ extension Server {
         }
         if dataOK {
             var micros = Int64(Date().timeIntervalSince1970 * 1_000_000)
+            var traceEncodeMs = -1.0
             if let feed = feedTimes.removeValue(forKey: Int64(pts.value)) {
-                recordEncodeLatencyLocked(ms: Double(now - feed.host) / 1e6, at: now)
+                traceEncodeMs = Double(now - feed.host) / 1e6
+                recordEncodeLatencyLocked(ms: traceEncodeMs, at: now)
                 micros = feed.wall
             }
+            FrameTrace.shared.record("server", "encoded", pts: micros, [
+                "encode_ms": traceEncodeMs, "bytes": length, "key": isKey,
+            ])
             // Notify active strategy (e.g. SCDirtyRectHybridPipeline arms the
             // static-quiet Lossless Refine after lossy video output).
             videoPipeline.onVideoFrameEncodedLocked(nowNanos: now)
@@ -151,6 +156,9 @@ extension Server {
                     pending -= 1
                     queuedBytes -= length
                     dropped += 1
+                    FrameTrace.shared.record("server", "dropped", pts: micros, [
+                        "reason": "queue", "bytes": length,
+                    ])
                     // Any dropped HEVC frame leaves a hole until the
                     // next IDR (~1 s of artefacts), so ask for one
                     // whether or not the dropped frame was a keyframe.
@@ -158,6 +166,7 @@ extension Server {
                 } else {
                     let header = PacketHeader(type: .frame, flags: isKey ? 1 : 0,
                                               ptsMicros: micros, payloadLength: UInt32(length))
+                    let traceEnqueueAt = DispatchTime.now().uptimeNanoseconds
                     enqueueSend { [weak self] in
                         guard let self else { return }
                         let sendStarted = DispatchTime.now().uptimeNanoseconds
@@ -171,6 +180,11 @@ extension Server {
                             self.recordSendDurationLocked(ms: Double(sentAt - sendStarted) / 1e6, at: sentAt)
                             self.sent += 1; self.pending -= 1; self.queuedBytes -= length
                             self.lock.unlock()
+                            FrameTrace.shared.record("server", "sent", pts: Int64(header.ptsMicros), [
+                                "qwait_ms": Double(sendStarted - traceEnqueueAt) / 1e6,
+                                "send_ms": Double(sentAt - sendStarted) / 1e6,
+                                "bytes": length,
+                            ])
                         } catch {
                             self.lock.lock(); self.pending -= 1; self.queuedBytes -= length; self.closed = true; self.lock.unlock()
                             self.signalDisconnect()

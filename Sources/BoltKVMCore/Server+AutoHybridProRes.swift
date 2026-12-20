@@ -325,6 +325,7 @@ extension Server {
             let length = payload.count
             let header = PacketHeader(type: .tileFrame, flags: 0, ptsMicros: ptsMicros,
                                       payloadLength: UInt32(length))
+            let traceEnqueueAt = DispatchTime.now().uptimeNanoseconds
             enqueueSend { [weak self] in
                 guard let self else { return }
                 let sendStarted = DispatchTime.now().uptimeNanoseconds
@@ -339,6 +340,12 @@ extension Server {
                     self.bytes += length
                     self.queuedBytes -= length
                     self.lock.unlock()
+                    FrameTrace.shared.record("server", "tile_sent", pts: Int64(header.ptsMicros), [
+                        "kind": "lz4",
+                        "qwait_ms": Double(sendStarted - traceEnqueueAt) / 1e6,
+                        "send_ms": Double(sentAt - sendStarted) / 1e6,
+                        "bytes": length,
+                    ])
                 } catch {
                     self.lock.lock()
                     self.queuedBytes -= length

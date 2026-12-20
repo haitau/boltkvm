@@ -85,3 +85,4 @@
 | 2026-12-20 | [t12-mixed-version-interop](2026-12-20-t12-mixed-version-interop.md) | T12 新旧混连互操作实测 | v0.20.0 ↔ 当前 main 双向 TCP 6K ProRes：auth ok、解码 53/54 帧 0 失败、渲染 53 帧；分片 AEAD 双向回退到整帧成立 |
 | 2026-12-20 | [stats-snapshot-per-strategy](2026-12-20-stats-snapshot-per-strategy.md) | VideoPipelineStatsSnapshot 改每策略枚举 | 15 字段并集 struct → enum(.none/.hybrid/.gpuRaw/.autoHybrid)；输出不变；462/1/0 通过；同帧 capture→recv/decode/present 口径核实已存在 |
 | 2026-12-20 | [gpuraw-congestion-reanchor](2026-12-20-gpuraw-congestion-reanchor.md) | gpu-raw / auto-hybrid 会话中途拥塞重锚定（真触发） | SIGSTOP 客户端 2s 制造背压：gpu-raw proresFallback 2→4 后 rawTiles 恢复；auto-hybrid fallback queue-pressure + keyframe 重锚；qwait p95 ~1.8s，恢复后 60fps |
+| 2026-12-20 | [frame-trace-join](2026-12-20-frame-trace-join.md) | 同帧跨进程逐帧 trace（BOLTKVM_FRAME_TRACE + join 脚本） | 服务端 encoded/sent/tile_sent/dropped + 客户端 recv/decoded/present 按 pts join；真机 prores 894 帧 / auto-hybrid 1192 帧；464/1/0 通过 |

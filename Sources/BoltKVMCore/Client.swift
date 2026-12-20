@@ -328,6 +328,10 @@ final class VideoDecoder {
             return
         }
         lock.lock(); tilesApplied += patches.count; lock.unlock()
+        FrameTrace.shared.record("client", "recv", pts: ptsMicros, [
+            "recv_ms": Double(Int64(Date().timeIntervalSince1970 * 1_000_000) - (ptsMicros - offset)) / 1000.0,
+            "offset_us": offset, "tiles": patches.count,
+        ])
         renderer.submitTiles(patches, captureLocalMicros: Self.applyClockOffset(ptsMicros, offset: offset))
     }
 
@@ -356,6 +360,10 @@ final class VideoDecoder {
             return
         }
         lock.lock(); tilesApplied += frame.tileCount; lock.unlock()
+        FrameTrace.shared.record("client", "recv", pts: ptsMicros, [
+            "recv_ms": Double(Int64(Date().timeIntervalSince1970 * 1_000_000) - (ptsMicros - offset)) / 1000.0,
+            "offset_us": offset, "tiles": frame.tileCount,
+        ])
         renderer?.submitRawTiles(frame,
                                  captureLocalMicros: Self.applyClockOffset(ptsMicros, offset: offset))
     }
@@ -446,6 +454,9 @@ final class VideoDecoder {
             if recvLatency > 0 && recvLatency < 10_000 {
                 lock.lock(); recvLatencies.append(recvLatency); lock.unlock()
             }
+            FrameTrace.shared.record("client", "recv", pts: ptsMicros, [
+                "recv_ms": recvLatency, "offset_us": offset,
+            ])
         }
         // T4 zero-copy: hand VideoToolbox the decrypted bytes in place instead
         // of CMBlockBufferReplaceDataBytes-copying the whole frame (one less
@@ -523,6 +534,7 @@ final class VideoDecoder {
                 let localMicros = Int64(Date().timeIntervalSince1970 * 1_000_000)
                 let latency = Double(localMicros - (serverMicros - offset)) / 1000.0
                 if syncRTT < 50 && latency > 0 && latency < 10_000 { latencies.append(latency) }
+                FrameTrace.shared.record("client", "decoded", pts: serverMicros, ["decode_ms": latency])
             }
             let captureLocal = Self.applyClockOffset(serverMicros, offset: offset)
             let decodedLocal = Int64(Date().timeIntervalSince1970 * 1_000_000)
