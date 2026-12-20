@@ -16,7 +16,7 @@
 ## 核心特性
 
 - **像素等价 6K HiDPI**：内建 `CGVirtualDisplay` 虚拟屏（默认 `3008×1692 @2x` → `6016×3384` 原画），Metal 1:1 渲染，文字锐利无重采样发糊。
-- **超低延迟管线**：Apple Silicon VideoToolbox 硬件编解码（默认 `auto-hybrid-prores`：GPU 64×64 LZ4 脏块直传 + ProRes 422 整帧回退，可选 ProRes 422 / HEVC / Hybrid 4:4:4 / `gpu-raw`），解码链路 P95 25–27 ms，GUI 采集→上屏 P95 33.2 ms（双机夜间长验 p95 14.5 ms）。
+- **超低延迟管线**：Apple Silicon VideoToolbox 硬件编解码（默认 `auto-hybrid-prores`：GPU 64×64 LZ4 脏块直传 + ProRes 422 整帧回退，可选 ProRes 422 / HEVC / Hybrid 4:4:4 / `gpu-raw`）；2026-10-23 基线解码链路 P95 25–27 ms、GUI 采集→上屏 P95 33.2 ms；auto-hybrid 夜间 3h50m 静置长验 p95 14.5 ms，8h 60fps 动态长跑 p95 36.7 ms（SLO 480/480）。
 - **高性能安全传输**：默认裸 TCP（`writev` 零拷贝 + X25519 前向保密 + 硬件 AES-256-GCM + T12 256 KiB 分片 AEAD 与池化缓冲），可选 macOS 26+ **QUIC 四流隔离**（TLS 1.3 单层加密 + Bonjour 零配置发现）。
 - **零侵入音频与智能剪贴板**：默认零音频字节；开启音频后静音被控端本地输出、换耳机或关窗自动暂停对端媒体；剪贴板支持文本/富文本/图片/文件夹 Promise 懒拉取同步（复制零流量，粘贴时按需流式拉取）。
 - **原生体验与工程韧性**：单向控制拓扑、断线自动重连、硬件光标同步、远程系统快捷键（⌃⌥←/→ 切空间、⌃⌥↑/↓ 调度中心/应用窗口、⇧⌘Space 聚焦搜索）及断开自动锁屏。
@@ -36,11 +36,11 @@
 | 内存占用 | 有界、无病理增长 | 65s 6K ProRes 会话客户端物理内存 **410.9 MB、0 Swap**（修复前 15.9 GB）、活堆 24.8 MB | 2026-12-10（[v0.20.1 发布记录](docs/reports/2026-12-10-v0.20.1-release.md)） |
 | 加解密吞吐 | — | 4 MiB 帧硬件 AES-256-GCM 整帧 seal **0.53 ms** / open 0.58 ms（分片 0.59 / 0.68）；相对 ChachaPoly 基线 8.66× | 2026-12-10（[T12 报告](docs/reports/2026-12-10-chunked-aead.md)）/ 2026-12-08（[性能门禁](docs/reports/2026-12-08-perf-slimming-gate.md)） |
 | 传输（1GbE 饱和下控制面） | — | P95 **QUIC 11.7 ms** vs TCP 46.2 ms（干净稳态两栈一致） | 2026-12-08（[性能门禁](docs/reports/2026-12-08-perf-slimming-gate.md) 实验 B） |
-| 稳定性 | 8 小时不断连 | 8h00m01s：0 断连、0 解码失败、0 看门狗重建；v0.30.0 `auto-hybrid-prores` 夜间 3h50m 长验 p95 14.5 ms / SLO 230/230 | 2026-10-23 / 2026-12-16（[长验报告](docs/reports/2026-12-16-dual-machine-long-run.md)；8h 完整窗口见 [open-items](docs/plans/open-items.md)） |
+| 稳定性 | 8 小时不断连 | **8h 长跑（2026-12-20，6K `auto-hybrid-prores` / TCP / 60fps 动态）：28800.79s、0 重连、SLO 480/480（100%）、client RSS +13.5%、server −57%、运行期 0 丢帧**；v0.30.0 `auto-hybrid-prores` 夜间 3h50m 静置长验 p95 14.5 ms / SLO 230/230；更早 8h00m01s 基线 0 断连 / 0 解码失败 | 2026-12-20（[8h 长跑报告](docs/reports/2026-12-20-auto-hybrid-8h-soak.md)）/ 2026-12-16（[长验报告](docs/reports/2026-12-16-dual-machine-long-run.md)）/ 2026-10-23 |
 | 音频 | 默认零字节 | 默认不传；`--audio` 开启后 48 kHz 双声道，16-bit 1.54 Mbps 或 24-bit 2.30 Mbps（已实测，路由切换/关窗暂停见 0.14+ 修复链） | 2026-10-23 起持续验证（[音频路由报告](docs/reports/2026-10-26-audio-route-and-fullscreen-chrome.md)） |
 | 输入连续性 | 8 小时不丢事件 | 8h 466 次转发、tap 失效 0（CLI）；GUI 客户端 8h 长跑用户确认（2026-10-28） | 2026-10-23/28 |
 
-解码链路与 GUI 呈现链路分开统计：解码链路 P95 在 27 ms 以内；GUI 渲染采用到帧即时触发 `MTKView.draw()` 的泵送模式，消除了等待显示刷新周期的排队开销。0.19–0.20.3 的性能改造与排障实测（writev 零拷贝、硬件 AES-GCM、内存病理修复、分片 AEAD、剪贴板大条目修复与 QUIC/Hybrid 归因）见 [性能门禁报告](docs/reports/2026-12-08-perf-slimming-gate.md) 与各发布记录。
+解码链路与 GUI 呈现链路分开统计：解码链路 P95 在 27 ms 以内；GUI 渲染采用到帧即时触发 `MTKView.draw()` 的泵送模式，消除了等待显示刷新周期的排队开销（`CAMetalLayer.displaySyncEnabled` 默认开启以保持 60 fps 呈现）。服务端每 2 秒的 `stats.win` 滚动窗口（encLat p50/p95/p99、queue、inFlight、qwait/send）与 `BOLTKVM_STATS_JSONL` 见 [CLI 与运维](docs/cli-and-ops.md#服务端滚动窗口统计2026-12-18-起)。0.19–0.20.3 的性能改造与排障实测（writev 零拷贝、硬件 AES-GCM、内存病理修复、分片 AEAD、剪贴板大条目修复与 QUIC/Hybrid 归因）见 [性能门禁报告](docs/reports/2026-12-08-perf-slimming-gate.md) 与各发布记录。
 
 ## 架构
 

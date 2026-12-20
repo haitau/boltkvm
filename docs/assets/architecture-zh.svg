@@ -1,0 +1,171 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="748" viewBox="0 0 1440 748"><defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2f6bff"/></marker></defs><rect x="0" y="0" width="1440" height="748" rx="0" fill="#f1f5fb" />
+<image href="app-icon.png" x="20" y="14" width="54" height="54" preserveAspectRatio="xMidYMid meet"/>
+<text x="88" y="45" font-size="27" font-weight="800" fill="#0c1a2b" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >BoltKVM 系统架构</text>
+<text x="88" y="66" font-size="10.8" font-weight="400" fill="#52657d" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >两台 Apple Silicon Mac 之间的超低延迟、像素等价直连 KVM · 无云端中继 · 无硬件诱骗器</text>
+<rect x="1298.32" y="20" width="121.68000000000004" height="20" rx="10" fill="#edf3ff" stroke="#c6d6f7" stroke-width="1.0" />
+<text x="1359.16" y="33.5" font-size="9.6" font-weight="500" fill="#2553b8" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >QUIC 四流 · macOS 26+</text>
+<rect x="1157.5839999999998" y="20" width="134.73600000000005" height="20" rx="10" fill="#edf3ff" stroke="#c6d6f7" stroke-width="1.0" />
+<text x="1224.952" y="33.5" font-size="9.6" font-weight="500" fill="#2553b8" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >Apple Silicon · macOS 15+</text>
+<rect x="1037.5839999999998" y="20" width="114.00000000000003" height="20" rx="10" fill="#edf3ff" stroke="#c6d6f7" stroke-width="1.0" />
+<text x="1094.5839999999998" y="33.5" font-size="9.6" font-weight="500" fill="#2553b8" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >v0.30.1 · 2026-12-20</text>
+<rect x="20" y="90" width="430" height="570" rx="16" fill="#ffffff" stroke="#d6e2f2" stroke-width="1.4" />
+<text x="38" y="118" font-size="15" font-weight="700" fill="#0d1a2b" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >被控端（Server Mac）</text>
+<rect x="350.15999999999997" y="103" width="85.84" height="19" rx="9" fill="#e9f0ff" />
+<text x="393.08" y="116.5" font-size="9" font-weight="600" fill="#1c4df0" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >Helper UDS 单源</text>
+<text x="38" y="135" font-size="9.6" font-weight="400" fill="#52657d" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >BoltKVM.app 菜单栏 ⇄ UDS (HelperIPC) ⇄ boltkvm-server（音频/剪贴板重启生效）</text>
+<text x="50" y="157" font-size="10.8" font-weight="700" fill="#2563eb" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >采集与硬件编码管线</text>
+<rect x="34" y="164" width="402" height="63.0" rx="8" fill="#fbfdff" stroke="#dbe6f3" stroke-width="1.0" />
+<rect x="34" y="164" width="4" height="63.0" rx="2" fill="#3468ff" />
+<text x="47" y="185" font-size="11.8" font-weight="600" fill="#11233a" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >虚拟显示 · CGVirtualDisplay</text>
+<rect x="375.12" y="173" width="52.879999999999995" height="16" rx="8" fill="#e8f0ff" />
+<text x="401.56" y="185" font-size="9.0" font-weight="600" fill="#3468ff" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >2x HiDPI</text>
+<text x="48" y="202" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >App 默认 3008×1692 @2x → 6016×3384 像素；CLI 默认 3840×2160</text>
+<text x="48" y="216.5" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >空闲期销毁重建（禁原地热切），兼容外接物理显示器</text>
+<rect x="34" y="234.0" width="402" height="63.0" rx="8" fill="#fbfdff" stroke="#dbe6f3" stroke-width="1.0" />
+<rect x="34" y="234.0" width="4" height="63.0" rx="2" fill="#0e9f87" />
+<text x="47" y="255.0" font-size="11.8" font-weight="600" fill="#11233a" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >屏幕 · 音频 · 光标 · ScreenCaptureKit</text>
+<rect x="369.0" y="243.0" width="59.0" height="16" rx="8" fill="#e2f6f0" />
+<text x="398.5" y="255.0" font-size="9.0" font-weight="600" fill="#0e9f87" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >零拷贝采集</text>
+<text x="48" y="272.0" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >8-bit BGRA / BT.709 / 10-bit Display P3 · 硬件光标 CursorSync</text>
+<text x="48" y="286.5" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >按需 48 kHz 16/24-bit 音频采集 + AudioOutputMute 防扬声器外放</text>
+<rect x="34" y="304.0" width="402" height="106.0" rx="8" fill="#fbfdff" stroke="#dbe6f3" stroke-width="1.0" />
+<rect x="34" y="304.0" width="4" height="106.0" rx="2" fill="#6468f5" />
+<text x="47" y="325.0" font-size="11.8" font-weight="600" fill="#11233a" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >编码策略 · VideoEncodingPipeline</text>
+<rect x="339.84000000000003" y="313.0" width="88.16" height="16" rx="8" fill="#ececff" />
+<text x="383.92" y="325.0" font-size="9.0" font-weight="600" fill="#6468f5" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >默认 auto-hybrid</text>
+<text x="48" y="342.0" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >4 策略对象隔离状态/重锚定/拆解：AutoHybridProRes（默认）、</text>
+<text x="48" y="356.4" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >PureVideo（ProRes/HEVC）、SCDirtyRectHybrid、GpuRaw</text>
+<text x="48" y="370.79999999999995" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >Metal 64×64 GPU 差分 + LZ4 脏块，两帧滞回动态回退 ProRes 422</text>
+<text x="48" y="385.19999999999993" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >FrameLedger：仅在 onEncoded 入队确认后推进 GPU 基线</text>
+<text x="48" y="399.5999999999999" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >每 2 s 滚动窗 stats.win：encLat p50/p95/p99 · queue · inFlight</text>
+<text x="50" y="433.0" font-size="10.8" font-weight="700" fill="#107e63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >远端输入注入与同步</text>
+<rect x="34" y="440.0" width="402" height="63.0" rx="8" fill="#fbfdff" stroke="#dbe6f3" stroke-width="1.0" />
+<rect x="34" y="440.0" width="4" height="63.0" rx="2" fill="#1d9a5c" />
+<text x="47" y="461.0" font-size="11.8" font-weight="600" fill="#11233a" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >键鼠与文本注入 · CGEvent</text>
+<rect x="378.0" y="449.0" width="50.0" height="16" rx="8" fill="#e2f5e9" />
+<text x="403.0" y="461.0" font-size="9.0" font-weight="600" fill="#1d9a5c" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >单向受控</text>
+<text x="48" y="478.0" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >修饰键对齐与连续滚动 · RemoteAction（空间/调度中心/聚焦/锁屏）</text>
+<text x="48" y="492.5" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >Unicode committed-text 注入（不覆盖剪贴板、无 IME 组合态）</text>
+<rect x="34" y="510.0" width="402" height="77.5" rx="8" fill="#fbfdff" stroke="#dbe6f3" stroke-width="1.0" />
+<rect x="34" y="510.0" width="4" height="77.5" rx="2" fill="#c98a12" />
+<text x="47" y="531.0" font-size="11.8" font-weight="600" fill="#11233a" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >双向剪贴板 · ClipboardSync</text>
+<rect x="350.28" y="519.0" width="77.72" height="16" rx="8" fill="#fff3da" />
+<text x="389.14" y="531.0" font-size="9.0" font-weight="600" fill="#c98a12" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >Promise 懒拉取</text>
+<text x="48" y="548.0" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >&gt;256 KiB 仅发元数据，粘贴时按需拉取（零提前传输开销）</text>
+<text x="48" y="562.5" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >流式文件整批原子提交 + 逐块 SHA-256 校验（双端 v0.19+）</text>
+<text x="48" y="577.0" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >防通用剪贴板回环</text>
+<rect x="462" y="90" width="508" height="570" rx="16" fill="#ffffff" stroke="#d6e2f2" stroke-width="1.4" />
+<text x="480" y="118" font-size="15" font-weight="700" fill="#0d1a2b" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >直连加密传输层（SessionTransport）</text>
+<text x="480" y="135" font-size="9.6" font-weight="400" fill="#52657d" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >雷雳网桥（bridge*）· 有线同网段回退（en*）· Bonjour（_boltkvm._udp）</text>
+<rect x="480" y="142" width="472" height="27" rx="13.5" fill="#f5f9ff" stroke="#b9d0f6" stroke-width="1.0" />
+<text x="716.0" y="159.07" font-size="10.2" font-weight="600" fill="#1d4ed8" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >下行媒体流：视频帧 · LZ4 脏块 · GPU 裸块 · 音频 PCM · 光标形态</text>
+<rect x="480" y="179" width="472" height="63.0" rx="8" fill="#fbfdff" stroke="#dbe6f3" stroke-width="1.0" />
+<rect x="480" y="179" width="4" height="63.0" rx="2" fill="#c98a12" />
+<text x="493" y="200" font-size="11.8" font-weight="600" fill="#11233a" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >20 字节大端帧头（BKVM）+ PSK 挑战-应答认证</text>
+<rect x="885.0" y="188" width="59.0" height="16" rx="8" fill="#fff3da" />
+<text x="914.5" y="200" font-size="9.0" font-weight="600" fill="#c98a12" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >零明文暴露</text>
+<text x="494" y="217" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >HMAC-SHA256 双向挑战认证 · 8 位口令（PBKDF2 600K 随机盐）</text>
+<text x="494" y="231.5" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >或 256-bit 静态密钥 · 已移除旧固定盐逃生舱，强制现代 KDF</text>
+<rect x="480" y="249.0" width="472" height="77.5" rx="8" fill="#fbfdff" stroke="#dbe6f3" stroke-width="1.0" />
+<rect x="480" y="249.0" width="4" height="77.5" rx="2" fill="#3468ff" />
+<text x="493" y="270.0" font-size="11.8" font-weight="600" fill="#11233a" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >裸 TCP 流（默认）</text>
+<rect x="800.76" y="258.0" width="143.24" height="16" rx="8" fill="#e8f0ff" />
+<text x="872.38" y="270.0" font-size="9.0" font-weight="600" fill="#3468ff" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >TCP_NODELAY · writev 零拷贝</text>
+<text x="494" y="287.0" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >X25519 + HKDF-SHA256 会话密钥协商，提供前向保密</text>
+<text x="494" y="301.5" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >硬件 AES-256-GCM（8.66× 提速，兼容旧端自动回退 ChaCha20）</text>
+<text x="494" y="316.0" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >≥256 KiB 分片 AEAD（T12 逐片密封，帧头作 AAD，池化零页错误）</text>
+<rect x="480" y="333.5" width="472" height="195.5" rx="8" fill="#fbfdff" stroke="#dbe6f3" stroke-width="1.0" />
+<rect x="480" y="333.5" width="4" height="195.5" rx="2" fill="#6468f5" />
+<text x="493" y="353.5" font-size="11.8" font-weight="600" fill="#11233a" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >QUIC 四流（macOS 26+ 可选）</text>
+<rect x="822.36" y="342.5" width="121.64000000000001" height="16" rx="8" fill="#ececff" />
+<text x="883.18" y="354.5" font-size="9" font-weight="600" fill="#6468f5" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >TLS 1.3 单层 · 零队头阻塞</text>
+<text x="494" y="373.5" font-size="10" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >Network.framework QUIC · 去掉重复应用层 AEAD · 保留 PSK 认证门禁</text>
+<rect x="488.0" y="379.5" width="224.0" height="57" rx="7" fill="#e7f7ee" stroke="#d2e1f1" stroke-width="0.9" />
+<text x="498.0" y="397.5" font-size="10.6" font-weight="700" fill="#1d9a5c" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >C 控制流</text>
+<text x="498.0" y="414.5" font-size="9.3" font-weight="400" fill="#30465e" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >输入事件 · 远端命令 / 光标同步 · 心跳 / 重锚</text>
+<rect x="720.0" y="379.5" width="224.0" height="57" rx="7" fill="#e6f4fc" stroke="#d2e1f1" stroke-width="0.9" />
+<text x="730.0" y="397.5" font-size="10.6" font-weight="700" fill="#1b7fb5" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >A 音频流</text>
+<text x="730.0" y="412.5" font-size="9.0" font-weight="400" fill="#30465e" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >48 kHz 16/24-bit PCM</text>
+<text x="730.0" y="426.5" font-size="9.0" font-weight="400" fill="#30465e" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >默认 0 字节，按需开启</text>
+<rect x="488.0" y="443.5" width="224.0" height="57" rx="7" fill="#eceeff" stroke="#d2e1f1" stroke-width="0.9" />
+<text x="498.0" y="461.5" font-size="10.6" font-weight="700" fill="#4a5fe8" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >V 视频流</text>
+<text x="498.0" y="478.5" font-size="9.3" font-weight="400" fill="#30465e" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >Format / VideoFrame / TileFrame / RawTile</text>
+<rect x="720.0" y="443.5" width="224.0" height="57" rx="7" fill="#fff5dd" stroke="#d2e1f1" stroke-width="0.9" />
+<text x="730.0" y="461.5" font-size="10.6" font-weight="700" fill="#b78010" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >B 大载荷流</text>
+<text x="730.0" y="478.5" font-size="9.3" font-weight="400" fill="#30465e" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >Promise 剪贴板 / 流式文件与逐块校验</text>
+<rect x="480" y="537.0" width="472" height="27" rx="13.5" fill="#f5f9ff" stroke="#b9d0f6" stroke-width="1.0" />
+<text x="716.0" y="554.07" font-size="10.2" font-weight="600" fill="#1d4ed8" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >上行控制流：键鼠事件 · Unicode 文本 · 远端命令 · requestKeyframe</text>
+<rect x="480" y="572.0" width="472" height="27" rx="13.5" fill="#f5f9ff" stroke="#b9d0f6" stroke-width="1.0" />
+<text x="716.0" y="589.07" font-size="10.2" font-weight="600" fill="#1d4ed8" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >双向同步：Promise 剪贴板 · 流式文件 · 编解码与加密能力协商</text>
+<rect x="982" y="90" width="438" height="570" rx="16" fill="#ffffff" stroke="#d6e2f2" stroke-width="1.4" />
+<text x="1000" y="118" font-size="15" font-weight="700" fill="#0d1a2b" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >主控端（Controller Mac）</text>
+<rect x="1320.16" y="103" width="85.83999999999999" height="19" rx="9" fill="#e9f0ff" />
+<text x="1363.08" y="116.5" font-size="9" font-weight="600" fill="#1c4df0" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >SwiftUI + Metal</text>
+<text x="1000" y="135" font-size="9.6" font-weight="400" fill="#52657d" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >BoltKVM.app（三面板主机管理 + 全屏渲染）/ boltkvm CLI</text>
+<text x="1012" y="157" font-size="10.8" font-weight="700" fill="#2563eb" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >解码与低延迟呈现管线</text>
+<rect x="996" y="164" width="410" height="77.5" rx="8" fill="#fbfdff" stroke="#dbe6f3" stroke-width="1.0" />
+<rect x="996" y="164" width="4" height="77.5" rx="2" fill="#3468ff" />
+<text x="1009" y="185" font-size="11.8" font-weight="600" fill="#11233a" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >池化接收与硬解 · VideoToolbox</text>
+<rect x="1348.0" y="173" width="50.0" height="16" rx="8" fill="#e8f0ff" />
+<text x="1373.0" y="185" font-size="9.0" font-weight="600" fill="#3468ff" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >有界内存</text>
+<text x="1010" y="202" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >FrameBufferPool 复用 256 KiB 分片缓冲，消除 6K 内存抖动</text>
+<text x="1010" y="216.5" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >ProRes 10-bit / HEVC 硬件解码 + LZ4 脏块与 GPU 裸块解包</text>
+<text x="1010" y="231.0" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >队列双上限（32 帧 / 32 MiB）溢出 300 ms 限流 requestKeyframe</text>
+<rect x="996" y="248.5" width="410" height="77.5" rx="8" fill="#fbfdff" stroke="#dbe6f3" stroke-width="1.0" />
+<rect x="996" y="248.5" width="4" height="77.5" rx="2" fill="#6468f5" />
+<text x="1009" y="269.5" font-size="11.8" font-weight="600" fill="#11233a" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >Metal 泵送渲染 · MTKView</text>
+<rect x="1332.16" y="257.5" width="65.84" height="16" rx="8" fill="#ececff" />
+<text x="1365.08" y="269.5" font-size="9.0" font-weight="600" fill="#6468f5" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >1:1 像素等价</text>
+<text x="1010" y="286.5" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >持久 baseTexture + RawTileBlitUploader / TilePatchBlitUploader 增量合成</text>
+<text x="1010" y="301.0" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >在途整帧分区护栏（partitionTiles）避免脏块覆盖新整帧</text>
+<text x="1010" y="315.5" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >到帧即时 draw() · displaySyncEnabled 默认开（防撕裂）· 硬件光标 · 顶部胶囊 HUD</text>
+<rect x="996" y="333.0" width="410" height="63.0" rx="8" fill="#fbfdff" stroke="#dbe6f3" stroke-width="1.0" />
+<rect x="996" y="333.0" width="4" height="63.0" rx="2" fill="#0e9f87" />
+<text x="1009" y="354.0" font-size="11.8" font-weight="600" fill="#11233a" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >音频播放与路由保护 · AVAudioEngine</text>
+<rect x="1339.0" y="342.0" width="59.0" height="16" rx="8" fill="#e2f6f0" />
+<text x="1368.5" y="354.0" font-size="9.0" font-weight="600" fill="#0e9f87" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >防外放保护</text>
+<text x="1010" y="371.0" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >48 kHz 16/24-bit PCM 低延迟解码播放</text>
+<text x="1010" y="385.5" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >蓝牙 / 耳机路由切换即刻静音本机并暂停远端媒体播放</text>
+<text x="1012" y="419.0" font-size="10.8" font-weight="700" fill="#107e63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >本地输入捕获与管理</text>
+<rect x="996" y="426.0" width="410" height="63.0" rx="8" fill="#fbfdff" stroke="#dbe6f3" stroke-width="1.0" />
+<rect x="996" y="426.0" width="4" height="63.0" rx="2" fill="#1d9a5c" />
+<text x="1009" y="447.0" font-size="11.8" font-weight="600" fill="#11233a" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >本地捕获与管理 · NSEvent</text>
+<rect x="1321.0" y="435.0" width="77.0" height="16" rx="8" fill="#e2f5e9" />
+<text x="1359.5" y="447.0" font-size="9.0" font-weight="600" fill="#1d9a5c" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >免输入监控权限</text>
+<text x="1010" y="464.0" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >窗口内本地监听（CLI 使用 CGEventTap）· 失焦自动抬键</text>
+<text x="1010" y="478.5" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >粘贴为 Unicode 文本 · 三档会话预设（自动/画质/流畅）与重连</text>
+<rect x="996" y="496.0" width="410" height="63.0" rx="8" fill="#fbfdff" stroke="#dbe6f3" stroke-width="1.0" />
+<rect x="996" y="496.0" width="4" height="63.0" rx="2" fill="#c98a12" />
+<text x="1009" y="517.0" font-size="11.8" font-weight="600" fill="#11233a" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >双向剪贴板 · ClipboardSync</text>
+<rect x="1312.0" y="505.0" width="86.0" height="16" rx="8" fill="#fff3da" />
+<text x="1355.0" y="517.0" font-size="9.0" font-weight="600" fill="#c98a12" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >防通用剪贴板回环</text>
+<text x="1010" y="534.0" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >粘贴时触发 clipboardRequest 按需拉取，大文件不占主控带宽</text>
+<text x="1010" y="548.5" font-size="10.0" font-weight="400" fill="#3b4d63" text-anchor="start" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >写入标记 currentHostOnly，自动跳过 Handoff 远端条目</text>
+<line x1="452" y1="260" x2="460" y2="260" stroke="#2f6bff" stroke-width="2.4" marker-end="url(#arrow)"/>
+<line x1="972" y1="260" x2="980" y2="260" stroke="#2f6bff" stroke-width="2.4" marker-end="url(#arrow)"/>
+<line x1="460" y1="620" x2="452" y2="620" stroke="#2f8f6f" stroke-width="2.2" marker-end="url(#arrow)"/>
+<line x1="980" y1="620" x2="972" y2="620" stroke="#2f8f6f" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="20.0" y="672" width="226.66666666666666" height="60" rx="10" fill="#ffffff" stroke="#d6e2f2" stroke-width="1.0" />
+<text x="133.33333333333331" y="687" font-size="9.0" font-weight="500" fill="#5a6c85" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >像素等价 (Visual Parity)</text>
+<text x="133.33333333333331" y="706.5" font-size="14.5" font-weight="700" fill="#0d1a2b" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >SSIM 0.984</text>
+<text x="133.33333333333331" y="722" font-size="8.4" font-weight="400" fill="#5a6c85" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >文字区 0.990 · 1:1 Metal</text>
+<rect x="254.66666666666666" y="672" width="226.66666666666666" height="60" rx="10" fill="#ffffff" stroke="#d6e2f2" stroke-width="1.0" />
+<text x="368.0" y="687" font-size="9.0" font-weight="500" fill="#5a6c85" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >8h 长跑（60fps 动态）</text>
+<text x="368.0" y="706.5" font-size="14.5" font-weight="700" fill="#0d1a2b" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >SLO 480/480</text>
+<text x="368.0" y="722" font-size="8.4" font-weight="400" fill="#5a6c85" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >0 重连 · p95 36.7 ms · 2026-12-20</text>
+<rect x="489.3333333333333" y="672" width="226.66666666666666" height="60" rx="10" fill="#ffffff" stroke="#d6e2f2" stroke-width="1.0" />
+<text x="602.6666666666666" y="687" font-size="9.0" font-weight="500" fill="#5a6c85" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >夜间长验（静置）</text>
+<text x="602.6666666666666" y="706.5" font-size="14.5" font-weight="700" fill="#0d1a2b" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >p95 14.5 ms</text>
+<text x="602.6666666666666" y="722" font-size="8.4" font-weight="400" fill="#5a6c85" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >3h50m · SLO 230/230</text>
+<rect x="724.0" y="672" width="226.66666666666666" height="60" rx="10" fill="#ffffff" stroke="#d6e2f2" stroke-width="1.0" />
+<text x="837.3333333333334" y="687" font-size="9.0" font-weight="500" fill="#5a6c85" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >解码 / GUI 上屏 P95</text>
+<text x="837.3333333333334" y="706.5" font-size="14.5" font-weight="700" fill="#0d1a2b" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >&lt; 27 / 33.2 ms</text>
+<text x="837.3333333333334" y="722" font-size="8.4" font-weight="400" fill="#5a6c85" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >2026-10-23 基线 · 到帧即时 draw()</text>
+<rect x="958.6666666666666" y="672" width="226.66666666666666" height="60" rx="10" fill="#ffffff" stroke="#d6e2f2" stroke-width="1.0" />
+<text x="1072.0" y="687" font-size="9.0" font-weight="500" fill="#5a6c85" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >6K 内存（8h 长跑）</text>
+<text x="1072.0" y="706.5" font-size="14.5" font-weight="700" fill="#0d1a2b" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >RSS +13.5%</text>
+<text x="1072.0" y="722" font-size="8.4" font-weight="400" fill="#5a6c85" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >server −57% · 65s ProRes 峰值 410.9 MB</text>
+<rect x="1193.3333333333333" y="672" width="226.66666666666666" height="60" rx="10" fill="#ffffff" stroke="#d6e2f2" stroke-width="1.0" />
+<text x="1306.6666666666665" y="687" font-size="9.0" font-weight="500" fill="#5a6c85" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >硬件 AES-256-GCM</text>
+<text x="1306.6666666666665" y="706.5" font-size="14.5" font-weight="700" fill="#0d1a2b" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >8.66× vs ChaCha</text>
+<text x="1306.6666666666665" y="722" font-size="8.4" font-weight="400" fill="#5a6c85" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, STHeiti, Helvetica Neue, Arial, sans-serif" >4 MiB seal 0.53 ms · 分片 0.59 ms</text></svg>

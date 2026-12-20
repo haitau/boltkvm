@@ -82,7 +82,7 @@ tccutil reset Accessibility io.github.boltkvm
 
 | 档位 | codec / 质量 | 适用 |
 |---|---|---|
-| Auto | `auto-hybrid-prores` / 原生像素 | 默认档（0.30.1 起）：GPU 精确差分 + LZ4 脏块（夜间长验 p95 14.5 ms、SLO 全命中），超预算回退 ProRes 422 整帧 |
+| Auto | `auto-hybrid-prores` / 原生像素 | 默认档（0.30.1 起）：GPU 精确差分 + LZ4 脏块（3h50m 静置夜间长验 p95 14.5 ms、SLO 230/230；8h 60fps 动态 p95 36.7 ms、SLO 480/480），超预算回退 ProRes 422 整帧 |
 | Quality | `hybrid-prores` / 原生像素 | 无损脏矩形贴片 + ProRes 422 回退（4:4:4） |
 | Latency | `hybrid` / 限宽流 | 打字/小改动走 LZ4 脏矩形（到屏 P50 ~3 ms），大幅动态回退 HEVC（6K 动态编码延迟偏高） |
 

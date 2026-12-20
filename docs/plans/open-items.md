@@ -1,8 +1,8 @@
 # 未完成事项与已知问题
 
-> 更新日期：2026-12-18（双机长验 A+B 全过后闭环）。本清单聚焦**当前开放项**、**长期外部约束**与 **v0.19.0–v0.30.0 近期演进**；v0.10–v0.18.0 期间已完成的核心工程事项、历史排查备忘（B1–B20）、夜间处理（A-1–A-7）与外部评审记录已归档至 [`archive/history-2026-10-12.md`](archive/history-2026-10-12.md)。
+> 更新日期：2026-12-20（8h 长跑与文档同步后）。本清单聚焦**当前开放项**、**长期外部约束**与 **v0.19.0–v0.30.1 近期演进**；v0.10–v0.18.0 期间已完成的核心工程事项、历史排查备忘（B1–B20）、夜间处理（A-1–A-7）与外部评审记录已归档至 [`archive/history-2026-10-12.md`](archive/history-2026-10-12.md)。
 
-## 1. 当前开放项（截至 2026-12-18）
+## 1. 当前开放项（截至 2026-12-20）
 
 | 事项 | 当前状态 | 说明与触发条件 |
 |---|---|---|
@@ -22,7 +22,8 @@
 | GUI 编码器选项 | 三档已覆盖 / 实验项保留高级入口 | 常用组合走面板档位；gpu-raw/auto-hybrid-prores 仍需 `defaults write io.github.boltkvm server.codec <值>` + 重启 helper |
 | 实验 C（6K 原生 Hybrid444 vs ProRes 422） | 部分完成 | 2026-12-11 用户实机切 hybrid：打字 tiles P50 ~3 ms、码率降 ~20 倍，主观"好不少"；动态 video 路径见上项。三场景系统对比仍待窗口（[门禁报告](../reports/2026-12-08-perf-slimming-gate.md) §3–§4） |
 | 夜间长跑窗口 | ✅ 2026-12-20 8h 完成（0.30.1 / 474） | 2026-12-19 19:57→12-20 03:57 6K `auto-hybrid-prores`/tcp 60fps 动态 pattern 8h：0 重连、SLO 480/480、client RSS +13.5%、server −57%，见 [8h 报告](../reports/2026-12-20-auto-hybrid-8h-soak.md)；历史 0.20.1 的 65s 6K 压测 410.9MB / 0 Swap 仍在 |
-| CI 时敏用例 `--skip` 恢复 | 已建立 nightly 门禁，观察中 | `ci.yml` 对 `macos-26` runner 高负载抖动的 **11 个时敏用例按家族临时 `--skip`**（QUIC 真实回环 10 个 + helper 真 socket 帧化 1 个；本地 `./scripts/test.sh` 全量执行，当前 457 项，锁屏时 9 skip = 1 音频 env + 8 InputChrome，解锁 GUI 时仅 1 音频 skip）；`.github/workflows/nightly-loopback.yml` 每日低峰复跑与手动触发这 11 项（需 push 到默认分支后生效），待 runner 平稳或迁 `macos-26-large` 后再合回 `ci.yml`。v0.30.1 后 CI 三连败的 3 条中，SessionPump 窗计数与 HelperIPC 重连事件已确定性修复；QUIC stale-cleanup 交付把等待预算 2s→8s 并去掉 elapsed<2 断言后，**2026-12-19 push 的 CI 冷启动首轮仍 8s 超时**，连同同族漏隔离的 `testQUICListenerSkipsClosedEngineInReadyQueue`（pendingReadyCount 5s 内为 0）一并补入 skip，名单 9→11，见 [报告](../reports/2026-12-18-ci-flake-fixes.md) §7 |
+| CI 时敏用例 `--skip` 恢复 | 已建立 nightly 门禁，观察中 | `ci.yml` 对 `macos-26` runner 高负载抖动的 **11 个时敏用例按家族临时 `--skip`**（QUIC 真实回环 10 个 + helper 真 socket 帧化 1 个；本地 `./scripts/test.sh` 全量执行，当前 458 项（2026-12-20 本机 458 / 1 skip / 0 失败），锁屏/无 GUI 会话时 9 skip = 1 音频 env + 8 InputChrome，解锁 GUI 时仅 1 音频 skip）；`.github/workflows/nightly-loopback.yml` 每日低峰复跑与手动触发这 11 项（需 push 到默认分支后生效），待 runner 平稳或迁 `macos-26-large` 后再合回 `ci.yml`。v0.30.1 后 CI 三连败的 3 条中，SessionPump 窗计数与 HelperIPC 重连事件已确定性修复；QUIC stale-cleanup 交付把等待预算 2s→8s 并去掉 elapsed<2 断言后，**2026-12-19 push 的 CI 冷启动首轮仍 8s 超时**，连同同族漏隔离的 `testQUICListenerSkipsClosedEngineInReadyQueue`（pendingReadyCount 5s 内为 0）一并补入 skip，名单 9→11，见 [报告](../reports/2026-12-18-ci-flake-fixes.md) §7 |
+| nightly 回环门禁稳定化 | 仍红（2026-12-20） | 最新 run `50544504738`（`1250a72`）11 项中 3 项失败：`testQUICListenerDoesNotStarveConnectionArrivingDuringStaleCleanup`、`testQUICListenerSkipsClosedEngineInReadyQueue`、`testQUICListenerSurvivesSessionCloseAndAcceptsReconnect`（POSIX 60 超时）；更早 `50403285692` 为 2/9 条 `CancellationError`。本地同用例稳定，runner 根因未确认；见 [报告](../reports/2026-12-18-ci-flake-fixes.md) §6。 |
 | R-2 HEVC 低延迟完整管线 | 待双端窗口 | 客户端丢帧→IDR 恢复已落地（P50 30 ms，[测量报告](../reports/2026-12-04-r1-r2-r6-measurements.md)）；`EnableLowLatencyRateControl` + 1 帧在途管线待搭 |
 | 物理拔雷雳线实时落有线口整链验证 | 待人工窗口 | `--bind auto` 有线回退已落地并验证传输/认证 E2E；物理拔线实测待一次性人工拔插窗口（[有线回退报告](../reports/2026-12-06-wired-lan-fallback.md)） |
 | R-5 基础款芯片（M1/M2/M3）ProRes 探针实测 | blocked（无硬件） | 探针失败回退路径已代码审查覆盖，待获得无 ProRes 引擎的基础款机器补测 |
@@ -38,7 +39,7 @@
 | P2 | GUI `--render` 窗口级目视（§1「gpu-raw GUI `--render` 窗口级渲染验证」） | 真机 GUI 会话目视确认 `submitRawTiles` 与 ProRes 回退帧同 buffer 排序正确；顺带覆盖本轮 `partitionTiles` 的贴片/整帧排序（hybrid* / auto-hybrid-prores），留截图/记录 |
 | P2 | 8 小时完整窗口（§1「T12 双端实跑收益复测」「夜间长跑窗口」） | ✅ 2026-12-20 完成：28800.79s、0 非预期断连、client RSS +13.5%、SLO 480/480（100%），[报告](../reports/2026-12-20-auto-hybrid-8h-soak.md) + 原始日志。注：60fps 动态 + 屏幕亮的 render p95 36.7ms 高于 14.5ms 静置基线（不同负载），未宣称同条件不劣；另见 §3 2026-12-20 |
 
-当前仍缺真机覆盖：hybrid444 / hybridProRes 的 `forceVideoMode` 路径与 gpu-raw（本轮只跑了默认 auto-hybrid-prores + TCP 10 分钟冒烟；贴片溢出→重锚定由无头全链用例覆盖）。
+当前仍缺真机覆盖：hybrid444 / hybridProRes 的 `forceVideoMode` 路径与 gpu-raw（2026-12-18 夜 300s 与 12-19 8h 只覆盖了默认 auto-hybrid-prores + TCP 60fps pattern；贴片溢出→重锚定由无头全链用例覆盖）。
 
 ## 2. 暂不实现或受限于外部条件的事项
 
@@ -59,7 +60,7 @@
 - **v0.20.2**：T12 分片 AEAD（256 KiB 分片密封 + `FrameBufferPool` 池化接收缓冲，自动向旧端回退整帧格式）、五大文件外科式拆分与 push 前三路独立审计（[发布记录](../reports/2026-12-10-v0.20.2-release.md)、[T12 报告](../reports/2026-12-10-chunked-aead.md)、[ADR-0006](../adr/0006-chunked-aead-and-buffer-pool.md)）。
 - **v0.20.3**：修复 Promise 懒拉取 Offer 声明字节与实际传送不符导致的大条目（>256 KiB）粘贴必失败，双端大文本 E2E 双向验证（[发布记录](../reports/2026-12-11-v0.20.3-release.md)、[修复报告](../reports/2026-12-11-clipboard-promise-overflow.md)）；同日完成远程卡顿归因（QUIC 视频面 / ProRes 编码预算 / mini 资源）并落地 TCP + hybrid 运行基线（[归因报告](../reports/2026-12-11-quic-video-lag-triage.md)）。
 - **v0.20.4**：全屏胶囊 HUD 触发带收窄为与定宽胶囊同宽的居中区域，顶边左右两侧不再误弹胶囊、不拦截远端菜单栏点击；悬停安全区同步收窄（[发布记录](../reports/2026-12-14-v0.20.4-release.md)）。
-- **CI QUIC 回环超时修复（2026-12-10/11，三层递进）**：① `QUICListener` 连接处理器改为 `await engine.adopt(...)` 并在关闭时清理未交付引擎（`d2b5b5d`）；② `adopt` 处理器改等一次性 `AdoptGate` 避免取消滞后（`9b56228`）；③ 根因收口：`NetworkListener` 默认 `newConnectionLimit=1` 放宽至 16（`baca979`）。`ci.yml` 对 runner 高负载偶发超时的用例加 `--skip` 隔离（2026-12-11 用户拍板）：先按「实际失败过的 5 个」逐个隔离，第 8 轮 CI 抖到清单外（testWrongKeyHandshakeRejectedOverQUIC，纯文档提交亦复现），证明逐个点名是打地鼠，改为**按家族隔离**——QUICTransportTests 中全部经 prepareListener/makeAuthenticatedQUICPair 建立真实回环会话的 8 个用例 + helper 真 socket 帧化 1 个。本地 `./scripts/test.sh` 保持全量执行（v0.30.1 基线 450 项 / 1 skip）；确定性 QUIC 逻辑用例（路由/密钥派生/auth gate/归并队列/连接状态机/finish box/合成端点超时）仍在 CI 执行。恢复条件：runner 平稳后移除 skip，或迁 `macos-26-large`/nightly 工作流承载全量。
+- **CI QUIC 回环超时修复（2026-12-10/11，三层递进）**：① `QUICListener` 连接处理器改为 `await engine.adopt(...)` 并在关闭时清理未交付引擎（`d2b5b5d`）；② `adopt` 处理器改等一次性 `AdoptGate` 避免取消滞后（`9b56228`）；③ 根因收口：`NetworkListener` 默认 `newConnectionLimit=1` 放宽至 16（`baca979`）。`ci.yml` 对 runner 高负载偶发超时的用例加 `--skip` 隔离（2026-12-11 用户拍板）：先按「实际失败过的 5 个」逐个隔离，第 8 轮 CI 抖到清单外（testWrongKeyHandshakeRejectedOverQUIC，纯文档提交亦复现），证明逐个点名是打地鼠，改为**按家族隔离**——QUICTransportTests 中全部经 prepareListener/makeAuthenticatedQUICPair 建立真实回环会话的 8 个用例 + helper 真 socket 帧化 1 个。本地 `./scripts/test.sh` 保持全量执行（当时基线 450 项 / 1 skip，2026-12-20 当前 458 项 / 1 skip）；确定性 QUIC 逻辑用例（路由/密钥派生/auth gate/归并队列/连接状态机/finish box/合成端点超时）仍在 CI 执行。恢复条件：runner 平稳后移除 skip，或迁 `macos-26-large`/nightly 工作流承载全量。
 
 - **v0.30.0**：三轮审核修复闭环（P1×2+P2×8）+ 双机长验 A 矩阵与夜间三棒全过（[长验报告](../reports/2026-12-16-dual-machine-long-run.md)）；auth 逃生舱移除（持盐部署对 pre-0.17 MAC 无条件拒绝，[ADR-0004](../adr/0004-psk-over-pairing-code.md)）；渲染客户端 `--transport quic` 修复；hybrid 贴片队列上限；auto-hybrid 滞回/分桶统计；冗余清理（[发布记录](../reports/2026-12-18-v0.30.0-release.md)）。
 - **v0.30.1**：auto-hybrid-prores 推为默认编码（Auto 档 / CLI 缺省 / Prefs 缺省三处切换，[ADR-0007](../adr/0007-auto-hybrid-prores-default.md)；[发布记录](../reports/2026-12-18-v0.30.1-release.md)）。

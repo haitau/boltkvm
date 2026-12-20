@@ -87,4 +87,25 @@
 - 未做睡眠/唤醒（用户整晚不熄屏）；未做物理拔雷雳线。
 - 未启用 `BOLTKVM_STATS_JSONL`（用 `stats.win` 文本行 + `monitor.tsv`）；原始逐 2 s 日志在 `server.log`（57633 行）与 `client.log`（11068 行），未入 git。
 - 「同条件（屏幕亮、60 fps）下是否劣于更早版本」未做 A/B；sawtooth GPU 时间的原因未核实。
-- 需要后续：修 `drop ratio` 的分母口径（已登记待开修复）；有可信的同屏 60 fps 基线后再评估 render p95。
+- 需要后续：`drop ratio` 分母口径已在 `1250a72` 修复；有可信的同屏 60 fps 基线后再评估 render p95。
+
+## 8. 复跑 / 分析命令（原始数据在 `~/soak/2026-12-19-auto-hybrid-8h/`，未入 git）
+
+```bash
+cd ~/soak/2026-12-19-auto-hybrid-8h
+grep -c '^render\.win elapsed=' client.log     # 480 个 60 s 窗（不要用 ^render.win，会匹配 render window ready）
+grep -c '^connected to ' client.log            # 1 → 0 次重连
+grep '^loop.win' client.log | grep -vc 'reconnects=0'   # 0
+grep '^SLO ' client.log                        # SLO windows hit=480/480 (100%) budget=50ms tierBreaches=0
+grep '^render.win elapsed=' client.log | tail -1
+grep -c 'stats.win win=60s' server.log         # 14400
+grep 'stats.win win=60s' server.log | tail -1
+grep -c 'WARNING: drop ratio' server.log       # 14401（旧代码产物，1250a72 已修）
+grep -ciE 'error|failed|panic' server.log      # 0
+# 服务端 encLat p95 的 60 s 窗中位数 → 12.38：
+grep 'stats.win win=60s' server.log | sed -E 's/.*encLat p50=[0-9.]+ p95=([0-9.]+).*/\1/' | sort -n | awk '{a[NR]=$1} END{print a[int(NR/2)]}'
+# 加减环境变量复跑这一轮（被控端 helper 或 boltkvm-server 启动前）：
+# BOLTKVM_STATS_JSONL=/tmp/boltkvm-stats.jsonl ...  # 每 2 s 追加 win_s=2 与 win_s=60 两行 JSON
+```
+
+客户端 RSS：`awk -F'\t' 'NR>1 && $3==1 {print $4}' monitor.tsv | sed -n '1p;$p'` → `122080` / `139040`；server：把 `$4` 换成 `$6` → `425808` / `183760`。warmup 后增长与 30 min 桶由 Python（`statistics.mean`）在会话内计算；数字与 §5 一致。
