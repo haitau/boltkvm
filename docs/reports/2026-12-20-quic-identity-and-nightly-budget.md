@@ -68,3 +68,14 @@ run `50544504738`（`1250a72`）11 项中 5 项失败，全部是等待超时：
 - `Tests/BoltKVMCoreTests/QUICTransportTests.swift`
 - `.github/workflows/nightly-loopback.yml`
 - 本报告 + `docs/reports/README.md`
+
+
+## 4. 2026-12-21 push 后复跑【事实】
+
+- 2026-12-21 08:36 push 14 个提交到 origin/main（`6e2e8ad..302a439`）；CI push run `50701989662` **success**。
+- 手动 `workflow_dispatch` nightly run `50702013914`（含 `BOLTKVM_TEST_TIMEOUT_SCALE=4`）：11 项中 **3 项仍失败**：
+  - `testClientConnectorCompletesQUICHandshake` 60.6 s（`waitConnection(15×4)` 等满）
+  - `testQUICListenerDoesNotStarveConnectionArrivingDuringStaleCleanup` 105.0 s
+  - `testWrongKeyHandshakeRejectedOverQUIC` 30.2 s
+  - 其余 7 项通过，耗时与本机接近（4.7 s / 4.5 s / 2.7 s / 2.1 s / 1.2 s / 1.1 s / 0.3 s）。
+- 结论：**等待预算 ×4 没有治好 nightly**——不是单纯的慢；runner 上部分 QUIC loopback 连接在 60 s 内根本不完成。根因仍未确认，nightly 仍红；`ci.yml` 的 11 条 skip 仍保留。
