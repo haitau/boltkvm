@@ -64,3 +64,6 @@ __pycache__/
 
 # agent-toolkit model preset state
 .model-preset.json
+
+# agent-toolkit project CODEX_HOME
+.codex-home/
