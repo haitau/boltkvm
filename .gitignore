@@ -61,3 +61,6 @@ dist/
 # Python bytecode
 __pycache__/
 *.pyc
+
+# agent-toolkit model preset state
+.model-preset.json
