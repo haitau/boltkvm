@@ -38,15 +38,21 @@ git push origin v0.20.3   # 换成实际版本
 
 ## 持续集成（CI）
 
-`.github/workflows/ci.yml` 在每次推送 `main` 或发起 PR 时执行：
+`.github/workflows/ci.yml` 在每次推送 `main`、发起 PR 或手动触发时执行：
 
 1. `swift build -c release` 编译；
-2. `scripts/test.sh` 跑全部 XCTest 单元测试（不写死数量；没有音频输出设备的机器会跳过
-   音频回归项，GitHub 的 macOS runner 就属于这种）；
+2. `./scripts/test-ci.sh` 跑确定性 XCTest 套件（不含 11 个真实回环/真 socket 用例）；
 3. 运行 `selftest` 与 `cryptotest`；
-4. 执行 `Packaging/build-app.sh` 组装应用并上传为构建产物（Artifact）。
+4. 执行 `Packaging/build-app.sh` 组装应用并上传为构建产物（Artifact）；
+5. 无论成功失败都上传 `ci-test.log`，保留 XCTest 失败现场。
 
-CI 运行全部确定性 XCTest 套件（本地 `./scripts/test.sh` 全量执行；2026-12-20 当前基线 **464 项 / 1 skip / 0 失败**，没有音频输出设备的机器会跳过 1 条音频回归项，无 GUI 会话（锁屏）时另有 8 条 `InputChromeRoutingTests` 因无法设 key window 而 skip — 见 [音频设备报告](reports/2026-10-26-audio-no-output-device.md) 与 [open-items](plans/open-items.md)）。受共享 `macos-26` runner 高负载调度抖动影响，`ci.yml` 当前按家族临时 `--skip` **11 个**真实回环/真 socket 时敏用例（QUIC 真实回环 10 项 + helper 帧化 1 项，名单见 [open-items](plans/open-items.md)）；这 11 项由独立的 **`.github/workflows/nightly-loopback.yml`** 每日低峰定时复跑并支持 `workflow_dispatch` 发版前手动触发，避免长期退化为盲区，本地开发机仍全量执行。nightly 测试步骤带 `BOLTKVM_TEST_TIMEOUT_SCALE=4`（放大等待预算，不改行为断言）：2026-12-19 run `50544504738` 的 5 条失败全是等待预算超时，本地 scale=1/4 均 11/11 通过；**2026-12-21 push 后手动 dispatch run `50702013914` 仍 3/11 失败（等待预算 ×4 未治好，根因未确认）**，详见 [报告](reports/2026-12-20-quic-identity-and-nightly-budget.md) §4。
+**GitHub 托管 CI 只跑确定性套件。** 11 个真实回环 QUIC / real-socket helper 用例（名单集中在 `scripts/loopback-tests.sh`）在共享 `macos-26` runner 上反复出现 listener 不交付会话（2026-12-24 run `51685475463`：4/11 用例失败，handshake 等服务端 `waitConnection` 60s，另 3 个 30s `ECONNRESET`；等待预算 ×4 无效，同提交本机定向 4 项 3.145s 全过）。这些用例改由本机或自托管 runner 执行：
+
+- 本机：`./scripts/test-loopback.sh`（默认 `BOLTKVM_TEST_TIMEOUT_SCALE=4`，跑 11 项）；
+- 自托管：`.github/workflows/loopback-selfhosted.yml` 仅支持 `workflow_dispatch`，需要带 `boltkvm-loopback` 标签的 runner（当前仓库未注册）；
+- 本地全量仍可 `./scripts/test.sh`；本地无音频输出设备/锁屏时会有环境 skip。
+
+不再有每日 GitHub-hosted nightly。历史失败证据与根因跟踪见 [报告](reports/2026-12-25-ci-hosted-vs-loopback.md)。在根因确认并稳定全绿前，不要删除 `scripts/test-ci.sh` 的排除或恢复 `ci.yml` 的 `--skip`。
 
 ## 开发环境与工具链
 

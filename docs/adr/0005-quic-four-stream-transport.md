@@ -39,4 +39,4 @@
 
 - 默认体验零破坏：现有用户与旧版本对端继续默认走 TCP；6K ProRes 重动态负载当前建议固定 `TCP` 或搭配 `--codec hybrid`；
 - 在有线 1GbE 饱和、频繁剪贴板大文件传输或希望规避应用层大帧解密分配的场景下，用户可在主机编辑器一键切至 `QUIC` 或 `auto`；
-- 维护成本增加一套传输实现与四流连接生命周期测试：确定性 QUIC 逻辑用例常驻 CI，真实回环 QUIC 会话族（8 项）因共享 `macos-26` runner 调度抖动在 CI 临时 `--skip`（`ee660d9`），由本地 `./scripts/test.sh` 全量回归兜底。
+- 维护成本增加一套传输实现与四流连接生命周期测试：确定性 QUIC 逻辑用例常驻 GitHub 托管 CI；11 个真实回环 QUIC / real-socket helper 用例因共享 `macos-26` runner 的 listener 交付不稳定，自 2026-12-25 起不再由 GitHub-hosted nightly 执行，改由本地 `./scripts/test-loopback.sh` 或自托管手动 workflow 兜底（名单集中在 `scripts/loopback-tests.sh`）。本地 `./scripts/test.sh` 仍可跑全量；见 [CI 分工报告](../reports/2026-12-25-ci-hosted-vs-loopback.md)。

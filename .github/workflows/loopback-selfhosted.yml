@@ -1,0 +1,56 @@
+name: Loopback & Socket Tests (self-hosted)
+
+# The 11 tests below establish real QUIC loopback / real-socket sessions.
+# They are intentionally NOT run on GitHub-hosted macos-26: the hosted
+# runner's Network.framework listener path intermittently fails to deliver
+# sessions under load (latest 51685475463, 2026-12-24), while the same commit
+# passes locally. GitHub-hosted CI therefore runs the deterministic subset;
+# run these on a real Mac with:
+#
+#   ./scripts/test-loopback.sh
+#
+# This workflow is manual-only. It requires a self-hosted runner with the
+# labels [self-hosted, macOS, ARM64, boltkvm-loopback]. No such runner is
+# registered in this repository as of 2026-12-25; do not dispatch until one
+# is online. There is deliberately no schedule: a scheduled GitHub-hosted run
+# just produced recurring red builds for an environment-only failure.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: loopback-selfhosted-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  loopback:
+    runs-on: [self-hosted, macOS, ARM64, boltkvm-loopback]
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Toolchain
+        run: swift --version && sw_vers
+
+      - name: Loopback & socket tests (11 cases)
+        env:
+          BOLTKVM_TEST_TIMEOUT_SCALE: "4"
+          NSUnbufferedIO: "YES"
+        shell: bash
+        run: |
+          set -o pipefail
+          ./scripts/test-loopback.sh 2>&1 | tee loopback-test.log
+
+      - name: Upload loopback log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: loopback-test-log-${{ github.run_id }}-${{ github.run_attempt }}
+          path: loopback-test.log
+          if-no-files-found: ignore
+          retention-days: 14

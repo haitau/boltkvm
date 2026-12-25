@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -18,8 +21,9 @@ jobs:
     # builds & tests on macos-26. Users on Xcode 16/macOS 15 SDK get a
     # TCP-only build (see Transport.swift compiler gate notes).
     runs-on: macos-26
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # build-app.sh stamps CFBundleVersion from the commit count and the
           # tag from git describe; a shallow checkout would show "1" / a hash.
@@ -29,46 +33,25 @@ jobs:
         run: swift --version && sw_vers
 
       - name: Build (release)
+        timeout-minutes: 15
         run: swift build -c release
 
-      - name: Regression tests (XCTest)
-        # Quarantined on CI (still run in full via plain `./scripts/test.sh`
-        # on dev machines): every test that establishes a REAL loopback QUIC
-        # session (prepareListener / makeAuthenticatedQUICPair — real-loopback
-        # cases in QUICTransportTests) plus the helper real-socket framing one.
-        # 2026-12-19: the family was incomplete. After the first push of the
-        # 2026-12-18 changes, the two QUICListener cold-start tests (see the
-        # two --skip lines at the bottom) failed a cold round-1 on shared
-        # runners twice; a wait budget bump 2 s -> 8 s did not cure it. They
-        # are quarantined with the rest of the real-loopback family now.
-        # hold on every dev-machine run (full 344/1/0 repeatedly plus 25
-        # stress iterations of the reconnect case) but flake on GitHub's
-        # shared macos-26 runners under load — across 8 observed runs the
-        # failure landed on 6 DIFFERENT tests of this family (wall time
-        # 68–85 s vs ~48 s locally), so quarantining name-by-name was
-        # whack-a-mole. Product-side root causes are fixed (handler lifetime
-        # d2b5b5d, AdoptGate 9b56228, newConnectionLimit baca979); what
-        # remains is runner-class environment jitter. Deterministic QUIC
-        # logic tests (routing, key derivation, auth gate, merged queue,
-        # connect state machine, finish box) still run on CI.
-        # Revisit: docs/plans/open-items.md (restore when runners calm down,
-        # or move to macos-26-large). Meanwhile, these exact 11 cases are
-        # executed daily (and on demand via workflow_dispatch) by
-        # `.github/workflows/nightly-loopback.yml` so they never become a
-        # permanent blind spot.
-        run: >
-          ./scripts/test.sh
-          --skip testQUICListenerSurvivesSessionCloseAndAcceptsReconnect
-          --skip testQUICStreamErrorPreservesOriginalErrorAndLogsStructuredContext
-          --skip testQUICConcurrentControlSendersKeepNonceOrder
-          --skip testQUICLoopbackFourStreamsConcurrent
-          --skip testHalfPacketAndBurstOverRealSocketStayFramed
-          --skip testBulkFloodDoesNotHeadOfLineBlockControl
-          --skip testMultiStreamIdleLanesSurviveAndFatalCloseExitsFast
-          --skip testWrongKeyHandshakeRejectedOverQUIC
-          --skip testClientConnectorCompletesQUICHandshake
-          --skip testQUICListenerSkipsClosedEngineInReadyQueue
-          --skip testQUICListenerDoesNotStarveConnectionArrivingDuringStaleCleanup
+      - name: Regression tests (XCTest, deterministic)
+        # GitHub-hosted macos-26 runs only the deterministic suite. The 11
+        # real-loopback QUIC / real-socket helper tests are excluded by
+        # scripts/test-ci.sh: repeated hosted runs (latest 51685475463,
+        # 2026-12-24) showed the listener path timing out under load while the
+        # same commit passed locally. Run those on a real Mac with
+        # ./scripts/test-loopback.sh, or on a self-hosted runner via
+        # .github/workflows/loopback-selfhosted.yml. The skip list lives in
+        # scripts/loopback-tests.sh so CI and the local gate cannot drift.
+        env:
+          NSUnbufferedIO: "YES"
+        shell: bash
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          ./scripts/test-ci.sh 2>&1 | tee ci-test.log
 
       - name: Protocol self-test
         run: .build/release/boltkvm selftest
@@ -77,10 +60,20 @@ jobs:
         run: .build/release/boltkvm cryptotest
 
       - name: Package the app (ad-hoc signed)
+        timeout-minutes: 10
         run: bash Packaging/build-app.sh
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: BoltKVM-app
           path: dist/BoltKVM.app
           if-no-files-found: error
+
+      - name: Upload XCTest log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-test-log-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ci-test.log
+          if-no-files-found: ignore
+          retention-days: 14
