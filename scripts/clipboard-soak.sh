@@ -197,7 +197,7 @@ while :; do
   n=$((n + 1))
   iter_start=$(date +%s)
   run_iteration "$n"
-  [ "$n" -ge "$ITERATIONS" ] && break
+  [ "$ITERATIONS" -gt 0 ] && [ "$n" -ge "$ITERATIONS" ] && break
   [ "$ITERATIONS" -eq 0 ] && [ "$(date +%s)" -ge "$END_AT" ] && break
   sleep_for=$(( INTERVAL - ($(date +%s) - iter_start) ))
   [ "$sleep_for" -lt 1 ] && sleep_for=1
