@@ -1,11 +1,12 @@
 # 未完成事项与已知问题
 
-> 更新日期：2026-12-25（GitHub 托管 CI 与真实回环用例分工调整后）。本清单聚焦**当前开放项**、**长期外部约束**与 **v0.19.0–v0.30.1 近期演进**；v0.10–v0.18.0 期间已完成的核心工程事项、历史排查备忘（B1–B20）、夜间处理（A-1–A-7）与外部评审记录已归档至 [`archive/history-2026-10-12.md`](archive/history-2026-10-12.md)。
+> 更新日期：2026-12-27（登记长时运行剪贴板双向同步失效开放项）。本清单聚焦**当前开放项**、**长期外部约束**与 **v0.19.0–v0.30.1 近期演进**；v0.10–v0.18.0 期间已完成的核心工程事项、历史排查备忘（B1–B20）、夜间处理（A-1–A-7）与外部评审记录已归档至 [`archive/history-2026-10-12.md`](archive/history-2026-10-12.md)。
 
-## 1. 当前开放项（截至 2026-12-25）
+## 1. 当前开放项（截至 2026-12-27）
 
 | 事项 | 当前状态 | 说明与触发条件 |
 |---|---|---|
+| 长时运行后剪贴板双向同步失效 | 开放（2026-12-27 用户实报，待排查） | 长时间运行后出现「一端复制、另一端粘贴不到」，两端剪贴板不能互用。已列入待解决问题；用户在用电脑期间不排查、不复现。下一步需在空闲窗口取证：会话时长、两端版本与传输、`ClipboardSync` 日志与状态行（[失败 UI 报告](../reports/2026-12-20-clipboard-failure-ui.md)）、粘贴是超时还是收不到 offer、睡眠唤醒或重连后是否恢复；验收口径为长跑（建议 ≥8h）后双向文本/文件剪贴板仍可用。 |
 | GUI 客户端防熄屏（T2） | ✅ 已闭环（2026-12-17 实机验收） | `ClientSessionActivityPolicy` 保留 `.userInitiated` / `.latencyCritical`；实机 4 项由用户确认通过（静置自动熄屏、会话不断、唤醒恢复、被控端持续供帧），见 [长验报告](../reports/2026-12-16-dual-machine-long-run.md) A.2.11 |
 | 默认编码洋红块/行切半修复（2026-12-18 审计） | 部分真机验证（2026-12-18 夜）+ 截图目视（2026-12-20） | 三处 P1：TilePatch 改 GPU staging+blit、completion 前强持有 CVPixelBuffer/CVMetalTexture、持久纹理编码丢整帧走 300 ms 限流重锚定；无头全绿。2026-12-18 夜 0.30.1(474) 部署 mini 后：6K auto-hybrid-prores 300 s 动态 pattern（384px 移动方块）60fps、tiles 18036 applied、0 drop、`MTL_DEBUG_LAYER=1` 无 validation error，`stats.win` 60 s encLat p50 8.52/p95 11.83 ms；**屏幕锁定无法目视确认洋红块/行切半，高频终端未做**，见 [夜间报告](../reports/2026-12-18-night-rolling-stats-and-rendering-validation.md) 与 [原报告](../reports/2026-12-18-render-tile-race-fixes.md) 2026-12-20 CLI `--render` 截图目视：auto-hybrid-prores tiles（noise 红块）、Terminal 高速滚动（tiles 331 + ProRes 136）、ProRes、hybrid444/hybridProRes、gpu-raw 共 6 场景无洋红块/行切半；每场景单张截图，非连续目视；见 [报告](../reports/2026-12-20-6k-ab-and-visual.md) §4 |
 | gpu-raw 双机冒烟与拥塞重锚定真触发 | 冒烟已过；2026-12-20 SIGSTOP 背压真触发中途重锚并恢复 | A4 双机 tcp 10 分钟过（rawTiles 33947/0 丢、无重锚风暴，[长验报告](../reports/2026-12-16-dual-machine-long-run.md)）；夜间窗以 auto-hybrid-prores 执行（B2）；「拥塞/溢出触发的真机重锚定」因真实桌面动态不足未自然发生，保持开放（低优先——溢出→重锚定已有单测覆盖；触发需高动态窗口或人工干预） 2026-12-20 gpu-raw + noise：rawTiles 99427 sent / 48 dropped，`gpu-raw: send queue congested, tile chunks dropped; re-anchoring on next frame` 出现在客户端断开后（收尾），`proresFallback` 未增；会话中途真触发仍未观察到 **2026-12-20 中途重锚真触发**：SIGSTOP 客户端 2s（gpu-raw + noise，6K）→ qwait p95 1837ms、dropped 106、proresFallback 2→4，随后 rawTiles 恢复、60fps；auto-hybrid 同法出现 queue-pressure fallback + keyframe 重锚（[报告](../reports/2026-12-20-gpuraw-congestion-reanchor.md)）。 |
