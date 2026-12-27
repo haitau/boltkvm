@@ -1193,6 +1193,65 @@ final class ClipboardTests: XCTestCase {
         XCTAssertEqual(ClipboardSync.promiseMarker, 0xC1)
     }
 
+    // MARK: - 同内容再次复制（长跑剪贴板双向失效回归）
+
+    private func textOffer(_ text: String, id: UInt32 = 1) -> Data {
+        let data = Data(text.utf8)
+        let bundle = ClipboardBundle(entries: [.init(uti: ClipboardSync.textType, data: data)]).encode()
+        return PromiseFrame.Offer(
+            transferID: id, name: ClipboardSync.textType, totalBytes: 0,
+            utis: [.init(uti: ClipboardSync.textType, promised: false)],
+            inline: [.init(uti: ClipboardSync.textType, data: data)],
+            contentSHA256: ClipboardSync.contentDigest(bundle)
+        ).encode()
+    }
+
+    /// 线上实测回归：对端复制 X → 本机复制 Y → 对端再复制 X 时，旧实现被
+    /// lastAppliedHash 误判回声而静默丢弃；随后本机再复制 Y 又被 lastSentHash
+    /// 静默跳过，两端各自停在旧值，只能靠复制第三种内容恢复。修复后两次都必须生效。
+    func testSamePeerContentReappliesAfterLocalCopyAndLocalCopyIsReoffered() throws {
+        let (a, b) = try makeSocketPair()
+        defer { a.close(); b.close() }
+        let pb = NSPasteboard.general
+        let saved = pb.string(forType: .string)
+        defer {
+            pb.clearContents()
+            if let saved { pb.setString(saved, forType: .string) }
+        }
+        let receiver = ClipboardSync(transport: a, enabled: false)
+        let x = "boltkvm-clipboard-regression-X-\(UUID().uuidString)"
+        let y = "boltkvm-clipboard-regression-Y-\(UUID().uuidString)"
+        let offerX = textOffer(x)
+
+        receiver.handleClipboard(offerX)
+        receiver.queue.sync {}
+        XCTAssertEqual(pb.string(forType: .string), x)
+
+        // 本机复制 Y：poll 必须把这个新的本机内容上报。
+        pb.clearContents()
+        XCTAssertTrue(pb.setString(y, forType: .string))
+        receiver.queue.sync { receiver.poll() }
+        let offerY = try XCTUnwrap(readFrame(b, timeoutSeconds: 2),
+                                   "local copy Y must be offered after peer X was applied")
+        XCTAssertEqual(try XCTUnwrap(PromiseFrame.Offer.decode(offerY.1)).inline.first?.data,
+                       Data(y.utf8))
+
+        // 对端再次复制同一个 X：粘贴板已由本机 Y 替换，必须重新应用 X。
+        receiver.handleClipboard(offerX)
+        receiver.queue.sync {}
+        XCTAssertEqual(pb.string(forType: .string), x,
+                       "peer copying X again after local Y must replace the pasteboard")
+
+        // 本机再次复制同一个 Y：必须再次上报，不能因旧的 lastSentHash 被跳过。
+        pb.clearContents()
+        XCTAssertTrue(pb.setString(y, forType: .string))
+        receiver.queue.sync { receiver.poll() }
+        let secondY = try XCTUnwrap(readFrame(b, timeoutSeconds: 2),
+                                    "local Y must be offered again after peer X was reapplied")
+        XCTAssertEqual(try XCTUnwrap(PromiseFrame.Offer.decode(secondY.1)).inline.first?.data,
+                       Data(y.utf8))
+    }
+
     /// 剪贴板失败必须通过 onFailure 回调给 UI（不再只写日志）。
     func testClipboardFailureCallbackFiresOnMalformedOffer() throws {
         let (a, b) = try makeSocketPair()

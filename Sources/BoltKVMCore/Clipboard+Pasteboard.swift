@@ -118,8 +118,13 @@ extension ClipboardSync {
     /// Clipboard）。nil = 刚收到的原样回声，跳过。
     private func preparePeerWrite(_ fingerprint: Data) -> (pb: NSPasteboard, hash: String)? {
         let hash = Self.hash(fingerprint)
-        guard hash != lastAppliedHash else { return nil }
         let pb = NSPasteboard.general
+        // 仅当内容与最近一次对端写入相同、且粘贴板仍停在那次写入（changeCount 未变）
+        // 时才去重；本机复制过别的内容后，同一个指纹必须重新应用。
+        if hash == lastAppliedHash && pb.changeCount == lastAppliedChangeCount {
+            log("clipboard: ignored duplicate peer content (pasteboard unchanged)")
+            return nil
+        }
         pb.prepareForNewContents(with: .currentHostOnly)
         return (pb, hash)
     }
@@ -129,7 +134,7 @@ extension ClipboardSync {
         pb.setData(Data([1]), forType: NSPasteboard.PasteboardType(Self.originMarkerType))
         lastChangeCount = pb.changeCount
         lastAppliedHash = hash
-        lastSentHash = hash
+        lastAppliedChangeCount = pb.changeCount
     }
 
     /// 接收完成的文件直接写文件 URL（内容完整性已在传输层校验）+ 防回环标记。
@@ -139,6 +144,8 @@ extension ClipboardSync {
         _ = pb.writeObjects(urls as [NSURL])
         pb.setData(Data([1]), forType: NSPasteboard.PasteboardType(Self.originMarkerType))
         lastChangeCount = pb.changeCount
+        lastAppliedHash = ""
+        lastAppliedChangeCount = -1
     }
 
     func applyOffer(_ offer: PromiseFrame.Offer) {
