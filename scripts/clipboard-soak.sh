@@ -13,7 +13,8 @@
 #   peer copy A -> local; local copy B -> peer; peer copy A again -> local;
 #   local copy B again -> peer; local copy C -> peer; peer copy D -> local;
 #   local copy C again -> peer; peer copy D again -> local.
-# Plus 300 KiB text both ways (promise lazy-fetch path).
+# Plus 300 KiB text both ways (promise lazy-fetch path), including copying the
+# same large value twice before the first paste (duplicate-offer re-bind).
 #
 # Output: <tmp>/boltkvm-clipboard-soak/run-<id>.tsv (one row per step) and a
 # one-line summary on stdout at exit. Exit status is 1 if any step failed.
@@ -164,6 +165,30 @@ step_big() { # iteration label src dst value
   fi
 }
 
+step_big_double_copy() { # iteration label src dst value
+  local iter="$1" label="$2" src="$3" dst="$4" value="$5"
+  local t0 got_len got_sha expected_sha err=0
+  expected_sha="$(sha_of "$value")"
+  t0=$(date +%s)
+  write_clipboard "$src" "$value" || err=1
+  sleep 1.2
+  write_clipboard "$src" "$value" || err=1
+  sleep 1.2
+  if [ "$err" -eq 0 ] && wait_hash "$dst" "$expected_sha" "$BIG_TIMEOUT"; then err=0; else err=1; fi
+  got_len="$(read_clipboard "$dst" | wc -c | tr -d ' ')"
+  got_sha="$(read_clipboard "$dst" | shasum -a 256 | awk '{print $1}')"
+  if [ "$err" -eq 0 ]; then
+    row "$(now_utc)" "$iter" "$label" ok "$(( $(date +%s) - t0 ))" "$got_len" "$got_sha" "${#value}" "$expected_sha"
+    PASS=$((PASS + 1))
+    printf 'iter=%s %-52s ok   (%ss)\n' "$iter" "$label" "$(( $(date +%s) - t0 ))"
+  else
+    row "$(now_utc)" "$iter" "$label" FAIL "$(( $(date +%s) - t0 ))" "$got_len" "$got_sha" "${#value}" "$expected_sha"
+    FAIL=$((FAIL + 1))
+    [ -n "$FIRST_FAILURE" ] || FIRST_FAILURE="iter=$iter $label"
+    printf 'iter=%s %-52s FAIL (got_len=%s expected_len=%s)\n' "$iter" "$label" "$got_len" "${#value}"
+  fi
+}
+
 padded_big() { # prefix, bytes
   printf '%s%s' "$1" "$(head -c "$2" /dev/zero | tr '\0' 'x')"
 }
@@ -189,6 +214,12 @@ run_iteration() {
   step_big "$n" "local copy big promise -> peer" local peer "$big"
   big="$(padded_big "BOLTKVM-SOAK-$RUN_ID-$n-BIG2-" "$SMOKE_BYTES")"
   step_big "$n" "peer copy big promise -> local" peer local "$big"
+  # Copy the same large value twice before the first paste: the receiver sees
+  # a duplicate offer but the sender has already replaced the old promise ID.
+  big="$(padded_big "BOLTKVM-SOAK-$RUN_ID-$n-BIGDUP-" "$SMOKE_BYTES")"
+  step_big_double_copy "$n" "local big twice before peer paste" local peer "$big"
+  big="$(padded_big "BOLTKVM-SOAK-$RUN_ID-$n-BIGDUP2-" "$SMOKE_BYTES")"
+  step_big_double_copy "$n" "peer big twice before local paste" peer local "$big"
 }
 
 END_AT=$(( $(date +%s) + MINUTES * 60 ))
