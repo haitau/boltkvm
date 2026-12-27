@@ -79,10 +79,37 @@ extension ClipboardSync {
 
     // MARK: - 粘贴板写入口（provider 回调 + 应用）
 
-    private func noteItems<T>(_ table: inout [ObjectIdentifier: T], _ pairs: [(ObjectIdentifier, T)]) {
+    /// 替换粘贴板内容时重建 provider 映射：旧项已不在粘贴板上，继续保留只会
+    /// 泄漏并可能被复用的 ObjectIdentifier 误命中。
+    func resetProviderItems(data: [(ObjectIdentifier, UInt32)] = [],
+                            files: [(ObjectIdentifier, (transferID: UInt32, rootIndex: Int))] = []) {
         providerLock.lock()
-        for (key, value) in pairs { table[key] = value }
+        dataProviderItems.removeAll()
+        fileProviderItems.removeAll()
+        for (key, value) in data { dataProviderItems[key] = value }
+        for (key, value) in files { fileProviderItems[key] = value }
         providerLock.unlock()
+    }
+
+    /// 对端重新复制相同内存条目会换新 transferID 并替换旧承诺：粘贴板内容不动，
+    /// 但所有懒拉取 provider 必须指向新 ID，否则首次粘贴会请求已被丢弃的旧 ID。
+    private func rebindDataProviders(to id: UInt32) -> Bool {
+        providerLock.lock()
+        defer { providerLock.unlock() }
+        guard !dataProviderItems.isEmpty else { return false }
+        for key in Array(dataProviderItems.keys) { dataProviderItems[key] = id }
+        return true
+    }
+
+    /// 文件/目录占位符同理：保留原 item 与 rootIndex，只把 transferID 换成新的。
+    private func rebindFileProviders(to id: UInt32) -> Bool {
+        providerLock.lock()
+        defer { providerLock.unlock() }
+        guard !fileProviderItems.isEmpty else { return false }
+        for (key, value) in fileProviderItems {
+            fileProviderItems[key] = (id, value.rootIndex)
+        }
+        return true
     }
 
     /// NSPasteboardItemDataProvider：系统恰在本机用户粘贴时调用——这才向对端要字节，此前不
@@ -114,19 +141,20 @@ extension ClipboardSync {
         }
     }
 
-    /// 写 peer 内容前的公共防护：指纹去重 + currentHostOnly（内容不回散到 Universal
-    /// Clipboard）。nil = 刚收到的原样回声，跳过。
-    private func preparePeerWrite(_ fingerprint: Data) -> (pb: NSPasteboard, hash: String)? {
+    /// 写 peer 内容前的公共防护：currentHostOnly（内容不回散到 Universal
+    /// Clipboard），并判断是否与当前粘贴板上的最近一次对端写入完全相同。
+    /// duplicate = 内容未变且 pasteboard changeCount 仍停在上次对端写入；调用方
+    /// 对带 promise 的条目仍须把 provider 映射重绑到新 transferID。
+    private func preparePeerWrite(_ fingerprint: Data) -> (pb: NSPasteboard, hash: String, duplicate: Bool) {
         let hash = Self.hash(fingerprint)
         let pb = NSPasteboard.general
         // 仅当内容与最近一次对端写入相同、且粘贴板仍停在那次写入（changeCount 未变）
         // 时才去重；本机复制过别的内容后，同一个指纹必须重新应用。
         if hash == lastAppliedHash && pb.changeCount == lastAppliedChangeCount {
-            log("clipboard: ignored duplicate peer content (pasteboard unchanged)")
-            return nil
+            return (pb, hash, true)
         }
         pb.prepareForNewContents(with: .currentHostOnly)
-        return (pb, hash)
+        return (pb, hash, false)
     }
 
     /// 打 origin 防回环标记并刷新基线——赶在下一次 poll（0.5 s 后）之前。
@@ -146,10 +174,27 @@ extension ClipboardSync {
         lastChangeCount = pb.changeCount
         lastAppliedHash = ""
         lastAppliedChangeCount = -1
+        currentPlaceholderTransferID = nil
+        resetProviderItems()
     }
 
     func applyOffer(_ offer: PromiseFrame.Offer) {
-        guard let (pb, hash) = preparePeerWrite(offer.contentFingerprint()) else { return }
+        let target = preparePeerWrite(offer.contentFingerprint())
+        if target.duplicate {
+            guard offer.utis.contains(where: \.promised), rebindDataProviders(to: offer.transferID) else {
+                log("clipboard: ignored duplicate peer content (pasteboard unchanged)")
+                return
+            }
+            // 发送端已用新 ID 替换旧承诺：清掉旧缓存，登记新 ID 的重组状态，
+            // 粘贴板内容保持不动。
+            completedDataPromises.removeAll()
+            pendingDataPromises[offer.transferID] = IncomingPromise(id: offer.transferID,
+                                                                     totalBytes: offer.totalBytes)
+            trimPendingDataPromises()
+            log("clipboard: rebound duplicate offer \(offer.transferID) to existing pasteboard item")
+            return
+        }
+        let pb = target.pb, hash = target.hash
         let item = NSPasteboardItem()
         for entry in offer.inline { item.setData(entry.data, forType: NSPasteboard.PasteboardType(entry.uti)) }
         var promised = false
@@ -159,23 +204,47 @@ extension ClipboardSync {
         }
         guard promised || !offer.inline.isEmpty else { return }
         pb.writeObjects([item])
-        if promised { noteItems(&dataProviderItems, [(ObjectIdentifier(item), offer.transferID)]) }
+        if promised {
+            resetProviderItems(data: [(ObjectIdentifier(item), offer.transferID)])
+        } else {
+            resetProviderItems()
+        }
         finishPeerWrite(pb, hash: hash)
+        currentPlaceholderTransferID = nil
         // 新复制替换旧粘贴板项，旧缓存不再对外可见，也避免长期累积大 Data。
         completedDataPromises.removeAll()
         pendingDataPromises[offer.transferID] = IncomingPromise(id: offer.transferID, totalBytes: offer.totalBytes)
+        trimPendingDataPromises()
+        log("clipboard: applied offer \(offer.transferID), \(offer.inline.count) inline + \(offer.utis.filter(\.promised).count) on demand (\(offer.totalBytes) B)")
+    }
+
+    private func trimPendingDataPromises() {
         // 同时最多两份待拉取：更旧的粘贴板项已消失，永不会再被请求。
         while pendingDataPromises.count > 2 {
             let stale = pendingDataPromises.keys.sorted().first!
             pendingDataPromises[stale] = nil
             deliver(id: stale, &dataWaiters, nil as Data?)
         }
-        log("clipboard: applied offer \(offer.transferID), \(offer.inline.count) inline + \(offer.utis.filter(\.promised).count) on demand (\(offer.totalBytes) B)")
     }
 
     /// 懒文件/目录传输的占位粘贴板：文件 URL 项，字节尚不存在，粘贴时由 provider 物化。
     func applyStreamPlaceholder(_ transfer: IncomingStreamTransfer) {
-        guard let (pb, hash) = preparePeerWrite(transfer.manifestData) else { return }
+        let target = preparePeerWrite(transfer.manifestData)
+        if target.duplicate {
+            guard rebindFileProviders(to: transfer.id) else {
+                log("clipboard: ignored duplicate peer content (pasteboard unchanged)")
+                return
+            }
+            if let old = currentPlaceholderTransferID, old != transfer.id {
+                incomingStreams[old]?.abort()
+                incomingStreams[old] = nil
+                deliver(id: old, &streamWaiters, nil as [URL]?)
+            }
+            currentPlaceholderTransferID = transfer.id
+            log("clipboard: rebound duplicate file promise \(transfer.id) to existing pasteboard item")
+            return
+        }
+        let pb = target.pb, hash = target.hash
         var items: [NSPasteboardItem] = []
         for _ in transfer.manifest.rootNames {
             let item = NSPasteboardItem()
@@ -184,8 +253,9 @@ extension ClipboardSync {
         }
         guard !items.isEmpty else { return }
         pb.writeObjects(items)
-        noteItems(&fileProviderItems, items.enumerated().map { (ObjectIdentifier($1), (transfer.id, $0)) })
+        resetProviderItems(files: items.enumerated().map { (ObjectIdentifier($1), (transfer.id, $0)) })
         finishPeerWrite(pb, hash: hash)
+        currentPlaceholderTransferID = transfer.id
         log("clipboard: file promise \(transfer.id) registered (\(transfer.manifest.rootNames.count) root(s), \(transfer.manifest.totalBytes) B)")
     }
 }

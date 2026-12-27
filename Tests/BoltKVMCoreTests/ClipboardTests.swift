@@ -1252,6 +1252,94 @@ final class ClipboardTests: XCTestCase {
                        Data(y.utf8))
     }
 
+    /// 同一大条目连续复制两次：接收端粘贴板内容不变（去重不重写），但发送端已用
+    /// 新 transferID 替换旧承诺；首次粘贴必须向新 ID 懒拉取成功，而不是请求已失效
+    /// 的旧 ID 后超时。
+    func testDuplicatePromisedOfferRebindsLazyFetchToNewTransferID() throws {
+        let (a, b) = try makeSocketPair()
+        defer { a.close(); b.close() }
+        let receiver = ClipboardSync(transport: a, enabled: false)
+        let payload = Data(repeating: 0x7A, count: 400 * 1024)
+        let bundleBytes = ClipboardBundle(entries: [
+            .init(uti: ClipboardSync.pngType, data: payload),
+        ]).encode()
+        func offer(_ id: UInt32) -> Data {
+            PromiseFrame.Offer(
+                transferID: id, name: ClipboardSync.pngType,
+                totalBytes: Int64(bundleBytes.count),
+                utis: [.init(uti: ClipboardSync.pngType, promised: true)], inline: [],
+                contentSHA256: ClipboardSync.contentDigest(bundleBytes)
+            ).encode()
+        }
+        receiver.handleClipboard(offer(101))
+        receiver.queue.sync {}
+        let afterFirst = NSPasteboard.general.changeCount
+        receiver.handleClipboard(offer(102))
+        receiver.queue.sync {}
+        XCTAssertEqual(NSPasteboard.general.changeCount, afterFirst,
+                       "duplicate content must not rewrite the pasteboard")
+
+        let item = try XCTUnwrap(NSPasteboard.general.pasteboardItems?.first)
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            receiver.pasteboard(nil, item: item,
+                                provideDataForType: NSPasteboard.PasteboardType(ClipboardSync.pngType))
+            done.signal()
+        }
+        let request = try XCTUnwrap(readFrame(b, timeoutSeconds: 2), "lazy request missing")
+        XCTAssertEqual(request.0.type, .clipboardRequest)
+        XCTAssertEqual(request.1.readUInt32BE(request.1.startIndex + 2), 102,
+                       "rebound duplicate offer must request the new transferID")
+        receiver.handleClipboard(PromiseFrame.encodeData(
+            id: 102, total: Int64(bundleBytes.count), offset: 0, chunk: bundleBytes))
+        receiver.queue.sync {}
+        XCTAssertEqual(done.wait(timeout: .now() + 3), .success)
+        XCTAssertEqual(item.data(forType: NSPasteboard.PasteboardType(ClipboardSync.pngType)), payload)
+    }
+
+    /// 同一文件夹/文件清单连续复制两次：占位粘贴板项保持不变，但文件 provider
+    /// 必须重绑到新 transferID，首次粘贴请求的是新 ID。
+    func testDuplicateStreamOfferRebindsFileProviderToNewTransferID() throws {
+        try withClipboardInbox { _ in
+            let (a, b) = try makeSocketPair()
+            defer { a.close(); b.close() }
+            let sender = ClipboardSync(transport: a, enabled: false)
+            let receiver = ClipboardSync(transport: b, enabled: false)
+            let (_, folder, _) = try makeSampleTree(name: "RebindFolder")
+            defer { try? FileManager.default.removeItem(atPath: folder.path) }
+
+            sender.sendStreamOffer([folder])
+            let first = try XCTUnwrap(readFrame(b, timeoutSeconds: 2))
+            let firstID = first.1.readUInt32BE(first.1.startIndex + 1)
+            receiver.handleFile(first.1)
+            receiver.queue.sync {}
+            sender.sendStreamOffer([folder])
+            let second = try XCTUnwrap(readFrame(b, timeoutSeconds: 2))
+            let secondID = second.1.readUInt32BE(second.1.startIndex + 1)
+            XCTAssertNotEqual(firstID, secondID)
+            receiver.handleFile(second.1)
+            receiver.queue.sync {}
+
+            let item = try XCTUnwrap(NSPasteboard.general.pasteboardItems?.first)
+            let done = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                receiver.pasteboard(nil, item: item,
+                                    provideDataForType: NSPasteboard.PasteboardType(ClipboardSync.fileURLType))
+                done.signal()
+            }
+            let request = try XCTUnwrap(readFrame(a, timeoutSeconds: 2), "file lazy request missing")
+            XCTAssertEqual(request.0.type, .fileTransfer)
+            XCTAssertEqual(request.1[request.1.startIndex], FilePhase.request.rawValue)
+            XCTAssertEqual(request.1.readUInt32BE(request.1.startIndex + 1), secondID,
+                           "duplicate stream offer must rebind the file provider to the new transferID")
+            var abort = Data([FilePhase.abort.rawValue])
+            abort.appendUInt32BE(secondID)
+            receiver.handleFile(abort)
+            receiver.queue.sync {}
+            XCTAssertEqual(done.wait(timeout: .now() + 3), .success)
+        }
+    }
+
     /// 剪贴板失败必须通过 onFailure 回调给 UI（不再只写日志）。
     func testClipboardFailureCallbackFiresOnMalformedOffer() throws {
         let (a, b) = try makeSocketPair()

@@ -62,6 +62,8 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
     /// 计数未变时用于跳过重复 Offer，本机任何复制都会让计数前进从而解除去重。
     var lastAppliedHash = ""
     var lastAppliedChangeCount = -1
+    /// 当前粘贴板上文件占位项对应的 transferID（重复文件 Offer 重绑定时清理旧流）。
+    var currentPlaceholderTransferID: UInt32?
     private var nextTransferID: UInt32 = 1
     var sending = false
     var stopped = false
@@ -141,6 +143,8 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
             self.dataWaiters.values.flatMap { $0 }.forEach { $0.resolve(nil) }; self.dataWaiters = [:]
             self.streamWaiters.values.flatMap { $0 }.forEach { $0.resolve(nil) }; self.streamWaiters = [:]
             self.activeSendID = nil
+            self.currentPlaceholderTransferID = nil
+            self.resetProviderItems()
         }
     }
 
@@ -159,6 +163,8 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
         // 复制相同内容会被误当回声，本机再次复制当前内容也会被误当已发送）。
         lastAppliedHash = ""
         lastAppliedChangeCount = -1
+        currentPlaceholderTransferID = nil
+        resetProviderItems()
         if Self.isFromUniversalClipboard(types) {
             log("clipboard: skipped Universal Clipboard item (Handoff already delivered it)")
             return
