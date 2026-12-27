@@ -89,6 +89,7 @@ JSONL（给 soak 脚本）：启动被控端/helper 前设 `BOLTKVM_STATS_JSONL=
 
 ./scripts/soak-preflight.sh --host <地址>     # 长跑前检查 caffeinate、电源断言、端口与残留进程
 ./scripts/soak-monitor.sh --client-log <日志> # 每 5 分钟采样客户端存活与延迟指标到 monitor.tsv
+./scripts/clipboard-soak.sh --peer <SSH主机> --interval 60 --minutes 480  # 双机剪贴板回归 + 长跑（含同值再复制与 300 KiB promise 文本）
 ./scripts/rescue.sh --host <地址>             # 一键检查 SSH (22) / VNC (5900) / BoltKVM (7474) 连通性
 ```
 
