@@ -1252,6 +1252,26 @@ final class ClipboardTests: XCTestCase {
                        Data(y.utf8))
     }
 
+    /// 空/分步写入的粘贴板状态不能推进游标：否则最终内容在同一计数下可见时会
+    /// 被永久漏报（2026-12-27 长跑 1 次 300 KiB 本地复制未发出 Offer 的候选根因）。
+    func testPollRetainsCursorWhenPasteboardHasNoSupportedPayload() throws {
+        let (a, b) = try makeSocketPair()
+        defer { a.close(); b.close() }
+        let pb = NSPasteboard.general
+        let saved = pb.string(forType: .string)
+        defer {
+            pb.clearContents()
+            if let saved { pb.setString(saved, forType: .string) }
+        }
+        let receiver = ClipboardSync(transport: a, enabled: false)
+        pb.clearContents()
+        let count = pb.changeCount
+        receiver.lastChangeCount = count - 1
+        receiver.queue.sync { receiver.poll() }
+        XCTAssertEqual(receiver.lastChangeCount, count - 1,
+                       "poll must not consume an empty/intermediate pasteboard change")
+    }
+
     /// 同一大条目连续复制两次：接收端粘贴板内容不变（去重不重写），但发送端已用
     /// 新 transferID 替换旧承诺；首次粘贴必须向新 ID 懒拉取成功，而不是请求已失效
     /// 的旧 ID 后超时。

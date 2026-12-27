@@ -67,6 +67,9 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
     private var nextTransferID: UInt32 = 1
     var sending = false
     var stopped = false
+    private var deferredLogCount = -1
+    private var emptyLogCount = -1
+    private var raceLogCount = -1
     /// 队列私有：对端宣告了 promise 能力（收到 Offer 亦证明）。false 时不发内存条目。
     private var peerPromiseCapable = false
     /// 对端 promise 能力标志的队列内快照：写只发生在剪贴板队列，测试经此读取，
@@ -152,13 +155,22 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
 
     /// 包内可见：无头回归测试直接驱动（生产仅由剪贴板队列的计时器调用）。
     func poll() {
-        guard !stopped, !sending else { return }
+        guard !stopped else { return }
         let pb = NSPasteboard.general
         let count = pb.changeCount
         guard count != lastChangeCount else { return }
-        lastChangeCount = count
+        if sending {
+            if deferredLogCount != count {
+                deferredLogCount = count
+                log("clipboard: local change deferred while send pump active (changeCount=\(count))")
+            }
+            return
+        }
         let types = (pb.types ?? []).map({ $0.rawValue })
-        if types.contains(Self.originMarkerType) { return }  // 刚从对端收到，回发即回环
+        if types.contains(Self.originMarkerType) {   // 刚从对端收到，回发即回环
+            lastChangeCount = count
+            return
+        }
         // 粘贴板已由本机内容替换：旧的对端写入指纹不再代表当前内容（否则对端再次
         // 复制相同内容会被误当回声，本机再次复制当前内容也会被误当已发送）。
         lastAppliedHash = ""
@@ -166,10 +178,12 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
         currentPlaceholderTransferID = nil
         resetProviderItems()
         if Self.isFromUniversalClipboard(types) {
+            lastChangeCount = count
             log("clipboard: skipped Universal Clipboard item (Handoff already delivered it)")
             return
         }
         if types.contains(where: { Self.concealedTypes.contains($0) }) {
+            lastChangeCount = count
             log("clipboard: skipped concealed/transient item"); return
         }
         // Finder 复制同时带文件 URL 和图标；文件优先，否则每次复制多送一张图。
@@ -178,10 +192,13 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
                                      options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
             let inbox = Self.inboxURL().path
             if urls.contains(where: { $0.path == inbox || $0.path.hasPrefix(inbox + "/") }) {
+                lastChangeCount = count
                 log("clipboard: skipped files already inside \(inbox)"); return
             }
             // v0.19 起：文件与目录一律走流式 promise 清单（用户约束：不考虑 v0.18
             // 对端兼容，legacy flat 清单栈已删）。
+            guard pb.changeCount == count else { return }   // 读取期间又变了，下轮重读
+            lastChangeCount = count
             sendStreamOffer(urls)
             return
         }
@@ -203,12 +220,29 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
             }
             label = "\(entries.count) text representation(s)"
         }
-        guard !entries.isEmpty else { return }
+        guard !entries.isEmpty else {
+            // 其他进程清空/分步写粘贴板时会短暂读到无载荷；不推进游标，下一拍重读，
+            // 否则最终内容可能被永久吞掉（长跑偶发：一次 300 KiB 本地复制未被上报）。
+            if emptyLogCount != count {
+                emptyLogCount = count
+                log("clipboard: pasteboard change had no supported payload (changeCount=\(count)); will retry")
+            }
+            return
+        }
+        guard pb.changeCount == count else {
+            if raceLogCount != count {
+                raceLogCount = count
+                log("clipboard: pasteboard changed while reading (changeCount=\(count)); will retry")
+            }
+            return
+        }
         // 统一推送：capability 对端一律 Offer（小表示内联零等待，大表示按需拉取）；旧对端不
         // 支持内存条目，打一行日志。
         guard peerPromiseCapable else {
+            lastChangeCount = count
             log("clipboard: peer predates promise capability; item not sent"); return
         }
+        lastChangeCount = count
         sendItemPromise(entries: entries, label: label)
     }
 
@@ -236,6 +270,9 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider, @unchecked Se
     /// 微秒级 sleep pacing 在快链路上纯限速）；QUIC bulk 自带背压，TCP 每写受 SO_SNDTIMEO 约束。
     private func pump(_ id: UInt32, step: @escaping () throws -> Bool,
                       onFinish: @escaping () -> Void, onError: @escaping (Error) -> Void) {
+        if sending {
+            log("clipboard: send pump overlap id=\(id) active=\(activeSendID.map(String.init) ?? "nil")")
+        }
         sending = true
         activeSendID = id
         func drain() {
