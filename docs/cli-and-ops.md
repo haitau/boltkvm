@@ -52,6 +52,7 @@
 - `--transport tcp|quic|auto`：默认 `tcp`；`auto` 优先尝试 QUIC，失败回退 TCP。
 - `--lock-on-exit`：正常退出前向被控端发送锁屏命令（默认不锁屏）。
 - `--remote-action N`：握手后立即发送语义命令并退出。
+- GUI 客户端可用 `open -a BoltKVM --args --connect-last` 启动：仅客户端角色生效，启动后自动连接列表中上次选中的已保存主机（供无人值守/脚本化恢复会话；正常启动仍停在连接列表）。
 
 ### GUI 应用偏好设置（`defaults write io.github.boltkvm ...`）
 

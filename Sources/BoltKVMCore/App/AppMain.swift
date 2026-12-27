@@ -28,6 +28,11 @@ public enum AppMain {
                 exit(1)
             }
         }
+        // Scriptable recovery for unattended labs: after the normal client-role
+        // startup has restored the last selected row, connect to it once. The
+        // default launch behavior is unchanged; tests and deployments can bring
+        // a GUI session back without synthesizing keyboard input.
+        let connectLastOnLaunch = args.contains("--connect-last")
         // One instance per bundle: a second copy (login item + manual launch, or
         // a stale helper) would fight over the port. Server role has no window,
         // so the duplicate exits and just activates the running one.
@@ -59,7 +64,7 @@ public enum AppMain {
         // 会话中断对被控端是断线，对用户是丢工作现场。
         ProcessInfo.processInfo.disableAutomaticTermination("kvm controller session")
         ProcessInfo.processInfo.disableSuddenTermination()
-        let delegate = AppDelegate()
+        let delegate = AppDelegate(connectLastOnLaunch: connectLastOnLaunch)
         delegateStore = delegate
         app.delegate = delegate
         // The server role is a menu-bar service. Choosing the policy before
@@ -71,6 +76,7 @@ public enum AppMain {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let connectLastOnLaunch: Bool
     private var chooser: RoleChooserController?
     private var clientController: ClientController?
     private var serverController: ServerAppController?
@@ -80,12 +86,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var remoteMenu: NSMenu?
     private var remoteStatusItem: NSMenuItem?
 
+    init(connectLastOnLaunch: Bool = false) {
+        self.connectLastOnLaunch = connectLastOnLaunch
+        super.init()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenus()
         if let role = Prefs.role {
             activate(role: role)
         } else {
             showChooser()
+        }
+        if connectLastOnLaunch, Prefs.role == .client {
+            log("launch: --connect-last -> connecting to the selected saved host")
+            hostList?.connectSelected()
         }
     }
 

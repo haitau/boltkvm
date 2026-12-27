@@ -578,6 +578,9 @@ final class HostListController: NSWindowController {
 
     func reload() { model.reload() }
 
+    /// 启动参数 --connect-last 用：等价于在列表里点「连接」当前选中项。
+    func connectSelected() { model.connectSelected() }
+
     // MARK: - 纯函数（HostListDedupTests 钉住；编辑面板与被控端面板共用）
 
     /// 3008×1692 is the virtual display the mini runs today; a new entry starts
