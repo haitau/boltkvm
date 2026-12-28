@@ -50,10 +50,8 @@ extension ClipboardSync {
             try? handle.close()
             slots.append((index, url))
         }
-        sending = true
         do { try sendBegin(id, json: manifestData) }
         catch {
-            sending = false
             log("clipboard: stream activation failed: \(error)")
             sendFileAbort(id)
             return
