@@ -94,6 +94,7 @@ JSONL（给 soak 脚本）：启动被控端/helper 前设 `BOLTKVM_STATS_JSONL=
 ./scripts/soak-monitor.sh --client-log <日志> # 每 5 分钟采样客户端存活与延迟指标到 monitor.tsv
 ./scripts/clipboard-soak.sh --peer <SSH主机> --interval 60 --minutes 480  # 双机剪贴板回归 + 长跑（含同值再复制与 300 KiB promise 文本）
 ./scripts/clipboard-soak.sh --peer <SSH主机> --images --interval 60 --minutes 480  # 再加双向约 530 KiB PNG 图片（promise 路径）
+./scripts/quic-loopback-stress.sh --iterations 20  # 重复 11 项回环并带 BOLTKVM_QUIC_TRACE=1，失败保留逐轮日志
 ./scripts/rescue.sh --host <地址>             # 一键检查 SSH (22) / VNC (5900) / BoltKVM (7474) 连通性
 ```
 
