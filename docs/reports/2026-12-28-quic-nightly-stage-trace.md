@@ -86,6 +86,24 @@ quic-trace: listener … ready engine=… queued=1
 quic-trace: waitConnection -> engine=… adopting=0 queuedBefore=0
 ```
 
+## 本机重复压力（2026-12-29 早）
+
+新增可复用脚本 `scripts/quic-loopback-stress.sh`（提交 `160e3fc`）：重复执行 11 项真实回环用例，强制 `BOLTKVM_QUIC_TRACE=1`，逐轮保存日志并在首次失败时打印错误与追踪末尾。本机执行：
+
+```bash
+./scripts/quic-loopback-stress.sh --iterations 20
+```
+
+```text
+iter 1 ok (22s) Executed 11 tests, with 0 failures (0 unexpected) in 15.084 (15.086) seconds
+iter 2 ok (16s) Executed 11 tests, with 0 failures (0 unexpected) in 15.042 (15.044) seconds
+...
+iter 20 ok (16s) Executed 11 tests, with 0 failures (0 unexpected) in 14.963 (14.965) seconds
+all 20 iterations passed
+```
+
+合计 220 个用例执行、0 失败，全部带阶段追踪；这是本机（macOS 27.2.1）无回归的证据，**不能替代** macOS 26.7.3 runner 的复现。
+
 ## 未完成 / 下一步【未经核实】
 
 - 未在 macOS 26.7.3 GitHub runner/自托管 runner 上实际运行带追踪的版本，因此根因仍未定位；需要把这版提交 push 后由 runner 或自托管机带 `BOLTKVM_QUIC_TRACE=1` 复跑，或在能复现的 macOS 26 环境本地执行。
