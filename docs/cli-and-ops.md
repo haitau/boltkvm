@@ -22,6 +22,9 @@
 .build/release/boltkvm selftest
 .build/release/boltkvm cryptotest
 
+# QUIC 回环阶段诊断（默认关闭；输出 listener/accept/adopt/四流登记/waitConnection 轨迹）
+BOLTKVM_QUIC_TRACE=1 ./scripts/test-loopback.sh 2>&1 | tee quic-trace.log
+
 # 本地诊断与密钥工具
 .build/release/boltkvm displays      # 查看当前显示器状态、逻辑与像素尺寸
 .build/release/boltkvm doctor        # 检查 TCC 权限与 --bind auto 候选接口

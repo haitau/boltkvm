@@ -61,6 +61,9 @@ final class QUICListener: QUICListenerHandle, @unchecked Sendable {
         made.newConnectionLimit(16)
         listener = made
         made.onStateUpdate { [weak self] _, state in
+            if let self {
+                QUICTrace.emit("listener \(ObjectIdentifier(self).hashValue) state=\(state)")
+            }
             switch state {
             case .ready: self?.ready.signal()
             case .failed(let e): self?.markListenerFailed(e)
@@ -76,6 +79,8 @@ final class QUICListener: QUICListenerHandle, @unchecked Sendable {
                 try await made.run { [weak self] conn in
                     guard let self else { return }
                     let engine = QUICEngine(isClient: false)
+                    let lid = ObjectIdentifier(self).hashValue
+                    QUICTrace.emit("listener \(lid) accept handler invoked engine=\(ObjectIdentifier(engine).hashValue)")
                     self.registerAdopting(engine)
                     await engine.adopt(connection: conn) { [weak self] session in
                         self?.sessionBecameReady(session)
@@ -115,6 +120,7 @@ final class QUICListener: QUICListenerHandle, @unchecked Sendable {
         adopting.removeAll { $0 === engine }
         readyQueue.append(engine)
         acceptLock.unlock()
+        QUICTrace.emit("listener \(ObjectIdentifier(self).hashValue) ready engine=\(ObjectIdentifier(engine).hashValue) queued=\(pendingReadyCount)")
         acceptSignal.signal()
     }
 
@@ -123,6 +129,7 @@ final class QUICListener: QUICListenerHandle, @unchecked Sendable {
         acceptLock.lock()
         adopting.removeAll { $0 === engine }
         acceptLock.unlock()
+        QUICTrace.emit("listener \(ObjectIdentifier(self).hashValue) abandoned engine=\(ObjectIdentifier(engine).hashValue)")
     }
 
     /// 已就位但等待取走的会话数（单测观测）。
@@ -151,10 +158,18 @@ final class QUICListener: QUICListenerHandle, @unchecked Sendable {
                 dead.append(candidate)
             }
             let failed = listenerFailed != nil
+            let adoptingCount = adopting.count
+            let readyCount = readyQueue.count
             acceptLock.unlock()
             for engine in dead { engine.close() }
-            if let next { return QUICTransport(engine: next) }
-            if failed { return nil }
+            if let next {
+                QUICTrace.emit("waitConnection -> engine=\(ObjectIdentifier(next).hashValue) adopting=\(adoptingCount) queuedBefore=\(readyCount)")
+                return QUICTransport(engine: next)
+            }
+            if failed {
+                QUICTrace.emit("waitConnection failed adopting=\(adoptingCount) queued=\(readyCount)")
+                return nil
+            }
             // 每条死引擎入队时各 signal 过一次，只回收 dead.count 个陈旧信号。
             // 不能无条件抽干：从释放 acceptLock 到这里之间到达的新有效连接
             // 也会 signal 一次，抽干会把它的唤醒一起吞掉，让 readyQueue 里
@@ -165,7 +180,10 @@ final class QUICListener: QUICListenerHandle, @unchecked Sendable {
                 continue
             }
             let now = DispatchTime.now().uptimeNanoseconds
-            if now >= deadline { return nil }
+            if now >= deadline {
+                QUICTrace.emit("waitConnection timeout adopting=\(adoptingCount) queued=\(readyCount)")
+                return nil
+            }
             _ = acceptSignal.wait(timeout: .now() + Double(deadline - now) / 1e9)
         }
     }
@@ -181,6 +199,7 @@ final class QUICListener: QUICListenerHandle, @unchecked Sendable {
         adopting = []
         readyQueue = []
         acceptLock.unlock()
+        QUICTrace.emit("listener \(ObjectIdentifier(self).hashValue) close adopting=\(unadopted.count) queued=\(queued.count)")
         runner?.cancel()
         for engine in unadopted { engine.close() }
         for engine in queued { engine.close() }

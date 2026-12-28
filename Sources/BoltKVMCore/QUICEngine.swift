@@ -506,6 +506,7 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
     /// 全部阻塞中的发送方/接收方/反压协程，并释放底层连接引用触发析构取消。
     /// T2 拆分后 close 不再触碰监听任务——QUICListener 继续接受下一次连接。
     func close() {
+        QUICTrace.emit("engine \(ObjectIdentifier(self).hashValue) close")
         stateLock.lock()
         let first = !closedFlag
         closedFlag = true
@@ -667,34 +668,46 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
     func adopt(connection conn: NetworkConnection<QUIC>,
                onComplete: @escaping @Sendable (QUICEngine) -> Void,
                onAbandoned: @escaping @Sendable (QUICEngine) -> Void) async {
+        let eid = ObjectIdentifier(self).hashValue
+        QUICTrace.emit("engine \(eid) adopt start")
         setConnection(conn)
         let gate = AdoptGate()
         stateLock.lock()
         if closedFlag {
             // 引擎已关闭还来连接（竞态尾巴）：处理器直接返回，框架拆连接。
             stateLock.unlock()
+            QUICTrace.emit("engine \(eid) adopt rejected (closed)")
             return
         }
         adoptGate = gate
         stateLock.unlock()
         let task = Task { [weak self] in
-            defer { gate.fire() }
+            defer {
+                QUICTrace.emit("engine \(eid) adopt gate fire")
+                gate.fire()
+            }
             do {
+                QUICTrace.emit("engine \(eid) inboundStreams begin")
                 try await conn.inboundStreams { [weak self] stream in
                     guard let self else { return }
+                    QUICTrace.emit("engine \(eid) inbound stream callback")
                     let (tagData, _) = try await stream.receive(exactly: 1)
                     guard let tag = tagData.first, let cls = StreamClass.fromTag(tag) else {
                         let rawTag = tagData.first.map { String(format: "0x%02x", $0) } ?? "empty"
                         Self.logDiagnostic("quic: error [phase=adopt tag=\(rawTag)] unknown stream class tag")
                         throw POSIXError(.EPROTO)
                     }
+                    QUICTrace.emit("engine \(eid) lane=\(cls) tag=0x\(String(tag, radix: 16)) received")
                     let (fresh, complete) = self.registerStream(stream, for: cls)
+                    QUICTrace.emit("engine \(eid) lane=\(cls) fresh=\(fresh) complete=\(complete)")
                     guard fresh else { return }
                     self.pumpStream(stream, cls: cls)
                     if complete { onComplete(self) }
                 }
+                QUICTrace.emit("engine \(eid) inboundStreams returned")
             } catch {
                 if let self {
+                    QUICTrace.emit("engine \(eid) adopt failed: \(Self.describeError(error))")
                     self.recordStreamError(error, phase: "adopt", cls: nil)
                     onAbandoned(self)
                 }
@@ -705,6 +718,7 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
         // 随即拆连接（桥接任务被取消后随连接终结释放）；桥接自行结束
         // （对端断开/坏标签）则 defer 触发同一 gate。
         await gate.wait()
+        QUICTrace.emit("engine \(eid) adopt wait finished closed=\(self.isClosed())")
     }
 
     // MARK: shared QUIC options（T8 探针口径）
@@ -891,6 +905,8 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
 
     static func connectAsClient(host: String, port: UInt16, timeoutSeconds: Double) async throws -> QUICEngine {
         let engine = QUICEngine(isClient: true)
+        let eid = ObjectIdentifier(engine).hashValue
+        QUICTrace.emit("client engine \(eid) connect start \(host):\(port)")
         guard let quicPort = NWEndpoint.Port(rawValue: port) else {
             throw QUICTransportError.streamSetupFailed("bad port \(port)")
         }
@@ -942,10 +958,12 @@ final class QUICEngine: SessionTransport, @unchecked Sendable {
                 // 四条流：control → audio → video → bulk，各带 1 字节等级标签。
                 for cls in StreamClass.allCases {
                     let stream = try await conn.openStream()
+                    QUICTrace.emit("client engine \(eid) lane=\(cls) opened")
                     try await stream.send(Data([cls.tag]))
                     _ = engine.registerStream(stream, for: cls)
                     engine.pumpStream(stream, cls: cls)
                 }
+                QUICTrace.emit("client engine \(eid) all lanes opened")
                 if !finish.succeed(engine) {
                     // 超时/取消已先行收场：迟到的引擎就地关闭，不泄漏。
                     engine.close()
