@@ -1,8 +1,8 @@
 # 未完成事项与已知问题
 
-> 更新日期：2026-12-28（长时运行剪贴板双向同步失效完成排查、修复与 8 小时长跑验证）。本清单聚焦**当前开放项**、**长期外部约束**与 **v0.19.0–v0.30.1 近期演进**；v0.10–v0.18.0 期间已完成的核心工程事项、历史排查备忘（B1–B20）、夜间处理（A-1–A-7）与外部评审记录已归档至 [`archive/history-2026-10-12.md`](archive/history-2026-10-12.md)。
+> 更新日期：2026-12-29（移除旧版本对端兼容事项；不再考虑与旧版本对端兼容）。本清单聚焦**当前开放项**、**长期外部约束**与 **v0.19.0–v0.30.1 近期演进**；v0.10–v0.18.0 期间已完成的核心工程事项、历史排查备忘（B1–B20）、夜间处理（A-1–A-7）与外部评审记录已归档至 [`archive/history-2026-10-12.md`](archive/history-2026-10-12.md)。
 
-## 1. 当前开放项（截至 2026-12-28）
+## 1. 当前开放项（截至 2026-12-29）
 
 | 事项 | 当前状态 | 说明与触发条件 |
 |---|---|---|
@@ -14,7 +14,6 @@
 | `auto-hybrid-prores` / 统一帧模型 | ✅ 已推为默认（0.30.1，[ADR-0007](../adr/0007-auto-hybrid-prores-default.md)） | A5 冒烟 + B2 夜间 3h50m 通过：SLO 230/230、p95 14.5ms（较 ProRes 改善约 2×）、tiles 0 丢、滞回防震荡实战有效（[长验报告](../reports/2026-12-16-dual-machine-long-run.md) §2）；Auto 档/CLI 缺省/Prefs 缺省三处同步切换，旧存储配置升级不被改写。剩余：`--render` 窗口级目视、默认参数调优 |
 | Unicode committed-text 输入注入 | ✅ 已闭环（2026-12-17 实机） | 用户实机确认一次成字、远端剪贴板不被覆盖（IME 场景随批测覆盖）；同时闭环 2026-10-21 m2 报告遗留缺口 |
 | GUI 编码器/配置收敛 | 已落地 | 被控端面板「会话档位」Auto/Quality/Latency 映射 codec+质量并写回偏好；实验性 codec（hevc/gpu-raw/auto-hybrid-prores）保留 `defaults write` 高级入口；2026-12-20 起面板对三档之外的实际 codec 显示「高级模式：codec / quality」+「改回自动档」按钮，不再把它显示成 Auto（[报告](../reports/2026-12-20-advanced-codec-panel.md)） |
-| 剪贴板旧端兼容边界 | 文档已同步 | 内存条目仅发向宣告 Promise 能力的对端，旧 zip/flat 清单路径已删除；双端需 v0.19+ 互传（[user-guide](../user-guide.md) 兼容矩阵）；旧固定盐候选**已彻底移除**（2026-12-18 单人部署决策，逃生舱不再存在，见 [ADR-0004](../adr/0004-psk-over-pairing-code.md)） |
 | 本轮审计修复边界 | ✅ 已闭环（双机 A 矩阵 + 夜间 B 轮全过） | 2026-12-16 6 个本地提交覆盖剪贴板多根流整批提交、Promise 指纹/重复粘贴、密钥保存失败、`Server.stop()` 先停采集再拆资源、裸块溢出重锚定、FPS 口径、QUIC readyQueue 清理；三轮审核待修清单已全部落地（全量 439/0），结论与取舍见 [2026-12-16 审核报告](../reports/2026-12-16-audit-fixes-review.md) §3/§6；双机长验按 [清单](dual-machine-long-run-checklist.md) 执行 |
 | T12 双端实跑收益复测 | 8h 完整窗口已完成（2026-12-20）；新旧混连已实测（2026-12-20） | B1 夜间 RSS 46→96MB 稳态后 3.5h 零增长、会话结束回落（[长验报告](../reports/2026-12-16-dual-machine-long-run.md) §2）；**2026-12-19/20 8h auto-hybrid 60fps 动态长跑**：client RSS 122.5→139.0MB（+13.5%，后 6h 平台）、server 425.8→183.8MB（−57%）、0 重连、SLO 480/480，见 [8h 报告](../reports/2026-12-20-auto-hybrid-8h-soak.md)；新旧混连互操作仍待排 **2026-12-20 新旧混连实测**：v0.20.0 ↔ 当前 main（3c75b09）双向 TCP 6K ProRes：auth ok、解码 53/54 帧 0 失败、渲染 53 帧；大帧下分片 AEAD 双向回退整帧成立（[报告](../reports/2026-12-20-t12-mixed-version-interop.md)）。 |
 | QUIC 视频面高码率丢帧归因与调优 | 已复测（2026-12-20）：合成负载未复现 | 6K ProRes 洪峰（0.6–2 Gbps）下 QUIC 丢帧率 17.6% vs TCP 8.6%，19h 长会话 render P50 62.7 ms / 1009 次 SLO 告警；同负载 TCP 仅 ~2% 丢帧（[归因报告](../reports/2026-12-11-quic-video-lag-triage.md) §1） 2026-12-20 真机同负载 A/B（mini M4 Pro ⇄ laptop，6K ProRes 60fps）：fullmotion 0.59 Gbps TCP/QUIC 均 0 丢；noise 2.6 Gbps 300s TCP dropped 1/17984、QUIC 2/17971，均 60fps、SLO 5/5；QUIC send p50 11.0ms vs TCP 5.3ms 但 <16.7ms 帧间隔。历史 17.6% 来自 12-10 真实桌面日志，本轮合成负载不复现，不能宣称已修；见 [报告](../reports/2026-12-20-6k-ab-and-visual.md) §1 |
