@@ -46,7 +46,7 @@
 
 ## 3. 验证
 
-环境：Pro（Apple M5 Pro，macOS 27.2.1，6016×3384）与 mini（macOS 27.2.1，虚拟屏 3008×1692 / 6016×3384），应用版本 0.30.1 (514)。
+环境：Pro（Apple M5 Pro，macOS 27.2.1，6016×3384）与 mini（macOS 27.2.1，虚拟屏 3008×1692 / 6016×3384），应用版本 0.30.1 (514)；后续线程安全/包长护栏改动后重新构建为 0.30.1 (517) 并部署双端，短测通过。
 
 ### 3.1 单元测试
 
@@ -210,6 +210,31 @@ audio done frames=278400 (5.8s) rms=-120.0 dBFS kb=1631 graphs=1 format=int24
 
 `astats` 全部 `-inf`，未出现 440 Hz：服务端 `excludesCurrentProcessAudio = true` 将本进程播放的麦克风回传排除在 SCK 系统音频采集之外，没有把 Pro 自己的语音再传回 Pro。
 
+### 3.6 10 分钟麦克风回传稳定性冒烟（0.30.1 / 514）
+
+```bash
+BOLTKVM_MIC_TEST_TONE=440 .build/release/boltkvm client \
+  --host <mini> --port 7474 --seconds 600 --audio --mic \
+  --no-clipboard --transport tcp
+```
+
+客户端：
+
+```text
+audio done frames=28789440 (599.8s) rms=-120.0 dBFS kb=168688 graphs=1 format=int24
+mic done frames=28789440 (599.8s) rms=-14.0 dBFS kb=112459
+```
+
+mini 服务端：
+
+```text
+audio done frames=28789440 (599.8s) rms=-14.0 dBFS kb=112459 graphs=1 format=int16
+```
+
+599.8 s 内客户端/服务端帧数完全一致（28,789,440），无重连、无 mic 发送失败；期间 `audio.win` 的 `gap p50` 约 19.3–19.7 ms、`p95` 约 23.7–26.9 ms；结束时服务端恢复本地输出（`audio: restored local output ... aggregate members`）。
+
+0.30.1 (517) 增加 `micPlayer` 读写锁与 64 KiB 单包上限后，双端重新部署；本机回环短测（3 s）客户端/服务端均为 131,520 帧、RMS −14.0 dBFS，回归通过；全量测试仍为 472 项 / 2 skip / 0 失败。
+
 ## 4. 未验证 / 使用前提
 
 - **真实麦克风采集**：本机 Pro 回环已验证（当前进程已有麦克风授权）；但 GUI 版首次连接仍会在 Pro 上弹出系统麦克风授权提示，需要用户点「允许」。未在 mini 上验证真实麦克风（mini 是会议端，不采集）。
@@ -248,6 +273,6 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
 
 ## 证据分级
 
-- 【事实】472 项测试 / 2 skip / 0 失败；本机固定输出到 BlackHole 的 `audio done` 与 ffmpeg 录制 440 Hz；本机客户端/服务端帧数 271,680 一致；真实麦克风采集客户端/服务端帧数 215,424 一致；Pro→mini TCP 客户端/服务端帧数 277,440 一致，QUIC 客户端/服务端帧数 180,480 一致；mini 日志确认播放到含 BlackHole 的多输出设备；回声测试录制全静音（`-inf`）。
+- 【事实】472 项测试 / 2 skip / 0 失败；本机固定输出到 BlackHole 的 `audio done` 与 ffmpeg 录制 440 Hz；本机客户端/服务端帧数 271,680 一致；真实麦克风采集客户端/服务端帧数 215,424 一致；Pro→mini TCP 客户端/服务端帧数 277,440 一致，QUIC 客户端/服务端帧数 180,480 一致；10 分钟冒烟 28,789,440 帧一致、0 重连；mini 日志确认播放到含 BlackHole 的多输出设备；回声测试录制全静音（`-inf`）；517 短测 131,520 帧一致。
 - 【推断】mini 多输出设备的成员列表包含 `BlackHole2ch_UID`，因此播放到该聚合设备的音频会进入 BlackHole 输入；SCK 的 `excludesCurrentProcessAudio` 是回声测试静音的机制。
 - 【未经核实】GUI 版首次麦克风授权后的实际采集（本机 CLI 已用已授权进程验证）、腾讯会议实际选择 BlackHole 后的语音进会效果、mini 本机直接录制 BlackHole 输入、长时间运行的稳定性。

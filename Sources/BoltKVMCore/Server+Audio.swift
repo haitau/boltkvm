@@ -49,18 +49,50 @@ extension Server {
 
     // MARK: capture audio
 
+    /// Guarded access for the read loop vs. start()/stop(). The lock is held
+    /// only while copying the reference; `enqueue`/`finish` run outside it.
+    func installMicPlayer(_ player: AudioPlayer) {
+        lock.lock()
+        micPlayer = player
+        lock.unlock()
+    }
+
+    func takeMicPlayer() -> AudioPlayer? {
+        lock.lock()
+        defer { lock.unlock() }
+        let player = micPlayer
+        micPlayer = nil
+        return player
+    }
+
     /// Client microphone return: raw 48 kHz stereo int16 PCM, played to the
     /// configured output device. The packet is already in the sink's wire
     /// format, so no conversion is needed on this side.
     func handleMicAudio(_ payload: Data) {
-        guard let micPlayer else {
-            if !micAudioDropLogged {
-                micAudioDropLogged = true
+        // A well-formed capture packet is 4,800 frames (19,200 bytes) or less.
+        // Reject malformed/oversized payloads before they reach AVAudioPCMBuffer
+        // allocation; 64 KiB leaves ample headroom for other clients.
+        let valid = !payload.isEmpty && payload.count % 4 == 0 && payload.count <= 64 * 1024
+        lock.lock()
+        let player = micPlayer
+        let droppedAlready = micAudioDropLogged
+        let invalidAlready = micInvalidLogged
+        if !valid, !invalidAlready { micInvalidLogged = true }
+        if valid, player == nil, !droppedAlready { micAudioDropLogged = true }
+        lock.unlock()
+        guard valid else {
+            if !invalidAlready {
+                log("audio: invalid microphone audio packet (\(payload.count) bytes); dropping")
+            }
+            return
+        }
+        guard let player else {
+            if !droppedAlready {
                 log("audio: received microphone audio but no microphone output device is configured; dropping")
             }
             return
         }
-        micPlayer.enqueue(payload)
+        player.enqueue(payload)
     }
 
     /// ScreenCaptureKit hands back the display's audio in whatever format the

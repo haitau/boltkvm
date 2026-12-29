@@ -79,6 +79,7 @@ final class Server: NSObject, SCStreamOutput {
     /// dropped.
     var micPlayer: AudioPlayer?
     var micAudioDropLogged = false
+    var micInvalidLogged = false
 
     private var stream: SCStream?
     /// SCK 采样回调队列。stop() 先停采集、在这两个队列上做同步屏障等
@@ -529,7 +530,7 @@ final class Server: NSObject, SCStreamOutput {
         if let micOutputDevice {
             let player = AudioPlayer(play: true, recordPath: nil, wireFormat: .int16,
                                      outputDevice: micOutputDevice)
-            micPlayer = player
+            installMicPlayer(player)
             log("audio: microphone return playing to \(micOutputDevice)")
         }
     }
@@ -585,8 +586,7 @@ final class Server: NSObject, SCStreamOutput {
         localMute?.stop()
         localMute = nil
         audioState.mute?.stop()
-        micPlayer?.finish()
-        micPlayer = nil
+        takeMicPlayer()?.finish()
         clipboard?.stop()
         clipboard = nil
         cursorTracker?.stop()
