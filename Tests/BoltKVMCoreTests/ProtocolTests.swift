@@ -146,6 +146,14 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(PacketType.authExchange.rawValue, 12)
     }
 
+    func testMicrophoneReturnPacketValueAndStreamClass() {
+        // Appended after rawTileFrame (20); never renumbered. Client → server
+        // PCM rides the audio stream class so QUIC keeps it off the video queue.
+        XCTAssertEqual(PacketType.micAudio.rawValue, 21)
+        XCTAssertEqual(StreamClass.streamClass(for: .micAudio), .audio)
+        XCTAssertEqual(StreamClass.streamClass(for: .audio), .audio)
+    }
+
     func testPauseMediaActionKeepsExistingCommandValues() {
         // New command at the end; old servers ignore it, old clients never send it.
         XCTAssertEqual(RemoteAction.pauseMedia.rawValue, 7)

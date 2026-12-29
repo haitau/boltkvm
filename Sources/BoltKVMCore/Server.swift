@@ -35,6 +35,9 @@ final class Server: NSObject, SCStreamOutput {
     /// to prevent.
     let allowFallbackDisplay: Bool
     let audioEnabled: Bool
+    /// Output device selector (name or UID) for client microphone return. nil
+    /// disables the return path; the server then ignores `.micAudio` packets.
+    let micOutputDevice: String?
     /// Clipboard sharing is on by default; `--no-clipboard` turns it off.
     let clipboardEnabled: Bool
     /// Mute the controlled Mac's output while a client listens. Off by default:
@@ -71,6 +74,11 @@ final class Server: NSObject, SCStreamOutput {
     var audioBytes = 0
     var audioLoggedSource = false
     var audioConversionErrorLogged = false
+    /// Client → server microphone playback into `micOutputDevice`. Created in
+    /// start(), finished in stop(); packets arriving before/without it are
+    /// dropped.
+    var micPlayer: AudioPlayer?
+    var micAudioDropLogged = false
 
     private var stream: SCStream?
     /// SCK 采样回调队列。stop() 先停采集、在这两个队列上做同步屏障等
@@ -192,6 +200,7 @@ final class Server: NSObject, SCStreamOutput {
 
     init(width: Int, height: Int, codec: VideoCodec, connection: SessionTransport, dumpPath: String?,
          audioEnabled: Bool = false, audioFormat: AudioWireFormat = .int16,
+         micOutputDevice: String? = nil,
          preferredDisplayID: CGDirectDisplayID? = nil, allowFallbackDisplay: Bool = true,
          colorMode: ColorMode = .standard, clipboardEnabled: Bool = true,
          muteLocalOutput: Bool = false, clipboardMaxItemBytes: Int = ClipboardSync.defaultMaxItemBytes,
@@ -208,6 +217,7 @@ final class Server: NSObject, SCStreamOutput {
         let even = evenVideoSize(width: width, height: height)
         self.captureWidth = even.width
         self.audioEnabled = audioEnabled
+        self.micOutputDevice = micOutputDevice
         self.audioFormat = audioFormat
         self.captureHeight = even.height
         self.codec = codec
@@ -516,6 +526,12 @@ final class Server: NSObject, SCStreamOutput {
         cursorTracker = tracker
         log("cursor: \(CGSCursorSupport.describe())")
         videoPipeline.start(on: self)
+        if let micOutputDevice {
+            let player = AudioPlayer(play: true, recordPath: nil, wireFormat: .int16,
+                                     outputDevice: micOutputDevice)
+            micPlayer = player
+            log("audio: microphone return playing to \(micOutputDevice)")
+        }
     }
 
     private func dumpFrame(_ pb: CVPixelBuffer) {
@@ -569,6 +585,8 @@ final class Server: NSObject, SCStreamOutput {
         localMute?.stop()
         localMute = nil
         audioState.mute?.stop()
+        micPlayer?.finish()
+        micPlayer = nil
         clipboard?.stop()
         clipboard = nil
         cursorTracker?.stop()

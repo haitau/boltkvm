@@ -24,6 +24,21 @@ final class HostListDedupTests: XCTestCase {
         XCTAssertFalse(legacyJSON.contains("\"transport\""), "nil transport 不写键，保持旧文件形态")
     }
 
+    func testSavedHostMicrophoneCodableRoundTrip() throws {
+        let host = SavedHost(name: "mini", host: "192.0.2.20", port: 7474, mic: true)
+        let data = try JSONEncoder().encode([host])
+        let decoded = try JSONDecoder().decode([SavedHost].self, from: data)
+        XCTAssertEqual(decoded.first?.mic, true)
+        XCTAssertTrue(String(data: data, encoding: .utf8)!.contains("mic"))
+
+        // Older hosts.json without the key must still decode and default to nil
+        // (the global preference, off by default).
+        let legacy = try JSONDecoder().decode(
+            SavedHost.self,
+            from: Data(#"{"id":"11111111-1111-1111-1111-111111111111","name":"old","host":"192.0.2.20","port":7474}"#.utf8))
+        XCTAssertNil(legacy.mic)
+    }
+
     private func nearby(_ name: String, host: String, fp: String = "",
                         port: UInt16 = 7474, link: LinkKind = .thunderboltBridge) -> DiscoveredHost {
         DiscoveredHost(name: name, host: host, port: port,

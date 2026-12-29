@@ -336,7 +336,7 @@ final class SessionPump {
         window += 1
         winBytes += payload.count
         switch header.type {
-        case .command, .input, .config, .authExchange, .authResponse, .heartbeat, .unknown:
+        case .command, .input, .config, .authExchange, .authResponse, .heartbeat, .unknown, .micAudio:
             break  // client never receives these, needs no action, or predates us
         case .authChallenge:
             try onChallenge?(payload)

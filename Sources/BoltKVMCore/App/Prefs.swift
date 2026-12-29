@@ -50,6 +50,13 @@ enum Prefs {
         set { d.set(newValue, forKey: "client.audio") }
     }
 
+    /// Return the controller's microphone to the controlled Mac. Off by
+    /// default: capturing a microphone is opt-in.
+    static var mic: Bool {
+        get { d.object(forKey: "client.mic") as? Bool ?? false }
+        set { d.set(newValue, forKey: "client.mic") }
+    }
+
     /// Share the clipboard with the peer. On by default for a KVM, but
     /// concealed/transient pasteboard content is never sent; users who do not
     /// want passwords crossing the link can turn it off here.

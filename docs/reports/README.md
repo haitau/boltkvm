@@ -90,3 +90,4 @@
 | 2026-12-27 | [clipboard-stale-hash-sync-fix](2026-12-27-clipboard-stale-hash-sync-fix.md) | 长时运行剪贴板双向同步卡死 | 真机复现并修复三个缺陷/加固点：过期内容指纹闸门；重复 Offer 未重绑 promise transferID；轮询游标吞掉粘贴板瞬时态。468 项 / 1 skip / 0 失败；真机 12/12 冒烟通过；8 小时 481 轮 / 5772 项检查全部通过、0 失败、0 断开 |
 | 2026-12-28 | [quic-nightly-stage-trace](2026-12-28-quic-nightly-stage-trace.md) | nightly 回环失败日志复核与 QUIC 阶段追踪 | 补看 `51863130794` 失败 run；失败停在 accept/adopt/四流登记之前；新增默认关闭的 `BOLTKVM_QUIC_TRACE=1` 阶段日志并在本机验证（loopback 11/11、611 行；关闭 0 行）；本机 20 轮 × 11 项带追踪压力全过；根因仍待 macOS 26 runner 复跑定位 |
 | 2026-12-28 | [clipboard-media-soak](2026-12-28-clipboard-media-soak.md) | 剪贴板 8 小时媒体长跑（文本 + PNG） | 0.30.1 (510) 双端 GUI 会话；`--images` 481 轮 / 6734 项全部通过（含双向 PNG 962 项），0 失败、0 断开 |
+| 2026-12-29 | [microphone-return](2026-12-29-microphone-return.md) | 主控端麦克风回传（Pro → mini 腾讯会议） | 新增 `micAudio` 协议与客户端采集/服务端固定输出播放；472 项 / 2 skip / 0 失败；本机与 Pro→mini 帧数一致，BlackHole 录到 440 Hz；真实麦克风/TCC 与腾讯会议端到端待用户验收 |

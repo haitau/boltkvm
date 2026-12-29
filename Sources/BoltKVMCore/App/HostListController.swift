@@ -263,6 +263,7 @@ final class HostListModel: ObservableObject {
             existing.pskAccount = keyAccount
             existing.forwardInput = draft.forwardInput
             existing.audio = draft.audio
+            existing.mic = draft.mic
             existing.transport = draft.transport
             existing.color = color
             store.update(existing)
@@ -273,6 +274,7 @@ final class HostListModel: ObservableObject {
                                             pskAccount: keyAccount,
                                             width: size.0, height: size.1,
                                             forwardInput: draft.forwardInput, audio: draft.audio,
+                                            mic: draft.mic,
                                             color: color, transport: draft.transport))
             refreshStoreWarning()
             Prefs.lastSelectedHostID = added.id.uuidString
@@ -321,6 +323,7 @@ final class HostEditorDraft: ObservableObject, Identifiable {
     @Published var colorWide: Bool
     @Published var forwardInput: Bool
     @Published var audio: Bool
+    @Published var mic: Bool
     @Published var clipboard: Bool
     @Published var lock: Bool
     /// 每主机传输："tcp"（默认）/ "quic"（严格）/ "auto"（QUIC 优先回退）。
@@ -343,6 +346,7 @@ final class HostEditorDraft: ObservableObject, Identifiable {
         colorWide = (host?.color ?? 0) == ColorMode.wide.rawValue
         forwardInput = host?.forwardInput ?? Prefs.forwardInput
         audio = host?.audio ?? Prefs.audio
+        mic = host?.mic ?? Prefs.mic
         clipboard = Prefs.clipboard
         lock = Prefs.lockOnDisconnect
         transport = host?.transport ?? "tcp"
@@ -513,6 +517,7 @@ struct HostEditorView: View {
                 }
                 Toggle(L.t("client.check.input"), isOn: $draft.forwardInput)
                 Toggle(L.t("client.check.audio"), isOn: $draft.audio)
+                Toggle(L.t("client.check.mic"), isOn: $draft.mic)
                 Toggle(L.t("client.check.clipboard"), isOn: $draft.clipboard)
                 Toggle(L.t("client.check.lockScreen"), isOn: $draft.lock)
                 LabeledRow(label: L.t("client.hosts.transport")) {

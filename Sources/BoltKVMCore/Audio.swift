@@ -67,6 +67,17 @@ final class AudioPlayer: @unchecked Sendable {
     private let format: AVAudioFormat
     private let play: Bool
     private let recordPath: String?
+    /// When set, playback is pinned to this output device (name or UID) instead
+    /// of the system default. Used by the server's microphone return so the
+    /// injected voice goes to BlackHole rather than the speakers. A missing
+    /// device is retried and never falls back to the default output. If the
+    /// target is a member of the active default aggregate (mini's Multi-Output
+    /// containing BlackHole), playback goes through that aggregate instead of
+    /// opening the member directly.
+    private let outputDevice: String?
+    /// Resolved fixed device after excluding devices that are members of the
+    /// active default aggregate. Mutated on `controlQueue` only.
+    private var pinnedDeviceID: AudioDeviceID?
 
     /// All AVAudioEngine/AVAudioPlayerNode lifecycle work, and every call to
     /// `scheduleBuffer`, runs here. A lock alone was not enough: a rebuild must
@@ -128,11 +139,13 @@ final class AudioPlayer: @unchecked Sendable {
     /// audio is worse than no audio (it drifts further behind every second).
     private let maxScheduled = 256
 
-    init(play: Bool, recordPath: String?, wireFormat: AudioWireFormat = .int16) {
+    init(play: Bool, recordPath: String?, wireFormat: AudioWireFormat = .int16,
+         outputDevice: String? = nil) {
         self.play = play
         self.recordPath = recordPath
         self.wireFormat = wireFormat
         self.bytesPerFrame = wireFormat.bytesPerFrame
+        self.outputDevice = outputDevice
         // The mixer accepts float32 (and the old int16 graph); an int32
         // interleaved player connection fails with -10868 FormatNotSupported on
         // this macOS. Decode 24-bit wire samples into float32 for playback,
@@ -176,7 +189,7 @@ final class AudioPlayer: @unchecked Sendable {
 
         if play {
             controlQueue.sync { self.buildGraph(reason: "initial") }
-            listenForOutputDeviceChanges()
+            if pinnedDeviceID == nil { listenForOutputDeviceChanges() }
             startWatchdog()
         }
     }
@@ -373,6 +386,28 @@ final class AudioPlayer: @unchecked Sendable {
 
         let engine = AVAudioEngine()
         let player = AVAudioPlayerNode()
+        var fixedDeviceID: AudioDeviceID?
+        var destination = AudioOutputMute.describeDefaultOutput()
+        if let selector = outputDevice {
+            guard let device = AudioDeviceLookup.outputDevice(matching: selector) else {
+                log("audio: output device '\(selector)' not found; will retry")
+                scheduleRetry()
+                return
+            }
+            if let aggregate = AudioDeviceLookup.defaultOutputDevice(),
+               AudioDeviceLookup.isMember(device, ofAggregate: aggregate) {
+                // Opening a member directly while the aggregate is the active
+                // default output can hang coreaudiod. Play through the default
+                // aggregate; it contains the target device.
+                pinnedDeviceID = nil
+                destination = AudioOutputMute.describeDefaultOutput()
+                log("audio: '\(selector)' is part of the default aggregate output; playing to the default output instead")
+            } else {
+                fixedDeviceID = device
+                pinnedDeviceID = device
+                destination = AudioDeviceLookup.describe(device)
+            }
+        }
         // AVAudioEngine reports an unusable graph as an Objective-C exception
         // (-10868 FormatNotSupported and friends), not as a Swift error: on a
         // machine with no output device (headless Mac, VM, GitHub's macOS
@@ -382,6 +417,23 @@ final class AudioPlayer: @unchecked Sendable {
         var startError: Error?
         let built = BKVTryCatching {
             engine.attach(player)
+            if let device = fixedDeviceID {
+                guard let unit = engine.outputNode.audioUnit else {
+                    startError = NSError(domain: "boltkvm.audio", code: 1,
+                                         userInfo: [NSLocalizedDescriptionKey: "no output audio unit"])
+                    return
+                }
+                var deviceID = device
+                let status = AudioUnitSetProperty(
+                    unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                    &deviceID, UInt32(MemoryLayout<AudioDeviceID>.size))
+                guard status == noErr else {
+                    startError = NSError(domain: "boltkvm.audio", code: Int(status),
+                                         userInfo: [NSLocalizedDescriptionKey:
+                                            "cannot select output device \(destination) (status \(status))"])
+                    return
+                }
+            }
             engine.connect(player, to: engine.mainMixerNode, format: format)
             do { try engine.start() } catch { startError = error }
         }
@@ -404,7 +456,7 @@ final class AudioPlayer: @unchecked Sendable {
         lock.unlock()
         observe(engine, generation: gen)
         retries = 0
-        log("audio: playing to \(AudioOutputMute.describeDefaultOutput()) (\(reason); graph #\(startNumber))")
+        log("audio: playing to \(destination) (\(reason); graph #\(startNumber))")
     }
 
     /// A rebuild is requested by any signal that the output may have moved:

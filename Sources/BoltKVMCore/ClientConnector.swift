@@ -300,6 +300,8 @@ struct ClientLaunchOptions {
     let recordPath: String?
     /// 参与 24-bit 协商（--audio 或 --audio-record 任一即真）。
     let wantsAudio: Bool
+    /// `--mic`: capture the local default microphone and send `.micAudio`.
+    let sendsMic: Bool
     let audioRequest: AudioRequest
     let shareClipboard: Bool
     /// --request-size 2560x1440（-quality/-color）：config 包的 CLI 验证路径。
@@ -315,6 +317,7 @@ struct ClientLaunchOptions {
         playsAudio = args.contains("--audio")
         recordPath = record.isEmpty ? nil : record
         wantsAudio = playsAudio || !record.isEmpty
+        sendsMic = args.contains("--mic")
         audioRequest = playsAudio
             ? .selected
             : (record.isEmpty ? .unselected : .recordOnly)
@@ -408,6 +411,7 @@ extension ClientConnector {
         }()
         let lockOnExit = args.contains("--lock-on-exit")
         var audio: AudioPlayer?
+        var mic: MicrophoneCapture?
         do {
             let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(launch.seconds * 1_000_000_000)
             let session = try ClientConnector.runAttempt(
@@ -420,6 +424,13 @@ extension ClientConnector {
                 },
                 configure: { pump, transport, connector in
                     pump.onNotice = { log("server notice: \($0)") }
+                    pump.onFormat = { _ in
+                        if launch.sendsMic && mic == nil {
+                            let capture = MicrophoneCapture(transport: transport)
+                            mic = capture
+                            capture.start()
+                        }
+                    }
                     pump.onAudio = { payload in
                         connector.requestLocalMuteOnce(playsAudio: launch.playsAudio,
                                                        sinkReady: audio != nil, transport: transport)
@@ -431,6 +442,7 @@ extension ClientConnector {
                 },
                 onRunError: { log("client read error: \($0)") })
             audio?.finish()
+            mic?.stop()
             session.decoder.report()
             log("received frames=\(session.pump.frames) lastType=\(String(describing: session.pump.lastType))")
             // `--lock-on-exit`: this run is ending on purpose, so ask the
@@ -449,6 +461,7 @@ extension ClientConnector {
             session.transport.close()
             exit(0)
         } catch {
+            mic?.stop()
             log("client error: \(error)")
             exit(1)
         }
@@ -468,6 +481,7 @@ extension ClientConnector {
         let wantsInput = args.contains("--input")
         let reconnect = args.contains("--reconnect")
         var audio: AudioPlayer?
+        var mic: MicrophoneCapture?
         NSApplication.shared.setActivationPolicy(.regular)
         NSApplication.shared.delegate = RenderSession.shared
         RenderSession.shared.start(switchMode: switchMode)
@@ -513,6 +527,11 @@ extension ClientConnector {
                                             transport: transport, audioSelected: launch.playsAudio)
                                     }
                                 }
+                                if launch.sendsMic && mic == nil {
+                                    let capture = MicrophoneCapture(transport: transport)
+                                    mic = capture
+                                    capture.start()
+                                }
                             }
                             pump.onAudio = { payload in
                                 link.requestLocalMuteOnce(playsAudio: launch.playsAudio,
@@ -539,6 +558,8 @@ extension ClientConnector {
                             }
                         })
                     session.transport.close()
+                    mic?.stop()
+                    mic = nil
                     break
                 } catch {
                     if let connector, connector.receivedChallenge, !connector.authenticated {
@@ -548,6 +569,8 @@ extension ClientConnector {
                     reconnects += 1
                     log("client render error: \(error) (reconnect \(reconnects))")
                     conn?.close()
+                    mic?.stop()
+                    mic = nil
                     DispatchQueue.main.async { RenderSession.shared.stopInput() }
                     if !reconnect { break }
                     Thread.sleep(forTimeInterval: 1.0)
@@ -555,6 +578,7 @@ extension ClientConnector {
             }
             sleep(1)
             audio?.finish()
+            mic?.stop()
             lastDecoder?.report()
             DispatchQueue.main.async {
                 NSApplication.shared.terminate(nil)

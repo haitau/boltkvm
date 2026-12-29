@@ -81,6 +81,9 @@ extension Server {
                     } else if h.type == .capability {
                         // T11 能力通告：对端声明支持懒拉取。旧对端不发送。
                         self.clipboard?.handleCapability(payload)
+                    } else if h.type == .micAudio {
+                        // Client → server microphone return (48 kHz stereo int16).
+                        self.handleMicAudio(payload)
                     }
                 } catch {
                     // A connection closed by the write side (send timeout,

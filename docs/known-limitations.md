@@ -27,3 +27,6 @@
 - **无可用音频输出设备**：开启 `--audio` 但本机无输出设备（如 CI runner）时，音频链路降级为静音并记录日志，视频与输入不受影响，设备恢复后自动重试。
 - **MediaRemote 暂停确认超时**：关闭主控窗口时服务端先暂停被控端 Now Playing 并尽力确认停止；若某播放器不响应系统 MediaRemote，服务端最多等待 1.5 s + 0.5 s 静音宽限后恢复本机输出（此时可能存在极短暂外放）。
 - **异常强杀后的静音状态恢复**：若旧进程被 `SIGKILL` 强杀导致 `~/Library/Application Support/BoltKVM/mute-state.json` 残留，下一次启动服务端会自动恢复并清理该标记。
+- **麦克风回传依赖被控端虚拟音频设备**：需要被控端安装 `BlackHole 2ch` 并在会议软件里选择它作为麦克风；服务端用 `--audio` 开启时自动选 `BlackHole 2ch`，否则用 `--mic-output` 显式指定。主控端首次使用需授予系统麦克风权限；当前只采集默认输入设备，固定 48 kHz 双声道 int16，无增益/独立静音控制。
+- **麦克风回传采集延迟**：`AVAudioEngine` 输入 tap 在 macOS 27 上每次回调 4,800 帧（48 kHz ≈ 100 ms），实测回传到达间隔 p50 ≈ 96 ms；功能可用，但实时会议会有可感知的单向延迟，后续可用 AUHAL/AudioQueue 小缓冲优化。
+- **多输出设备中的 BlackHole**：当被控端默认输出是包含 BlackHole 的 Multi-Output/Aggregate 时，直接打开 BlackHole 成员设备会阻塞 coreaudiod；服务端改为播放到默认聚合输出（物理成员在主控端选音频时静音）。这依赖 `ScreenCaptureKit` 的 `excludesCurrentProcessAudio` 避免把回传语音再采回主控端。

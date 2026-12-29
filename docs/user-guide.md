@@ -125,6 +125,17 @@ defaults write io.github.boltkvm server.audio -bool true
 - **关闭窗口防外放**：主控端关窗时先发 `pauseMedia` 暂停被控端 Now Playing，服务端尽力确认停止后再恢复本地输出（播放器不响应 MediaRemote 时最多等 1.5 s + 0.5 s 静音宽限后恢复）。
 - **输出设备热切换保护**：主控端蓝牙耳机重连或拔插有线耳机导致默认输出变更时，主控端立即静音整机默认输出并暂停被控端 Now Playing，重建一次音频图稳定 2.5 s 后恢复主控端系统声音（被控端不自动恢复播放）。
 
+### 麦克风回传（Pro → 被控端）
+
+远程会议场景（例如在 mini 上开腾讯会议、人在 Pro 前说话）可把主控端麦克风回传到被控端：
+
+1. 主控端在主机编辑器勾选「麦克风回传」并保存（CLI 客户端用 `--mic`）；
+2. 首次连接按系统提示允许 BoltKVM 使用麦克风（`NSMicrophoneUsageDescription` 已声明）；拒绝或失败只在状态行提示，不影响画面/键鼠；
+3. 被控端开启音频（GUI 的 `server.audio`，或服务端 `--audio`）并安装 `BlackHole 2ch`；服务端会自动把回传 PCM 播放到 `BlackHole 2ch`，也可用 `--mic-output <设备名|UID>` 显式指定；
+4. 在被控端会议软件的「麦克风」里选择 `BlackHole 2ch`。
+
+默认关闭：未勾选「麦克风回传」/未传 `--mic` 时不采集麦克风。回传固定 48 kHz 双声道 int16，采集源是主控端默认输入设备，暂不支持指定输入设备、增益或独立静音。若被控端默认输出是包含 `BlackHole 2ch` 的多输出设备（mini 常见配置），服务端会播放到该默认聚合输出（避免直接打开成员设备导致 coreaudiod 卡住）；主控端已选音频时物理输出会被静音，`ScreenCaptureKit` 的 `excludesCurrentProcessAudio` 会排除本进程播放的回传音频，不会把主控端语音再采回主控端。
+
 ## 剪切板同步与通用剪贴板排障
 
 两台 Mac 连接后默认双向同步剪切板：

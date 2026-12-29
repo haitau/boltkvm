@@ -44,6 +44,7 @@ BOLTKVM_QUIC_TRACE=1 ./scripts/test-loopback.sh 2>&1 | tee quic-trace.log
 --advertise                        # 开启 Bonjour 局域网广播（_boltkvm._udp，仅桥/有线链路）
 --codec prores|hevc|hybrid|hybrid-prores|gpu-raw|auto-hybrid-prores   # 编码器（默认 auto-hybrid-prores=GPU 精确差分 + LZ4 脏块 + ProRes 动态回退；prores=像素完美整帧；hybrid=脏矩形 LZ4 + HEVC 回退；hybrid-prores=同脏矩形通路回退 ProRes 422；gpu-raw=Metal 裸块直传仅低动态）
 --audio                            # 开启系统音频采集与转发（48 kHz 双声道，协商 16/24-bit）
+--mic-output "BlackHole 2ch"       # 主控端麦克风回传播放到该输出设备（--audio 且存在 BlackHole 2ch 时自动选择）
 --local-mute                       # 显式静音被控端默认输出（默认不静音）
 --no-clipboard                     # 关闭剪切板同步
 --clipboard-max-mb 512             # 非文件剪贴板单次上限（MB）
@@ -53,6 +54,7 @@ BOLTKVM_QUIC_TRACE=1 ./scripts/test-loopback.sh 2>&1 | tee quic-trace.log
 ### 客户端补充参数
 
 - `--transport tcp|quic|auto`：默认 `tcp`；`auto` 优先尝试 QUIC，失败回退 TCP。
+- `--mic`：采集本机默认麦克风并回传到被控端（需麦克风权限；GUI 对应主机编辑器的「麦克风回传」）。
 - `--lock-on-exit`：正常退出前向被控端发送锁屏命令（默认不锁屏）。
 - `--remote-action N`：握手后立即发送语义命令并退出。
 - GUI 客户端可用 `open -a BoltKVM --args --connect-last` 启动：仅客户端角色生效，启动后自动连接列表中上次选中的已保存主机（供无人值守/脚本化恢复会话；正常启动仍停在连接列表）。
@@ -65,6 +67,7 @@ BOLTKVM_QUIC_TRACE=1 ./scripts/test-loopback.sh 2>&1 | tee quic-trace.log
 |---|---|---|---|
 | `server.codec` | `prores` / `hevc` / `hybrid` / `hybrid-prores` / `gpu-raw` / `auto-hybrid-prores` | `auto-hybrid-prores` | 被控端视频编码器（v0.30.1 起默认 `auto-hybrid-prores`，ADR-0007；`gpu-raw` 建议仅低动态） |
 | `server.audio` | `bool` | `false` | 被控端启用音频采集与转发 |
+| `client.mic` | `bool` | `false` | 主控端麦克风回传默认开关（主机编辑器按主机保存的 `mic` 字段优先） |
 | `client.clipboard` | `bool` | `true` | 主控端剪切板同步总开关 |
 | `client.clipboardMaxMB` | `int` | `512` | 非文件剪贴板单次上限（MB） |
 | `client.clipboardMaxGB` | `int` | `0` | 文件剪贴板额外上限（GB，`0` 表示按可用磁盘 − 20 GB 收紧） |

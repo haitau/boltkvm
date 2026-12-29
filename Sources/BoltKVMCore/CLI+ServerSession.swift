@@ -62,6 +62,19 @@ extension CLI {
         }
     }
     let audio = args.contains("--audio")
+    // Microphone return output device. Explicit --mic-output wins; otherwise
+    // auto-detect BlackHole 2ch when audio is enabled, which is the common
+    // "meeting app on the controlled Mac records BlackHole" setup. A missing
+    // device simply leaves microphone return disabled.
+    var micOutput = argValue(args, "--mic-output", "")
+    if micOutput.isEmpty, audio {
+        if AudioDeviceLookup.outputDevice(matching: "BlackHole 2ch") != nil {
+            micOutput = "BlackHole 2ch"
+            log("audio: microphone return auto-selected BlackHole 2ch")
+        } else {
+            log("audio: microphone return disabled; BlackHole 2ch output not found (pass --mic-output <device>)")
+        }
+    }
     // A new client says explicitly whether it selected audio. Do
     // not capture/send audio for an unchecked host; old clients
     // send 0 (unspecified) and keep the legacy server-decides path.
@@ -141,6 +154,7 @@ extension CLI {
                 dumpPath: (dumpPath?.isEmpty ?? true) ? nil : dumpPath,
                 audioEnabled: audio && audioRequested,
                 audioFormat: requested?.audio ?? .int16,
+                micOutputDevice: micOutput.isEmpty ? nil : micOutput,
                 preferredDisplayID: preferredDisplayID,
                 allowFallbackDisplay: Self.allowsFallbackDisplay(
                     isBuiltinVirtualDisplay: ctx.virtualDisplay != nil,

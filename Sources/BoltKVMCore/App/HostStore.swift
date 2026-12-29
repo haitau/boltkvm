@@ -16,6 +16,9 @@ struct SavedHost: Codable, Identifiable, Equatable {
     /// nil keeps the old global preference; the editor sets these explicitly.
     var forwardInput: Bool?
     var audio: Bool?
+    /// Capture this controller's microphone and return it to the controlled
+    /// Mac. nil keeps the global preference; default off.
+    var mic: Bool?
     /// 0 = standard BT.709 8-bit, 1 = wide-gamut 10-bit P3. nil keeps the
     /// default, so hosts written by older builds keep working.
     var color: UInt8?
@@ -34,6 +37,7 @@ struct SavedHost: Codable, Identifiable, Equatable {
     init(id: UUID = UUID(), name: String, host: String, port: UInt16 = 7474,
          pskAccount: String? = nil, width: Int? = nil, height: Int? = nil,
          forwardInput: Bool? = nil, audio: Bool? = nil,
+         mic: Bool? = nil,
          color: UInt8? = nil, lastConnected: Date? = nil,
          lastSeenFingerprint: String? = nil, transport: String? = nil) {
         self.id = id
@@ -45,6 +49,7 @@ struct SavedHost: Codable, Identifiable, Equatable {
         self.height = height
         self.forwardInput = forwardInput
         self.audio = audio
+        self.mic = mic
         self.color = color
         self.lastConnected = lastConnected
         self.lastSeenFingerprint = lastSeenFingerprint
@@ -52,7 +57,7 @@ struct SavedHost: Codable, Identifiable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, host, port, width, height, forwardInput, audio, color, lastConnected
+        case id, name, host, port, width, height, forwardInput, audio, mic, color, lastConnected
         case pskAccount
         case lastSeenFingerprint
         case transport
@@ -71,6 +76,7 @@ struct SavedHost: Codable, Identifiable, Equatable {
         height = try c.decodeIfPresent(Int.self, forKey: .height)
         forwardInput = try c.decodeIfPresent(Bool.self, forKey: .forwardInput)
         audio = try c.decodeIfPresent(Bool.self, forKey: .audio)
+        mic = try c.decodeIfPresent(Bool.self, forKey: .mic)
         color = try c.decodeIfPresent(UInt8.self, forKey: .color)
         lastConnected = try c.decodeIfPresent(Date.self, forKey: .lastConnected)
         pskAccount = try c.decodeIfPresent(String.self, forKey: .pskAccount)
@@ -89,6 +95,7 @@ struct SavedHost: Codable, Identifiable, Equatable {
         try c.encodeIfPresent(height, forKey: .height)
         try c.encodeIfPresent(forwardInput, forKey: .forwardInput)
         try c.encodeIfPresent(audio, forKey: .audio)
+        try c.encodeIfPresent(mic, forKey: .mic)
         try c.encodeIfPresent(color, forKey: .color)
         try c.encodeIfPresent(lastConnected, forKey: .lastConnected)
         try c.encodeIfPresent(pskAccount, forKey: .pskAccount)

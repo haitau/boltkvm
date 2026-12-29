@@ -66,6 +66,7 @@ final class ClientSession: @unchecked Sendable {
     /// with a local NSEvent monitor (no Input Monitoring permission needed).
     weak var inputView: NSView?
     private var audio: AudioPlayer?
+    private var mic: MicrophoneCapture?
     /// A route change mutes Pro's whole default output (not just BoltKVM's
     /// player) until the device has settled. AudioOutputMute saves and restores
     /// the exact mute/volume state.
@@ -173,6 +174,7 @@ final class ClientSession: @unchecked Sendable {
     }
 
     func connect(host: String, port: UInt16, secret: String?, forwardInput: Bool, playAudio: Bool,
+                 sendMic: Bool = false,
                  shareClipboard: Bool = true, transportChoice: ServerTransportChoice? = nil) {
         disconnect()
         beginSessionActivity()
@@ -193,6 +195,7 @@ final class ClientSession: @unchecked Sendable {
             return
         }
         let resolvedChoice = Self.transportChoice(explicit: transportChoice)
+        let wantsMic = sendMic
         let thread = Thread { [weak self] in
             guard let self, self.isCurrent(gen) else { return }
             var attempt = 0
@@ -339,6 +342,14 @@ final class ClientSession: @unchecked Sendable {
                             wantInput = false
                             DispatchQueue.main.async { self.startInput(conn: c) }
                         }
+                        if wantsMic && self.mic == nil {
+                            let capture = MicrophoneCapture(transport: c)
+                            capture.onFailure = { [weak self] why in
+                                DispatchQueue.main.async { self?.onNotice?("麦克风：" + why) }
+                            }
+                            self.mic = capture
+                            capture.start()
+                        }
                     }
                     pump.onAudio = { payload in
                         guard self.isCurrent(gen) else { return }
@@ -386,6 +397,8 @@ final class ClientSession: @unchecked Sendable {
                     self.input = nil
                     self.windowInput?.stop()
                     self.windowInput = nil
+                    self.mic?.stop()
+                    self.mic = nil
                     self.clipboard?.stop()
                     self.clipboard = nil
                     self.endRouteSystemMute()
@@ -423,6 +436,8 @@ final class ClientSession: @unchecked Sendable {
             self.input = nil
             self.windowInput?.stop()
             self.windowInput = nil
+            self.mic?.stop()
+            self.mic = nil
             self.clipboard?.stop()
             self.clipboard = nil
             self.endRouteSystemMute()
@@ -597,6 +612,8 @@ final class ClientSession: @unchecked Sendable {
         input = nil
         windowInput?.stop()
         windowInput = nil
+        mic?.stop()
+        mic = nil
         clipboard?.stop()
         clipboard = nil
         // AVAudioEngine teardown can wait on the audio control queue; closing

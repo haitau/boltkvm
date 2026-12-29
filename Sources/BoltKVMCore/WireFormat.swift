@@ -129,6 +129,11 @@ enum PacketType: UInt8 {
     /// their wire. Rides the video stream class with format/frame so the
     /// ProRes fallback frame and the tiles it replaces stay strictly ordered.
     case rawTileFrame = 20
+    /// Client → server microphone return. Payload is raw PCM, 48 kHz, 2 ch,
+    /// signed 16-bit little-endian interleaved (the original audio format).
+    /// Opt-in only (`--mic` / the per-host microphone toggle); a server that
+    /// predates this decodes `.unknown` and skips it. Appended, never renumbered.
+    case micAudio = 21
 }
 
 /// Colour pipeline. `.standard` is what every session used before this existed:

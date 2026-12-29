@@ -41,6 +41,8 @@
 	<string>MIT licensed. Screen capture via ScreenCaptureKit.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>BoltKVM 通过雷雳网桥直接连接另一台 Mac 传输画面与键鼠，不经过任何服务器。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>BoltKVM 需要访问麦克风，以便在你开启麦克风回传时把主控端语音发送到被控端。</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>

@@ -32,6 +32,7 @@
 "client.placeholder.key" = "8-character password from the server panel (or Copy there)";
 "client.check.input" = "Forward input";
 "client.check.audio" = "Audio";
+"client.check.mic" = "Microphone return";
 "client.check.clipboard" = "Clipboard (text/images/files)";
 "client.check.lockScreen" = "Lock the controlled Mac on disconnect";
 "client.hosts.color" = "Colour";

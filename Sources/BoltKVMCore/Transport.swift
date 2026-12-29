@@ -39,7 +39,7 @@ enum StreamClass: UInt8, CaseIterable, Equatable {
     static func streamClass(for type: PacketType) -> StreamClass {
         switch type {
         case .format, .frame, .tileFrame, .rawTileFrame: return .video
-        case .audio: return .audio
+        case .audio, .micAudio: return .audio
         case .clipboard, .fileTransfer: return .bulk
         case .heartbeat, .timeSync, .input, .command, .authChallenge, .authResponse,
              .authOk, .authExchange, .config, .notice, .cursor, .unknown,

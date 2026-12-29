@@ -49,6 +49,19 @@ extension Server {
 
     // MARK: capture audio
 
+    /// Client microphone return: raw 48 kHz stereo int16 PCM, played to the
+    /// configured output device. The packet is already in the sink's wire
+    /// format, so no conversion is needed on this side.
+    func handleMicAudio(_ payload: Data) {
+        guard let micPlayer else {
+            if !micAudioDropLogged {
+                micAudioDropLogged = true
+                log("audio: received microphone audio but no microphone output device is configured; dropping")
+            }
+            return
+        }
+        micPlayer.enqueue(payload)
+    }
 
     /// ScreenCaptureKit hands back the display's audio in whatever format the
     /// system picked; convert once to the fixed wire format (48 kHz, 2 ch,

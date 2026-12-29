@@ -282,8 +282,10 @@ final class ClientController: NSWindowController, NSWindowDelegate {
         Prefs.port = Int(host.port)
         let forwardInput = host.forwardInput ?? Prefs.forwardInput
         let playAudio = host.audio ?? Prefs.audio
+        let sendMic = host.mic ?? Prefs.mic
         Prefs.forwardInput = forwardInput
         Prefs.audio = playAudio
+        Prefs.mic = sendMic
         let explicitSecret = host.pskAccount
             .flatMap { HostSecrets.get(account: $0) }
         session.inputView = renderer?.view
@@ -295,6 +297,7 @@ final class ClientController: NSWindowController, NSWindowDelegate {
         }
         session.connect(host: host.host, port: host.port, secret: explicitSecret,
                         forwardInput: forwardInput, playAudio: playAudio,
+                        sendMic: sendMic,
                         shareClipboard: Prefs.clipboard,
                         transportChoice: host.transport.map { CLI.parseTransportChoice($0) })
     }

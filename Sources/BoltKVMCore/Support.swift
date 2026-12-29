@@ -86,6 +86,7 @@ func usage() -> Never {
                      #   --advertise：显式开启才经 Bonjour 广播（_boltkvm._udp，带链路类型；
                      #   Wi-Fi/未知链路不广播；需要 QUIC 监听）
                      [--audio]   # 默认不传音频；加 --audio 才采集并转发
+                     [--mic-output <device>]   # 主控端麦克风回传播放到该输出设备（默认音频开启时自动选 BlackHole 2ch）
                      [--local-mute]  # 显式静音被控端输出（默认只暂停媒体）
 
     client:
@@ -93,6 +94,7 @@ func usage() -> Never {
                      [--input] [--reconnect] [--key <psk>] [--request-size WxH] [--request-quality 0|1]
                      [--transport tcp|quic|auto]   # 默认 tcp；auto 先试 QUIC 再回 TCP
                      [--audio] [--audio-record <path>]   # 播放 / 落盘被控端音频
+                     [--mic]   # 采集本机麦克风并回传给被控端（需麦克风权限）
                      [--lock-on-exit]   # 退出时让被控端锁屏（默认不发锁屏命令）
                      [--remote-action N]   # 握手后发一条 command（验证：4=切左空间 5=切右空间）
 
