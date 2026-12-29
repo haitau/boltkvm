@@ -182,6 +182,15 @@ audio done frames=277440 (5.8s) rms=-14.0 dBFS kb=1084 graphs=1 format=int16
 
 帧数一致（277,440），说明 `.micAudio` 经真实 TCP 链路到达 mini 并进入播放器。
 
+QUIC 复核（`--transport quic`）：
+
+```bash
+BOLTKVM_MIC_TEST_TONE=440 .build/release/boltkvm client \
+  --host <mini> --port 7474 --seconds 4 --mic --no-clipboard --transport quic
+```
+
+客户端 `connected to <mini>:7474 (QUIC, TLS 1.3)`，`mic done frames=180480 (3.8s) rms=-14.0 dBFS`；mini 服务端 `client connected (QUIC, auto)`，`audio.win frames=180480 rms=-14.0 dBFS mbps=1.36 ...`，帧数一致。`.micAudio` 走 QUIC 的 audio 流等级正常。
+
 ### 3.5 防回声（SCK 排除本进程音频）
 
 Pro 客户端同时 `--audio --audio-record` 与 `--mic` 测试音，mini 端把测试音播放到多输出设备：
@@ -239,6 +248,6 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
 
 ## 证据分级
 
-- 【事实】472 项测试 / 2 skip / 0 失败；本机固定输出到 BlackHole 的 `audio done` 与 ffmpeg 录制 440 Hz；本机客户端/服务端帧数 271,680 一致；真实麦克风采集客户端/服务端帧数 215,424 一致；Pro→mini 客户端/服务端帧数 277,440 一致；mini 日志确认播放到含 BlackHole 的多输出设备；回声测试录制全静音（`-inf`）。
+- 【事实】472 项测试 / 2 skip / 0 失败；本机固定输出到 BlackHole 的 `audio done` 与 ffmpeg 录制 440 Hz；本机客户端/服务端帧数 271,680 一致；真实麦克风采集客户端/服务端帧数 215,424 一致；Pro→mini TCP 客户端/服务端帧数 277,440 一致，QUIC 客户端/服务端帧数 180,480 一致；mini 日志确认播放到含 BlackHole 的多输出设备；回声测试录制全静音（`-inf`）。
 - 【推断】mini 多输出设备的成员列表包含 `BlackHole2ch_UID`，因此播放到该聚合设备的音频会进入 BlackHole 输入；SCK 的 `excludesCurrentProcessAudio` 是回声测试静音的机制。
 - 【未经核实】GUI 版首次麦克风授权后的实际采集（本机 CLI 已用已授权进程验证）、腾讯会议实际选择 BlackHole 后的语音进会效果、mini 本机直接录制 BlackHole 输入、长时间运行的稳定性。
