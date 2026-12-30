@@ -9,7 +9,11 @@ extension ClipboardSync {
     /// 元数据 Offer：begin 帧携带相对路径清单（路径 + 大小 + SHA-256）与根名，零字节载荷；
     /// 对端粘贴后重发同一 begin（激活）并流式直传。
     func sendStreamOffer(_ urls: [URL]) {
-        guard let built = Self.buildStreamManifest(urls: urls) else { return }
+        guard let built = Self.buildStreamManifest(urls: urls) else {
+            log("clipboard: no readable file items; nothing offered")
+            onFailure?("源文件不可读，未同步到对端")
+            return
+        }
         guard StreamManifest.isSafe(built.manifest, maxTransferBytes: maxTransferBytes) else {
             log("clipboard: refused folder copy; manifest rejected by safety checks"); onFailure?("文件夹清单未通过安全校验，未发送")
             return
@@ -201,7 +205,14 @@ extension ClipboardSync {
                     else if let file = leaf(child, rel) { subtree.append(file) }
                 }
                 entries.append(contentsOf: subtree.sorted { $0.path < $1.path })
-            } else if let file = leaf(url, root) { entries.append(file) }
+            } else if let file = leaf(url, root) {
+                entries.append(file)
+            } else {
+                // size/hash unreadable (e.g. TCC-protected source): do NOT append a root
+                // with zero entries — the receiver would paste nothing and fail later.
+                log("clipboard: skipped unreadable file \(root)")
+                continue
+            }
             rootNames.append(root)
             roots.append(url)
         }

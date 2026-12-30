@@ -303,6 +303,15 @@ struct StreamManifest: Codable {
             if overflow { return false }
             total = sum
         }
+        // Every declared root must be backed by at least one entry (itself or a
+        // descendant). A root with zero entries is the empty-manifest shape an
+        // unreadable source produces; it cannot be pasted and must be rejected
+        // before it becomes a phantom file promise on the receiver.
+        for root in manifest.rootNames {
+            guard seen.contains(root) || seen.contains(where: { $0.hasPrefix(root + "/") }) else {
+                return false
+            }
+        }
         guard total == manifest.totalBytes else { return false }
         let diskLimit = ClipboardSync.freeDiskBytes() - ClipboardSync.diskReserve
         let limit = maxTransferBytes > 0 ? min(maxTransferBytes, diskLimit) : diskLimit

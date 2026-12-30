@@ -106,6 +106,35 @@ final class ClipboardTests: XCTestCase {
         XCTAssertFalse(StreamManifest.isSafe(manifest(rootNames: ["f", "f"], entries: [
             .init(path: "f/a", isDirectory: false, size: 0, sha256: zero),
         ])))
+        // Declared root with no entries (unreadable source on an old sender)
+        XCTAssertFalse(StreamManifest.isSafe(manifest(rootNames: ["ghost"], entries: [])))
+    }
+
+    /// Unreadable file sources must be dropped before the offer is built: no
+    /// root with zero entries may reach the peer (2026-12-30 WeChat-temp jpg
+    /// clipboard failures produced 1-root/0-entry manifests).
+    func testUnreadableFileIsNotOfferedAsEmptyManifest() throws {
+        if getuid() == 0 { throw XCTSkip("root can read chmod 000 files") }
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("boltkvm-unreadable-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        let good = base.appendingPathComponent("good.txt")
+        let bad = base.appendingPathComponent("bad.txt")
+        try Data("ok".utf8).write(to: good)
+        try Data("secret".utf8).write(to: bad)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: bad.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: bad.path)
+            try? FileManager.default.removeItem(at: base)
+        }
+
+        XCTAssertNil(ClipboardSync.buildStreamManifest(urls: [bad]),
+                     "an unreadable file must not become a 1-root/0-entry manifest")
+        let built = try XCTUnwrap(ClipboardSync.buildStreamManifest(urls: [bad, good]))
+        XCTAssertEqual(built.manifest.rootNames, ["good.txt"])
+        XCTAssertEqual(built.manifest.entries.map(\.path), ["good.txt"])
+        XCTAssertGreaterThan(built.manifest.totalBytes, 0)
+        XCTAssertTrue(StreamManifest.isSafe(built.manifest))
     }
 
     // MARK: - Streaming tree receiver (staging + streaming SHA-256 + cleanup)
