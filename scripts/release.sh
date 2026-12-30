@@ -13,6 +13,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Match scripts/test.sh and the self-hosted runner: use Xcode when present so
+# the release build, tests and packaged app share one toolchain.
+if [ -z "${DEVELOPER_DIR:-}" ] && [ -d /Applications/Xcode.app ]; then
+  export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+fi
+
 usage() {
   sed -n '2,14p' "$0"
   exit "${1:-0}"
