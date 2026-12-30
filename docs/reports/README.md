@@ -91,3 +91,4 @@
 | 2026-12-28 | [quic-nightly-stage-trace](2026-12-28-quic-nightly-stage-trace.md) | nightly 回环失败日志复核与 QUIC 阶段追踪 | 补看 `51863130794` 失败 run；失败停在 accept/adopt/四流登记之前；新增默认关闭的 `BOLTKVM_QUIC_TRACE=1` 阶段日志并在本机验证（loopback 11/11、611 行；关闭 0 行）；本机 20 轮 × 11 项带追踪压力全过；根因仍待 macOS 26 runner 复跑定位 |
 | 2026-12-28 | [clipboard-media-soak](2026-12-28-clipboard-media-soak.md) | 剪贴板 8 小时媒体长跑（文本 + PNG） | 0.30.1 (510) 双端 GUI 会话；`--images` 481 轮 / 6734 项全部通过（含双向 PNG 962 项），0 失败、0 断开 |
 | 2026-12-29 | [microphone-return](2026-12-29-microphone-return.md) | 主控端麦克风回传（Pro → mini 腾讯会议） | 新增 `micAudio` 协议与客户端采集/服务端固定输出播放；472 项 / 2 skip / 0 失败；本机与 Pro→mini 帧数一致，BlackHole 录到 440 Hz；真实麦克风/TCC 与腾讯会议端到端待用户验收 |
+| 2026-12-30 | [v0.31.0-release](2026-12-30-v0.31.0-release.md) | v0.31.0 发布记录（主控端麦克风回传） | 新增 `micAudio = 21`、`--mic` / GUI 主机开关、服务端 `--mic-output` 与多输出聚合保护；472 项 / 2 skip / 0 失败；双端 0.30.1 (517) 验证后按 v0.31.0 标签发布 |

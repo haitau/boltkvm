@@ -1,8 +1,8 @@
 # 未完成事项与已知问题
 
-> 更新日期：2026-12-29（移除旧版本对端兼容事项；不再考虑与旧版本对端兼容）。本清单聚焦**当前开放项**、**长期外部约束**与 **v0.19.0–v0.30.1 近期演进**；v0.10–v0.18.0 期间已完成的核心工程事项、历史排查备忘（B1–B20）、夜间处理（A-1–A-7）与外部评审记录已归档至 [`archive/history-2026-10-12.md`](archive/history-2026-10-12.md)。
+> 更新日期：2026-12-30（移除旧版本对端兼容事项；不再考虑与旧版本对端兼容）。本清单聚焦**当前开放项**、**长期外部约束**与 **v0.19.0–v0.31.0 近期演进**；v0.10–v0.18.0 期间已完成的核心工程事项、历史排查备忘（B1–B20）、夜间处理（A-1–A-7）与外部评审记录已归档至 [`archive/history-2026-10-12.md`](archive/history-2026-10-12.md)。
 
-## 1. 当前开放项（截至 2026-12-29）
+## 1. 当前开放项（截至 2026-12-30）
 
 | 事项 | 当前状态 | 说明与触发条件 |
 |---|---|---|
@@ -58,7 +58,7 @@
 | macOS 大版本升级后 TCC 回归 | 按需执行 | 待系统升级时使用 `boltkvm doctor` 验证 |
 | 蓝牙耳机物理断电/重连后音频恢复 | 修复后已用默认输出来回切换验证 | 需按原始步骤实际关闭耳机再连接复核；等价触发见 [B18 报告](../reports/2026-10-26-audio-route-and-fullscreen-chrome.md) |
 
-## 3. 近期演进汇总（v0.19.0–v0.30.0）
+## 3. 近期演进汇总（v0.19.0–v0.31.0）
 
 - **0.19.0（T1–T11）**：传输安全与零拷贝热路径、认证缓存与固定盐默认拒绝、全屏 HUD、门控虚拟屏热切、UDS 控制面、硬件光标同步、脏矩形混合编码（`--codec hybrid`）、QUIC 四流与 Bonjour 发现（`--transport quic/auto`，默认仍 TCP）、Promise 懒拉取剪贴板与流式文件传输（[M3 Spike 报告](../reports/2026-12-07-m3-spikes.md)）。
 - **v0.20.0**：TCP `writev` 零拷贝、硬件 AES-256-GCM 协商（4 MiB 帧 8.66×）、QUIC TLS 1.3 单层去重、主控端三面板迁 SwiftUI（[发布记录](../reports/2026-12-10-v0.20.0-release.md)、[门禁报告](../reports/2026-12-08-perf-slimming-gate.md)、[ADR-0005](../adr/0005-quic-four-stream-transport.md)）。
@@ -70,6 +70,7 @@
 
 - **v0.30.0**：三轮审核修复闭环（P1×2+P2×8）+ 双机长验 A 矩阵与夜间三棒全过（[长验报告](../reports/2026-12-16-dual-machine-long-run.md)）；auth 逃生舱移除（持盐部署对 pre-0.17 MAC 无条件拒绝，[ADR-0004](../adr/0004-psk-over-pairing-code.md)）；渲染客户端 `--transport quic` 修复；hybrid 贴片队列上限；auto-hybrid 滞回/分桶统计；冗余清理（[发布记录](../reports/2026-12-18-v0.30.0-release.md)）。
 - **v0.30.1**：auto-hybrid-prores 推为默认编码（Auto 档 / CLI 缺省 / Prefs 缺省三处切换，[ADR-0007](../adr/0007-auto-hybrid-prores-default.md)；[发布记录](../reports/2026-12-18-v0.30.1-release.md)）。
+- **v0.31.0**：主控端麦克风回传（Pro → 被控端 BlackHole；`PacketType.micAudio = 21`、CLI `--mic` / GUI 主机编辑「麦克风回传」、`--mic-output` 自动选 `BlackHole 2ch`、多输出聚合保护；472 项 / 2 skip / 0 失败，真实麦克风/TCP/QUIC/10 分钟冒烟通过；见 [验证报告](../reports/2026-12-29-microphone-return.md) 与 [发布记录](../reports/2026-12-30-v0.31.0-release.md)）。
 - **CI 时敏用例修复（2026-12-18）**：v0.30.1 后 CI 三连败（SessionPump 窗计数 3/3、QUIC stale-cleanup 交付 2/3、HelperIPC 重连事件 1/3）均为测试侧墙钟/时序假设，非产品回归；改为注入窗口时钟、放宽等待预算、等待 helper 侧接受连接，不新增 `--skip`，详见 [报告](../reports/2026-12-18-ci-flake-fixes.md)。
 - **服务端滚动窗口统计（2026-12-18 夜，`220f268`）**：2 s 定时 `reportLine`，新增 `stats.win win=2s/60s`（encLat p50/p95/p99、queue、inFlight、qwait/send、dropped）与 `BOLTKVM_STATS_JSONL` 两行/报告；旧累计 `stats captured=` 保留。client 侧 60 s decode/render.win 仍在，跨进程逐帧串联未做。真机 120 s 静态 + 300 s 动态 pattern 已验（60fps、SLO 5/5、无 validation error），详见 [夜间报告](../reports/2026-12-18-night-rolling-stats-and-rendering-validation.md)。QUIC / sendByteCap / hybrid encLat A/B 仍待。
 
