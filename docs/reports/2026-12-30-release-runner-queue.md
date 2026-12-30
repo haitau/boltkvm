@@ -86,6 +86,8 @@ gh variable delete CI_RUNNER -R haitau/boltkvm
 | 自托管 loopback（`52657367414`） | **成功 49s**：11 项真实回环/socket 用例通过 |
 | 自托管 Release（`52657545809`，`workflow_dispatch version=0.31.0`） | **成功 57s**：构建、自测、打包、上传、发布全部通过；替换了此前手动发布的 v0.31.0 资产 |
 | 最终 Release 资产 | `BoltKVM-0.31.0.zip` 2,411,318 B，SHA-256 `2f287c37dc423bc4f0433454aa1e95cc6476f4cf4ded3de68996a34da389f865`；下载后 `shasum -c` OK |
+| 本地发布脚本 `scripts/release.sh 0.31.0 --dry-run` | **成功**：Xcode 27.3 工具链，确定性套件 461 项 / 2 skip / 0 失败，selftest/cryptotest 通过，打包 `0.31.0 (524)` ad-hoc zip（仅 dry-run，未 push/release） |
+| 最终 main CI（`52657978923`，`e8a98b1`） | **成功 1m59s**：自托管 Pro runner，build/测试/自测/ad-hoc 打包全部通过 |
 
 第一次自托管 CI（`52656722466`）在打包步骤失败，错误为 `errSecInternalComponent`：本机 `BoltKVM Local` 证书被自动选中但 LaunchAgent 无法访问登录钥匙串；固定 ad-hoc 后复跑通过（`52657059565`）。
 
