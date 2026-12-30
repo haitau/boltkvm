@@ -99,13 +99,42 @@ WARNING: drop ratio exceeds 1%
 - n = 520 个间隔 ≈ 5.55 s × 93.75/s，即每包 512 帧（约 10.7 ms）。
 - 对比 2026-12-29 同机同链路真实麦克风：`audio.win gap p50=96.0ms p95=106.7ms max=106.7ms n=44` → 现在 `p50=10.7ms p95=10.9ms max=11.3ms n=520`，p50 约降低 **9×**。
 
+### 4.4 新构建 10 分钟本机回环冒烟（真实麦克风）
+
+```bash
+env -u BOLTKVM_MIC_TEST_TONE .build/release/boltkvm client \
+  --host 127.0.0.1 --port 7475 --seconds 600 --mic --no-clipboard \
+  > /tmp/mic-smoke-client.log 2>&1
+```
+
+（server 同上，`--virtual-display external --audio --mic-output "BlackHole 2ch"`，端口 7475。）
+
+客户端：
+
+```text
+mic: capturing default input (48000 Hz 1 ch → 48 kHz stereo int16)
+mic done frames=28782080 (599.6s) rms=-44.1 dBFS kb=112430 gap p50=10.7ms p95=10.9ms
+WARNING: decode latency P95 162.7ms exceeds 33ms budget
+```
+
+服务端：
+
+```text
+audio.win ... gap p50=10.7ms p95=10.8ms max=16.8ms n=5626   （10 个 60 s 窗）
+audio done frames=28782080 (599.6s) rms=-44.1 dBFS kb=112430 graphs=1 format=int16
+WARNING: drop ratio exceeds 1%
+```
+
+- 两端帧数 **28,782,080 一致**、RMS 均 −44.1 dBFS；10 个 `audio.win` 窗 gap p50 全部 10.70 ms、p95 均值 10.86 ms；整段最大单次间隔 78.8 ms（与测试期间并行运行 `swift test`/编译的时间重合，属单次调度抖动，p95 未受影响）。
+- 视频 WARNING 仍来自本机空闲屏幕回环的启动瞬态，与麦克风路径无关；`mic` 路径无错误、无重连。
+
 ## 5. 未验证 / 边界【未经核实】
 
 - **Pro→mini 新构建链路**：夜间 8h 长跑期间未部署新构建以免打断当前 v0.31.0(525) GUI 会话；新构建到 mini 的实跑待部署后补测。
 - **非 48 kHz / 多声道输入设备**：本机仅有 48 kHz 单声道默认输入。采样率与声道转换仍走原有 `AVAudioConverter`（未改）；AUHAL 客户端格式设为本机原生采样率/声道数，未在 44.1 kHz 或双声道/多声道设备上实测。
 - **物理设备切换**（AirPods 连接/断开、插拔 USB 麦克风）：已加 CoreAudio 属性监听并走原 `restart()` 重建，但未做物理操作验证。
 - **GUI 首次麦克风授权流程**：授权代码未改，本次未重测首次弹窗路径。
-- **新构建的长稳**：本夜 8h 长跑为旧构建 v0.31.0(525)，新构建未做 8h 长稳。
+- **新构建的长稳**：本夜 8h 长跑为旧构建 v0.31.0(525)；新构建仅完成 10 分钟本机回环冒烟，未做 8h 与 Pro→mini 部署后长稳。
 
 ## 6. 复跑命令汇总
 
