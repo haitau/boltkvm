@@ -14,7 +14,12 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-26
+    # Release is tag-push / workflow_dispatch only (trusted refs). Default is
+    # GitHub-hosted macos-26; set RELEASE_RUNNER=boltkvm-release to use the
+    # self-hosted Pro runner, which matches the local build toolchain and does
+    # not sit in the hosted macOS runner queue (2026-12-30: two v0.31.0 jobs
+    # were cancelled after 15 minutes queued with no runner assigned).
+    runs-on: ${{ vars.RELEASE_RUNNER || 'macos-26' }}
     steps:
       - uses: actions/checkout@v4
         with:

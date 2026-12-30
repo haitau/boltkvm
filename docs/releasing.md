@@ -1,6 +1,30 @@
-# 发布流程（GitHub Actions + Releases）
+# 发布流程（本地脚本 + GitHub Actions）
 
-推送版本标签后，GitHub Actions 会自动编译 `BoltKVM.app`、运行 `selftest` / `cryptotest`（完整 XCTest 由 `ci.yml` 在 `main`/PR 上执行）、打包带 SHA-256 校验和的 zip，并创建 GitHub Release。
+推荐用本地脚本发布，构建环境与本地测试完全一致，也不依赖 GitHub-hosted macOS runner 的队列：
+
+```bash
+# 先 bump Packaging/Info.plist（及发布记录）并提交、push main
+scripts/release.sh 0.31.0
+scripts/release.sh 0.31.0 --dry-run   # 只构建/测试/打包，不打 tag、不 push、不发布
+```
+
+脚本会校验工作树干净、位于 `main` 且与 `origin/main` 同步、`Info.plist` 版本匹配、tag 不存在，然后执行 release 构建 + 确定性测试 + `selftest`/`cryptotest`，打包 `out/BoltKVM-<版本>.zip` 与 `.sha256`，打 tag、push main/tag，并用 `gh release create --generate-notes` 发布。默认 ad-hoc 签名，可用 `BOLTKVM_CODESIGN_IDENTITY` 覆盖。
+
+也保留 tag 触发的 GitHub Actions Release 工作流。**2026-12-30 的 v0.31.0 失败不是本机与 CI 的编译环境差异**：两次 Release job 都是 `runner_name=""`、`steps=0`，在 GitHub-hosted `macos-26` 队列等待 15 分钟后被取消，根本没有分配到 runner（同期 main CI 在 `macos-26` 上全绿）。因此工作流通过仓库变量选择 runner：
+
+| 仓库变量 | 未设置（默认） | 当前设置 |
+|---|---|---|
+| `RELEASE_RUNNER` | GitHub-hosted `macos-26` | `boltkvm-release`（自托管 Pro，和本地工具链一致） |
+| `CI_RUNNER` | GitHub-hosted `macos-26`（确定性套件） | `boltkvm-ci`（同一台自托管 Pro） |
+
+自托管 runner 位于 Pro 的 `~/actions-runner`，标签为 `boltkvm-release,boltkvm-loopback,boltkvm-ci`，`.env` 固定 `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`；由用户级 LaunchAgent（`./svc.sh install && ./svc.sh start`）常驻。它只跑可信的 tag/manual 工作流；设置 `CI_RUNNER` 后 fork PR 会被跳过，不会把不受信 PR 代码跑到本机。若自托管机不在线，删除对应仓库变量即可回退 hosted（Release 仍可能遇到队列容量问题）：
+
+```bash
+gh variable delete RELEASE_RUNNER -R haitau/boltkvm
+gh variable delete CI_RUNNER -R haitau/boltkvm
+```
+
+推送版本标签后，GitHub Actions 工作流会编译 `BoltKVM.app`、运行 `selftest` / `cryptotest`（完整 XCTest 由 `ci.yml` 在 `main`/PR 上执行）、打包带 SHA-256 校验和的 zip，并创建 GitHub Release。
 
 ## 日常发布
 
@@ -27,7 +51,7 @@ git push origin v0.20.3   # 换成实际版本
 - 本地构建的版本号已盖章：`build-app.sh` 默认使用 `Packaging/Info.plist` 的数值版本（当前本地开发版本 `0.31.0`）与提交数 `git rev-list --count HEAD`，CI 用 `BOLTKVM_VERSION`（标签）与 `BOLTKVM_BUILD`（运行号）覆盖；本地不再把 `git describe` 的 `0.20-29-g...` 直接写进 `CFBundleShortVersionString`，因为它不是合法的数值版本；
 - 只给要发布的提交打 `v*` 标签，不要在普通提交上打标签。
 
-**只推送 `main` 不会发布**：`release.yml` 只监听 `v*` 标签，普通提交只触发 `ci.yml`。因此日常合并、文档修正都不需要担心误发版；要发版时先确认 `main` 的 CI 全绿，再打标签。
+**只推送 `main` 不会发布**：`release.yml` 只监听 `v*` 标签，普通提交只触发 `ci.yml`。因此日常合并、文档修正都不需要担心误发版；要发版时先确认 `main` 的 CI 全绿，再打标签（或直接用 `scripts/release.sh`）。
 
 ## 版本号规则
 
@@ -38,7 +62,7 @@ git push origin v0.20.3   # 换成实际版本
 
 ## 持续集成（CI）
 
-`.github/workflows/ci.yml` 在每次推送 `main`、发起 PR 或手动触发时执行：
+`.github/workflows/ci.yml` 在每次推送 `main`、发起 PR 或手动触发时执行（默认 GitHub-hosted `macos-26`；当前仓库变量 `CI_RUNNER=boltkvm-ci` 将其路由到自托管 Pro，以保持与本地工具链一致；fork PR 在自托管模式下跳过）：
 
 1. `swift build -c release` 编译；
 2. `./scripts/test-ci.sh` 跑确定性 XCTest 套件（不含 11 个真实回环/真 socket 用例）；

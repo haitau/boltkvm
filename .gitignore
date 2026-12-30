@@ -57,6 +57,7 @@ BLOCKED.md
 
 # 打包产物
 dist/
+out/
 
 # Python bytecode
 __pycache__/

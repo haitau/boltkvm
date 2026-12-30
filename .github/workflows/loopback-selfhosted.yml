@@ -10,10 +10,11 @@ name: Loopback & Socket Tests (self-hosted)
 #   ./scripts/test-loopback.sh
 #
 # This workflow is manual-only. It requires a self-hosted runner with the
-# labels [self-hosted, macOS, ARM64, boltkvm-loopback]. No such runner is
-# registered in this repository as of 2026-12-25; do not dispatch until one
-# is online. There is deliberately no schedule: a scheduled GitHub-hosted run
-# just produced recurring red builds for an environment-only failure.
+# labels [self-hosted, macOS, ARM64, boltkvm-loopback]. The Pro dev Mac runner
+# (shawn-pro, registered 2026-12-30) carries these labels; check it is online
+# before dispatching. There is deliberately no schedule: a scheduled
+# GitHub-hosted run just produced recurring red builds for an environment-only
+# failure.
 
 on:
   workflow_dispatch:

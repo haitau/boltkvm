@@ -20,7 +20,13 @@ jobs:
     # compile, and the newest SCStream APIs (T9) are only in this SDK — so CI
     # builds & tests on macos-26. Users on Xcode 16/macOS 15 SDK get a
     # TCP-only build (see Transport.swift compiler gate notes).
-    runs-on: macos-26
+    #
+    # Default stays GitHub-hosted macos-26. Set the repository variable
+    # CI_RUNNER=boltkvm-ci to run on the self-hosted Pro runner instead, so
+    # the deterministic suite uses exactly the local toolchain. Self-hosted
+    # jobs never run fork PR code; fork PRs are skipped while CI_RUNNER is set.
+    runs-on: ${{ vars.CI_RUNNER || 'macos-26' }}
+    if: vars.CI_RUNNER == '' || github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
