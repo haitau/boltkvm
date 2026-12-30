@@ -24,6 +24,8 @@ gh variable delete RELEASE_RUNNER -R haitau/boltkvm
 gh variable delete CI_RUNNER -R haitau/boltkvm
 ```
 
+工作流的 CI/Release 打包步骤显式设置 `BOLTKVM_CODESIGN_IDENTITY=-`（ad-hoc），避免自托管 runner 自动选中本机 `BoltKVM Local` 证书后，LaunchAgent 因无法访问登录钥匙串而报 `errSecInternalComponent`；Release 的可选 Developer ID 步骤仍会在配置了证书时重新签名。
+
 推送版本标签后，GitHub Actions 工作流会编译 `BoltKVM.app`、运行 `selftest` / `cryptotest`（完整 XCTest 由 `ci.yml` 在 `main`/PR 上执行）、打包带 SHA-256 校验和的 zip，并创建 GitHub Release。
 
 ## 日常发布

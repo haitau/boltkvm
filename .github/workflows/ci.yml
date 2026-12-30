@@ -67,6 +67,11 @@ jobs:
 
       - name: Package the app (ad-hoc signed)
         timeout-minutes: 10
+        env:
+          # The self-hosted Pro runner has a local "BoltKVM Local" signing
+          # identity, but a LaunchAgent cannot reliably use the login keychain
+          # (errSecInternalComponent). CI artifacts are explicitly ad-hoc.
+          BOLTKVM_CODESIGN_IDENTITY: "-"
         run: bash Packaging/build-app.sh
 
       - uses: actions/upload-artifact@v7

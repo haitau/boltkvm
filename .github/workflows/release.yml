@@ -40,6 +40,11 @@ jobs:
       - name: Build, self-test, package
         env:
           BOLTKVM_HARDENED_RUNTIME: "0"
+          # Explicitly ad-hoc for the initial package; the optional Developer
+          # ID step below re-signs with the imported certificate if configured.
+          # Without this, a self-hosted runner with "BoltKVM Local" tries to use
+          # the login keychain and fails with errSecInternalComponent.
+          BOLTKVM_CODESIGN_IDENTITY: "-"
           # build-app.sh stamps these into the bundle so "which build is this"
           # is answerable from Finder -> Get Info. Passing them explicitly keeps
           # workflow_dispatch releases independent of the checked-out tags.
