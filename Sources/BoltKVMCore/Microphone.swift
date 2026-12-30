@@ -1,5 +1,7 @@
 import Foundation
 import AVFoundation
+import AudioToolbox
+import CoreAudio
 
 /// Client-side microphone return: capture the controller's default input,
 /// convert it to the fixed 48 kHz stereo signed-16-bit wire format, and send it
@@ -10,6 +12,13 @@ import AVFoundation
 /// Opt-in only: without `--mic` (or the per-host toggle) nothing is created.
 /// Capture is best-effort: a denied TCC permission, a missing input device or
 /// a send failure logs and stops the capture without affecting video/input.
+///
+/// Capture uses a HAL output audio unit in input-only mode (AUHAL) instead of
+/// an `AVAudioEngine` input tap. On macOS 27 the engine tap delivered 4,800
+/// frames per callback at 48 kHz (≈100 ms), which showed up as a ~96 ms
+/// inter-packet gap on the server; the HAL unit follows the device's 512-frame
+/// IO buffer (≈10.7 ms) and keeps the existing `AVAudioConverter` for
+/// device-format → 48 kHz stereo int16 conversion.
 final class MicrophoneCapture: @unchecked Sendable {
     private let transport: SessionTransport
     private let testToneHz: Double?
@@ -17,14 +26,21 @@ final class MicrophoneCapture: @unchecked Sendable {
     private let sendQueue = DispatchQueue(label: "boltkvm.mic.send", qos: .userInteractive)
     private let lock = NSLock()
 
-    private var engine: AVAudioEngine?
+    private var unit: AudioUnit?
+    private var inputFormat: AVAudioFormat?
     private var converter: AVAudioConverter?
-    private var observer: NSObjectProtocol?
+    private var renderBuffer: UnsafeMutableRawPointer?
+    private var renderBufferBytes = 0
+    private var defaultInputListener: AudioObjectPropertyListenerBlock?
+    private var deviceListener: AudioObjectPropertyListenerBlock?
+    private var listenedDevice: AudioDeviceID = 0
     private var toneTimer: DispatchSourceTimer?
     private var started = false
     private var stopped = false
     private var failed = false
     private var loggedConversionError = false
+    private var loggedRenderError = false
+    private var loggedBufferError = false
 
     private var frames = 0
     private var bytes = 0
@@ -33,6 +49,8 @@ final class MicrophoneCapture: @unchecked Sendable {
     private var windowBytes = 0
     private var windowSumSquares = 0.0
     private var windowStart = DispatchTime.now().uptimeNanoseconds
+    private var lastCaptureArrival: UInt64 = 0
+    private var captureGaps: [Double] = []
 
     /// Called when capture cannot start or a send fails. The session uses this
     /// for a status-line notice; it does not tear the video session down.
@@ -50,6 +68,10 @@ final class MicrophoneCapture: @unchecked Sendable {
     init(transport: SessionTransport, testToneHz: Double? = MicrophoneCapture.defaultTestToneHz) {
         self.transport = transport
         self.testToneHz = testToneHz
+    }
+
+    deinit {
+        if let buffer = renderBuffer { free(buffer) }
     }
 
     func start() {
@@ -89,6 +111,7 @@ final class MicrophoneCapture: @unchecked Sendable {
         let finalFrames = frames
         let finalBytes = bytes
         let finalSquares = sumSquares
+        let finalGaps = captureGaps
         lock.unlock()
 
         timer?.cancel()
@@ -98,8 +121,14 @@ final class MicrophoneCapture: @unchecked Sendable {
             let rms = (finalSquares / Double(finalFrames)).squareRoot()
             let dbfs = rms > 0 ? 20 * log10(rms / 32768.0) : -120
             let secs = Double(finalFrames) / 48_000.0
-            log(String(format: "mic done frames=%d (%.1fs) rms=%.1f dBFS kb=%.0f",
-                       finalFrames, secs, dbfs, Double(finalBytes) / 1024))
+            var gapLine = ""
+            if finalGaps.count > 1 {
+                let sorted = finalGaps.sorted()
+                let p50 = sorted[sorted.count / 2]
+                gapLine = String(format: " gap p50=%.1fms p95=%.1fms", p50, sorted.last ?? 0)
+            }
+            log(String(format: "mic done frames=%d (%.1fs) rms=%.1f dBFS kb=%.0f%@",
+                       finalFrames, secs, dbfs, Double(finalBytes) / 1024, gapLine))
         } else {
             log("mic done frames=0")
         }
@@ -120,10 +149,23 @@ final class MicrophoneCapture: @unchecked Sendable {
         return stopped
     }
 
-    // MARK: - AVAudioEngine input
+    // MARK: - HAL input unit
 
     private func startEngine() -> Bool {
         queue.sync { self.startEngineLocked() }
+    }
+
+    private static func defaultInputDevice() -> AudioDeviceID {
+        var device = AudioDeviceID(0)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device)
+        guard status == noErr, device != kAudioObjectUnknown else { return 0 }
+        return device
     }
 
     /// Runs on `queue`.
@@ -131,62 +173,211 @@ final class MicrophoneCapture: @unchecked Sendable {
         guard !isStopped else { return false }
         stopEngineLocked()
 
-        let engine = AVAudioEngine()
-        let input = engine.inputNode
-        let hardware = input.outputFormat(forBus: 0)
-        guard hardware.sampleRate > 0, hardware.channelCount > 0 else {
+        var device = Self.defaultInputDevice()
+        guard device != 0 else {
             log("mic: no usable audio input device")
             return false
         }
-        guard let target = AVAudioFormat(commonFormat: .pcmFormatInt16,
+
+        var description = AudioComponentDescription(
+            componentType: kAudioUnitType_Output,
+            componentSubType: kAudioUnitSubType_HALOutput,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0)
+        guard let component = AudioComponentFindNext(nil, &description) else {
+            log("mic: HAL input audio unit unavailable")
+            return false
+        }
+        var created: AudioUnit?
+        guard AudioComponentInstanceNew(component, &created) == noErr, let unit = created else {
+            log("mic: could not create input audio unit")
+            return false
+        }
+
+        func abandon(_ why: String) -> Bool {
+            AudioComponentInstanceDispose(unit)
+            log("mic: \(why)")
+            return false
+        }
+
+        var enableInput: UInt32 = 1
+        var disableOutput: UInt32 = 0
+        let configured = AudioUnitSetProperty(
+            unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1,
+            &enableInput, UInt32(MemoryLayout<UInt32>.size)) == noErr
+            && AudioUnitSetProperty(
+                unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0,
+                &disableOutput, UInt32(MemoryLayout<UInt32>.size)) == noErr
+            && AudioUnitSetProperty(
+                unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                &device, UInt32(MemoryLayout<AudioDeviceID>.size)) == noErr
+        guard configured else {
+            return abandon("could not configure input audio unit for device \(device)")
+        }
+
+        // The device's native input format; reported in the capture log line.
+        var hardware = AudioStreamBasicDescription()
+        var hardwareSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        guard AudioUnitGetProperty(
+            unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1,
+            &hardware, &hardwareSize) == noErr,
+            hardware.mSampleRate > 0, hardware.mChannelsPerFrame > 0 else {
+            return abandon("no usable audio input device")
+        }
+
+        // Ask the HAL unit for the native rate/channels as interleaved float32;
+        // the existing AVAudioConverter then performs sample-rate/channel
+        // conversion to the 48 kHz stereo int16 wire format (44.1 kHz devices
+        // included).
+        let bytesPerFrame = 4 * hardware.mChannelsPerFrame
+        var client = AudioStreamBasicDescription(
+            mSampleRate: hardware.mSampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: bytesPerFrame,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: bytesPerFrame,
+            mChannelsPerFrame: hardware.mChannelsPerFrame,
+            mBitsPerChannel: 32,
+            mReserved: 0)
+        guard AudioUnitSetProperty(
+            unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1,
+            &client, UInt32(MemoryLayout<AudioStreamBasicDescription>.size)) == noErr else {
+            return abandon("cannot set \(Int(hardware.mSampleRate)) Hz \(hardware.mChannelsPerFrame) ch input format")
+        }
+        guard let clientFormat = AVAudioFormat(streamDescription: &client),
+              let target = AVAudioFormat(commonFormat: .pcmFormatInt16,
                                          sampleRate: 48_000,
                                          channels: 2,
                                          interleaved: true),
-              let converter = AVAudioConverter(from: hardware, to: target) else {
-            log("mic: cannot convert input \(Int(hardware.sampleRate)) Hz \(hardware.channelCount) ch to 48 kHz stereo int16")
-            return false
+              let converter = AVAudioConverter(from: clientFormat, to: target) else {
+            return abandon("cannot convert input \(Int(hardware.mSampleRate)) Hz \(hardware.mChannelsPerFrame) ch to 48 kHz stereo int16")
+        }
+
+        var maximumFrames: UInt32 = 0
+        var maximumFramesSize = UInt32(MemoryLayout<UInt32>.size)
+        AudioUnitGetProperty(
+            unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0,
+            &maximumFrames, &maximumFramesSize)
+        let neededBytes = max(Int(maximumFrames), 8192) * Int(client.mBytesPerFrame)
+        let buffer: UnsafeMutableRawPointer
+        if let existing = renderBuffer, renderBufferBytes >= neededBytes {
+            // Reuse across device restarts; never freed while a unit runs.
+            buffer = existing
+        } else {
+            guard let fresh = malloc(neededBytes) else {
+                return abandon("out of memory for audio input buffer")
+            }
+            if let existing = renderBuffer { free(existing) }
+            renderBuffer = fresh
+            renderBufferBytes = neededBytes
+            buffer = fresh
+        }
+
+        var callback = AURenderCallbackStruct(
+            inputProc: Self.inputCallback,
+            inputProcRefCon: Unmanaged.passUnretained(self).toOpaque())
+        guard AudioUnitSetProperty(
+            unit, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 0,
+            &callback, UInt32(MemoryLayout<AURenderCallbackStruct>.size)) == noErr else {
+            return abandon("could not install input callback")
         }
 
         lock.lock()
+        self.unit = unit
+        self.inputFormat = clientFormat
         self.converter = converter
+        self.loggedRenderError = false
+        self.loggedConversionError = false
+        self.loggedBufferError = false
         lock.unlock()
 
-        input.installTap(onBus: 0, bufferSize: 1024, format: hardware) { [weak self] buffer, _ in
-            self?.handleInput(buffer)
-        }
-        engine.prepare()
-        do {
-            try engine.start()
-        } catch {
-            input.removeTap(onBus: 0)
-            lock.lock(); self.converter = nil; lock.unlock()
-            log("mic: audio input failed to start: \(error.localizedDescription)")
+        guard AudioUnitInitialize(unit) == noErr, AudioOutputUnitStart(unit) == noErr else {
+            stopEngineLocked()
+            log("mic: audio input failed to start")
             return false
         }
-        self.engine = engine
-        observer = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
-        ) { [weak self] _ in
-            self?.restart()
-        }
-        log("mic: capturing default input (\(Int(hardware.sampleRate)) Hz \(hardware.channelCount) ch → 48 kHz stereo int16)")
+        installDeviceListeners(device: device)
+        log("mic: capturing default input (\(Int(hardware.mSampleRate)) Hz \(hardware.mChannelsPerFrame) ch → 48 kHz stereo int16)")
         return true
     }
 
     /// Runs on `queue`.
     private func stopEngineLocked() {
-        if let observer {
-            NotificationCenter.default.removeObserver(observer)
-            self.observer = nil
-        }
-        if let engine {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
-            self.engine = nil
+        removeDeviceListenersLocked()
+        let unit = self.unit
+        if let unit {
+            AudioOutputUnitStop(unit)
+            AudioUnitUninitialize(unit)
         }
         lock.lock()
-        converter = nil
+        self.unit = nil
+        self.inputFormat = nil
+        self.converter = nil
+        self.lastCaptureArrival = 0
         lock.unlock()
+        if let unit {
+            AudioComponentInstanceDispose(unit)
+        }
+        // renderBuffer is intentionally kept until deinit: a callback that was
+        // already past its pointer copy must never see freed memory.
+    }
+
+    private func installDeviceListeners(device: AudioDeviceID) {
+        var defaultAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        let defaultListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.restart()
+        }
+        AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject), &defaultAddress, queue, defaultListener)
+        self.defaultInputListener = defaultListener
+
+        let deviceListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.restart()
+        }
+        var aliveAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsAlive,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        AudioObjectAddPropertyListenerBlock(device, &aliveAddress, queue, deviceListener)
+        var rateAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        AudioObjectAddPropertyListenerBlock(device, &rateAddress, queue, deviceListener)
+        self.deviceListener = deviceListener
+        self.listenedDevice = device
+    }
+
+    private func removeDeviceListenersLocked() {
+        if let listener = defaultInputListener {
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain)
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject), &address, queue, listener)
+            defaultInputListener = nil
+        }
+        if let listener = deviceListener {
+            let device = listenedDevice
+            var aliveAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsAlive,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain)
+            AudioObjectRemovePropertyListenerBlock(device, &aliveAddress, queue, listener)
+            var rateAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyNominalSampleRate,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain)
+            AudioObjectRemovePropertyListenerBlock(device, &rateAddress, queue, listener)
+            deviceListener = nil
+            listenedDevice = 0
+        }
     }
 
     private func restart() {
@@ -199,13 +390,64 @@ final class MicrophoneCapture: @unchecked Sendable {
         }
     }
 
-    private func handleInput(_ buffer: AVAudioPCMBuffer) {
-        lock.lock()
-        let converter = self.converter
-        let dead = stopped
-        lock.unlock()
-        guard !dead, let converter else { return }
+    // MARK: - Real-time input callback
 
+    private static let inputCallback: AURenderCallback = { refCon, flags, timestamp, _, frames, _ in
+        let capture = Unmanaged<MicrophoneCapture>.fromOpaque(refCon).takeUnretainedValue()
+        return capture.render(flags: flags, timestamp: timestamp, frames: frames)
+    }
+
+    private func render(flags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
+                        timestamp: UnsafePointer<AudioTimeStamp>,
+                        frames: UInt32) -> OSStatus {
+        lock.lock()
+        let unit = self.unit
+        let buffer = self.renderBuffer
+        let capacity = self.renderBufferBytes
+        let format = self.inputFormat
+        let converter = self.converter
+        let dead = self.stopped
+        lock.unlock()
+        guard !dead, let unit, let buffer, let format, let converter else { return noErr }
+
+        let frameCount = Int(frames)
+        guard frameCount > 0 else { return noErr }
+        let needed = frameCount * Int(format.streamDescription.pointee.mBytesPerFrame)
+        guard needed <= capacity else {
+            lock.lock()
+            let first = !loggedBufferError
+            loggedBufferError = true
+            lock.unlock()
+            if first { log("mic: input buffer too small for \(frameCount) frames (\(needed) > \(capacity) bytes)") }
+            return noErr
+        }
+
+        var list = AudioBufferList(
+            mNumberBuffers: 1,
+            mBuffers: AudioBuffer(mNumberChannels: format.channelCount,
+                                  mDataByteSize: UInt32(needed),
+                                  mData: buffer))
+        let status = AudioUnitRender(unit, flags, timestamp, 1, frames, &list)
+        guard status == noErr else {
+            lock.lock()
+            let first = !loggedRenderError
+            loggedRenderError = true
+            lock.unlock()
+            if first { log("mic: audio input render failed (status \(status))") }
+            return status
+        }
+
+        guard let input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)) else {
+            return noErr
+        }
+        input.frameLength = AVAudioFrameCount(frameCount)
+        guard let destination = input.floatChannelData?[0] else { return noErr }
+        memcpy(destination, buffer, needed)
+        convertAndSend(input, converter: converter)
+        return noErr
+    }
+
+    private func convertAndSend(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter) {
         let frames = Int(buffer.frameLength)
         guard frames > 0 else { return }
         guard let target = AVAudioFormat(commonFormat: .pcmFormatInt16,
@@ -309,6 +551,11 @@ final class MicrophoneCapture: @unchecked Sendable {
         let now = DispatchTime.now().uptimeNanoseconds
         lock.lock()
         guard !stopped else { lock.unlock(); return false }
+        if lastCaptureArrival != 0 {
+            let gap = Double(now - lastCaptureArrival) / 1e6
+            if gap > 0, gap < 10_000 { captureGaps.append(gap) }
+        }
+        lastCaptureArrival = now
         frames += n
         bytes += data.count
         sumSquares += acc
@@ -328,12 +575,22 @@ final class MicrophoneCapture: @unchecked Sendable {
         let rms = (windowSumSquares / Double(n)).squareRoot()
         let mbps = secs > 0 ? Double(windowBytes) * 8 / secs / 1e6 : 0
         let count = windowFrames
+        let gaps = captureGaps
+        captureGaps.removeAll(keepingCapacity: true)
         windowStart = now
         windowFrames = 0
         windowBytes = 0
         windowSumSquares = 0
         lock.unlock()
         let dbfs = rms > 0 ? 20 * log10(rms / 32768.0) : -120
-        log(String(format: "mic.win frames=%d rms=%.1f dBFS mbps=%.2f", count, dbfs, mbps))
+        var gapLine = ""
+        if gaps.count > 1 {
+            let sorted = gaps.sorted()
+            let p50 = sorted[sorted.count / 2]
+            let p95 = sorted[min(sorted.count - 1, Int((Double(sorted.count) * 0.95).rounded(.up)) - 1)]
+            gapLine = String(format: " gap p50=%.1fms p95=%.1fms max=%.1fms n=%d",
+                             p50, p95, sorted.last ?? 0, sorted.count)
+        }
+        log(String(format: "mic.win frames=%d rms=%.1f dBFS mbps=%.2f%@", count, dbfs, mbps, gapLine))
     }
 }

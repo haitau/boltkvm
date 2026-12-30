@@ -63,4 +63,29 @@ final class MicrophoneTests: XCTestCase {
         }
         XCTAssertGreaterThan(peak, 1000, "the generated tone must not be silent")
     }
+
+    /// Hardware-gated: the real default input must deliver small (≈10.7 ms)
+    /// packets rather than the 100 ms AVAudioEngine tap buffers. Skipped unless
+    /// BOLTKVM_MIC_DEVICE_TEST=1 (needs a microphone and TCC permission).
+    func testHardwareCaptureDeliversSmallPackets() throws {
+        guard ProcessInfo.processInfo.environment["BOLTKVM_MIC_DEVICE_TEST"] == "1" else {
+            throw XCTSkip("set BOLTKVM_MIC_DEVICE_TEST=1 with a microphone to run")
+        }
+        let transport = CollectTransport()
+        let capture = MicrophoneCapture(transport: transport, testToneHz: nil)
+        capture.start()
+        let deadline = Date().addingTimeInterval(1.5)
+        while transport.packets.count < 80 && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        capture.stop()
+
+        let packets = transport.packets
+        XCTAssertGreaterThanOrEqual(packets.count, 60, "≈10.7 ms callbacks should yield ~93 packets/s")
+        for (header, payload) in packets {
+            XCTAssertEqual(header.type, .micAudio)
+            XCTAssertEqual(payload.count % 4, 0, "48 kHz stereo int16 = 4 bytes/frame")
+            XCTAssertLessThanOrEqual(payload.count, 4096, "captured packets must stay small (≤ ~21 ms)")
+        }
+    }
 }
