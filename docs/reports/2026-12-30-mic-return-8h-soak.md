@@ -73,6 +73,7 @@ v0.31.0 发布时麦克风回传只做过 10 分钟冒烟。为在夜间不熄�
 
 ## 7. 长跑后部署与新构建实测
 
-见 [2026-12-30 低延迟采集报告](2026-12-30-low-latency-mic-capture.md) 与 [剪贴板空清单报告](2026-12-30-clipboard-unreadable-file-offer.md)；长跑采集完成后另做部署与新构建验证（结果同步记录于此）：
-
-- 待填。
+- 03:02 长跑采样结束后，将包含当晚修复（`a8a04d3` AUHAL 采集、`6407c15` 剪贴板空清单）的本地构建 **0.31.0 (529)** 部署到 mini（`./scripts/deploy-app.sh mini`）与 Pro（`BOLTKVM_NO_LAUNCH=1 ./scripts/install-app.sh --no-build` + `open -a /Applications/BoltKVM.app --args --connect-last`）；签名身份不变、TCC 保留。旧 0.31.0(525) 会话由此结束（部署导致，不计入长跑断连）。
+- 新会话 Pro→mini 真实麦克风回传：Pro `mic.win … gap p50=10.7ms p95=10.7ms max=10.8ms n=5621`；mini `audio.win … gap p50=10.7ms p95=10.8ms max=15.3ms n=5613`，对比长跑期间旧构建 `gap p50=96.1ms p95=106.8ms`，部署后下降到 10.7 ms。
+- 默认输入切换实测（外置麦克风 ↔ MacBook Pro麦克风）：日志均再次出现 `mic: capturing default input`，帧数继续 48 kHz，`mic.win`/`audio.win` gap p50=10.7 ms；详见 [低延迟采集报告](2026-12-30-low-latency-mic-capture.md) §4.5。
+- 新会话 Pro 无 `window: closed` / `reconnecting` / 读写错误；双端版本 529。新构建部署后仅做了短时验证，未做新的 8h 长稳。
